@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Native Codex CLI",
+    "description": "Separate text-chat route powered directly by your local official Codex CLI (supports ChatGPT subscription, official API key, and third-party providers such as sub2api). Configure paths on this page and run /codex-cli-status to check status and refresh models."
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "原生 Codex CLI",
+    "description": "独立文字聊天路由，直接通过本机官方 Codex CLI 交互（兼容 ChatGPT 订阅、官方 API Key 及第三方 sub2api 等配置）。在插件详情页配置路径后，用 /codex-cli-status 查看状态并刷新模型列表。"
+  }
+}

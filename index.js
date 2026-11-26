@@ -1,0 +1,85 @@
+import { LlmAdapter } from '@deepseek-ai/dsh-llm';
+import Schema from '@deepseek-ai/schemastery';
+import { createAdapter, isAccountReady, PROVIDER, readAccount } from './src/adapter.js';
+import { createOpen } from './src/launch.js';
+
+export const name = 'codex-cli-native';
+export const inject = ['llm', 'subprocess', 'commands'];
+export const Config = Schema.object({
+  executable: Schema.string().default('').volatile().description('官方 Codex CLI 路径或 PATH 中的命令。留空优先使用已安装的 ChatGPT.app 内置 CLI。'),
+  codexHome: Schema.string().default('').volatile().description('Codex 配置目录（CODEX_HOME）绝对路径。留空使用 ~/.codex。'),
+});
+
+function windowText(label, value) {
+  if (!Number.isFinite(value?.usedPercent) || value.usedPercent < 0 || value.usedPercent > 100) return null;
+  const window = Number.isSafeInteger(value.windowDurationMins) && value.windowDurationMins > 0
+    ? `（${value.windowDurationMins} 分钟）` : '';
+  const date = new Date(Number.isSafeInteger(value.resetsAt) && value.resetsAt > 0 ? value.resetsAt * 1000 : NaN);
+  const reset = Number.isFinite(date.valueOf()) ? `；重置：${date.toISOString()}` : '';
+  return `${label}${window}：已用 ${value.usedPercent}%${reset}`;
+}
+
+function authSummary(account, config) {
+  const provider = config?.modelProvider || 'openai';
+  if (account.type === 'chatgpt') return `已使用 ChatGPT 订阅登录${account.planType ? `（${account.planType}）` : ''}；Provider：${provider}。`;
+  if (account.type === 'apiKey') return `已使用 Codex API Key 配置；Provider：${provider}。`;
+  if (account.type === 'amazonBedrock' || account.type === 'gcp') return `已使用 Codex 外部鉴权（${account.type}）；Provider：${provider}。`;
+  if (isAccountReady(account, config)) return `已使用 Codex 自定义 Provider：${provider}。`;
+  return null;
+}
+
+async function status(open, signal, refreshModels) {
+  const client = await open(signal);
+  try {
+    const account = await readAccount(client);
+    refreshModels?.();
+    const summary = authSummary(account, client.config);
+    if (!summary) {
+      return { kind: 'success', text: '当前 CODEX_HOME 尚未检测到可用登录或第三方配置。请在终端完成 codex login 或配置 config.toml / API Key 后重试。' };
+    }
+    const lines = [summary];
+    if (client.config?.model) lines.push(`默认模型：${client.config.model}`);
+    if (account.type === 'chatgpt') {
+      try {
+        const quota = (await client.request('account/rateLimits/read', {}, 10000))?.rateLimits;
+        const windows = [windowText('主要额度', quota?.primary), windowText('次要额度', quota?.secondary)].filter(Boolean);
+        lines.push(...(windows.length ? windows : ['Codex 没有返回可显示的额度窗口。']));
+      } catch {
+        signal.throwIfAborted();
+        lines.push('Codex 暂未返回额度。');
+      }
+    }
+    return { kind: 'success', text: lines.join('\n') };
+  } finally { await client.close(); }
+}
+
+export function apply(ctx, config = {}) {
+  ctx.effect(() => {
+    const lifetime = new AbortController();
+    const open = createOpen(ctx.subprocess, config, lifetime.signal);
+    const adapter = createAdapter(LlmAdapter, { open });
+    const disposeAdapter = ctx.llm.registerAdapter([PROVIDER], adapter);
+    const refreshModels = () => {
+      adapter.invalidateCatalog();
+      ctx.emit?.('llm/models-updated', PROVIDER);
+    };
+    let disposeCommand;
+    try {
+      disposeCommand = ctx.commands.register({
+        name: 'codex-cli-status',
+        description: '查看原生 Codex CLI 的连接配置、登录/额度状态并刷新模型列表（不调用模型）',
+        recordInput: false,
+        handler: ({ signal }) => status(open, signal, refreshModels),
+      });
+    } catch (error) {
+      lifetime.abort();
+      disposeAdapter();
+      throw error;
+    }
+    return () => {
+      lifetime.abort();
+      disposeCommand();
+      disposeAdapter();
+    };
+  }, 'native Codex CLI route');
+}

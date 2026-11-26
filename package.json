@@ -1,0 +1,30 @@
+{
+  "name": "dsh-codex-cli-native",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Use the local official Codex CLI for a separate DSH chat route",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "client.js", "src/", "cordis.patch.yml", "locale/", "icon.svg"],
+  "scripts": { "test": "node --test" },
+  "engines": { "dsh": ">=0.2.2-rc.5 <0.3.0-0" },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
+    "@deepseek-ai/schemastery": "~3.19.0"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-plugin-manager", "@deepseek-ai/dsh-client-ui-settings"]
+    }
+  }
+}
