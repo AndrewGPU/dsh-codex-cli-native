@@ -386,6 +386,14 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
       pending.unshift([event, size]);
       bytes += size;
     },
+    discardStaleUsage() {
+      for (let i = pending.length - 1; i >= 0; i--) {
+        if (pending[i][0]?.method === 'thread/tokenUsage/updated') {
+          bytes -= pending[i][1];
+          pending.splice(i, 1);
+        }
+      }
+    },
     async next(timeoutMs) {
       const deadline = timeoutMs !== undefined ? Date.now() + Math.max(0, timeoutMs) : undefined;
       for (;;) {
@@ -438,9 +446,14 @@ function checkThread(r, model, expectedProvider) {
 function usage(counts) {
   if (!counts) return;
   const { inputTokens, outputTokens, totalTokens, cachedInputTokens, cacheWriteInputTokens, reasoningOutputTokens } = counts;
+  const cacheWrite = cacheWriteInputTokens ?? 0;
   // Only publish a self-consistent total. Do not guess how a future provider accounts for nonzero cache-write tokens.
-  if (![inputTokens, outputTokens, totalTokens, cachedInputTokens, reasoningOutputTokens].every(v => Number.isSafeInteger(v) && v >= 0) || cacheWriteInputTokens !== 0 || cachedInputTokens > inputTokens || reasoningOutputTokens > outputTokens || totalTokens !== inputTokens + outputTokens) return;
-  return { inputTokens: inputTokens - cachedInputTokens, outputTokens, totalTokens, cacheReadTokens: cachedInputTokens, cacheWriteTokens: cacheWriteInputTokens, reasoningTokens: reasoningOutputTokens };
+  if (![inputTokens, outputTokens, totalTokens, cachedInputTokens, reasoningOutputTokens].every(v => Number.isSafeInteger(v) && v >= 0) || cacheWrite !== 0 || cachedInputTokens > inputTokens || reasoningOutputTokens > outputTokens || totalTokens !== inputTokens + outputTokens) return;
+  return { inputTokens: inputTokens - cachedInputTokens, outputTokens, totalTokens, cacheReadTokens: cachedInputTokens, cacheWriteTokens: cacheWrite, reasoningTokens: reasoningOutputTokens };
+}
+
+function stepUsage(params) {
+  return usage(params?.tokenUsage?.last) ?? usage(params?.tokenUsage?.total);
 }
 
 function turnError(error) {
@@ -452,7 +465,7 @@ function turnError(error) {
   }
 }
 
-async function* output(mail, { batchSettleMs = 40, batchMaxMs = 150, priorBlocks = new Map() } = {}) {
+async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, priorBlocks = new Map() } = {}) {
   let tokens, chars = 0;
   const blocks = new Map();
   function* append(id, kind, value, snapshot) {
@@ -493,13 +506,18 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 150, priorBlocks
       const maxDeadline = Date.now() + batchMaxMs;
       let settleDeadline = Date.now() + batchSettleMs;
       while (batchSettleMs > 0 && batchMaxMs > 0) {
-        const waitMs = Math.min(settleDeadline, maxDeadline) - Date.now();
+        const deadline = tokens ? Math.min(settleDeadline, maxDeadline) : maxDeadline;
+        const waitMs = deadline - Date.now();
         if (waitMs <= 0) break;
         const nextEv = await mail.next(waitMs);
         if (!nextEv) break;
         if (nextEv.method === '__dsh/toolCall') {
           pendingCalls.push(nextEv.params);
           settleDeadline = Date.now() + batchSettleMs;
+          continue;
+        }
+        if (nextEv.method === 'thread/tokenUsage/updated') {
+          tokens = stepUsage(nextEv.params) ?? tokens;
           continue;
         }
         if ((nextEv.method === 'item/started' || nextEv.method === 'item/completed') && nextEv.params?.item?.type === 'dynamicToolCall') {
@@ -519,12 +537,13 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 150, priorBlocks
         yield { type: 'tool-call-delta', index, id: tc.callId, name: tc.tool, argumentsDelta: tc.argumentsJson };
         yield { type: 'block-end', index, block: { type: 'tool-call', id: tc.callId, name: tc.tool, arguments: tc.argumentsJson } };
       }
+      if (tokens) yield { type: 'usage', usage: tokens };
       return { kind: 'tool-calls', pendingCalls };
     }
     if (method === 'error' && p?.willRetry !== true) throw turnError(p?.error);
     if (method === 'item/agentMessage/delta') yield* append(p?.itemId, 'text', p?.delta, false);
     if (method === 'item/completed') yield* item(p?.item);
-    if (method === 'thread/tokenUsage/updated') tokens = usage(p?.tokenUsage?.last) ?? usage(p?.tokenUsage?.total);
+    if (method === 'thread/tokenUsage/updated') tokens = stepUsage(p) ?? tokens;
     if (method !== 'turn/completed') continue;
     if (p?.turn?.status === 'interrupted') throw new Error('Codex interrupted the turn before completion.');
     if (p?.turn?.status !== 'completed' || p.turn.error != null) throw turnError(p?.turn?.error);
@@ -655,7 +674,7 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
   return responses;
 }
 
-export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettleMs = 40, toolBatchMaxMs = 150 }) {
+export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettleMs = 40, toolBatchMaxMs = 300 }) {
   let cache, shared, sharedKey; // Only successful metadata, never authority to generate.
   let catalogEpoch = 0;
   let disposed = false;
@@ -823,6 +842,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
             mail = candidate.mail;
             const responses = await buildToolResponses(candidate.pendingCalls, toolByCallId, { attachments, signal });
             signal.throwIfAborted();
+            mail.discardStaleUsage();
             let accepted = true;
             for (let i = 0; i < candidate.pendingCalls.length; i++) {
               try {
