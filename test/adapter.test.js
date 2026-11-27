@@ -1875,3 +1875,76 @@ test('tool-call steps emit per-step usage (pre-call, mid-batch, delayed post-cal
   assert.deepEqual(step4.at(-1), { type: 'finish', reason: { kind: 'stop' } });
   assert.equal(mock.closeCalls, 1);
 });
+
+test('oversized history (>900k chars) overflows earlier transcript into developerInstructions to avoid -32602 input_too_large, and maps input_too_large to CONTEXT_WINDOW_EXCEEDED', async () => {
+  // 1. Multi-message history > 1 MiB keeps trailing messages in turn/start input <= 900k and puts earlier transcript in developerInstructions.
+  const mock1 = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock1.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          mock1.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const adapter1 = createAdapter(FakeLlmAdapter, { open: async () => mock1.client });
+  const bigChunk = 'x'.repeat(600_000);
+  const chunks1 = await collect(adapter1.stream(baseOptions({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: bigChunk }] },
+      { role: 'assistant', content: [{ type: 'text', text: bigChunk }] },
+      { role: 'user', content: [{ type: 'text', text: 'final question' }] },
+    ],
+  })));
+  assert.equal(chunks1.at(-1).type, 'finish');
+  const thread1 = mock1.requests.find(r => r.method === 'thread/start').params;
+  const turn1 = mock1.requests.find(r => r.method === 'turn/start').params;
+  assert.ok(turn1.input[0].text.length <= 900_000);
+  assert.match(thread1.developerInstructions, /Earlier DSH conversation transcript \(JSON\):/);
+  assert.ok(thread1.developerInstructions.includes(bigChunk));
+  const recentParsed = JSON.parse(turn1.input[0].text);
+  assert.equal(recentParsed.at(-1).content[0], 'final question');
+  assert.equal(recentParsed.length, 2); // assistant (600k) + user ('final question') fit in 900k; first user moved to developerInstructions
+
+  // 2. Single message > 900k moves full transcript into developerInstructions with short turn/start pointer.
+  const mock2 = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock2.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok2' } });
+          mock2.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const adapter2 = createAdapter(FakeLlmAdapter, { open: async () => mock2.client });
+  const hugeMsg = 'y'.repeat(1_100_000);
+  const chunks2 = await collect(adapter2.stream(baseOptions({
+    messages: [{ role: 'user', content: [{ type: 'text', text: hugeMsg }] }],
+  })));
+  assert.equal(chunks2.at(-1).type, 'finish');
+  const thread2 = mock2.requests.find(r => r.method === 'thread/start').params;
+  const turn2 = mock2.requests.find(r => r.method === 'turn/start').params;
+  assert.ok(turn2.input[0].text.length < 200);
+  assert.match(thread2.developerInstructions, /DSH conversation transcript \(JSON\):/);
+  assert.ok(thread2.developerInstructions.includes(hugeMsg));
+
+  // 3. Explicit input_too_large RPC error maps to CONTEXT_WINDOW_EXCEEDED with DSH failure snapshot.
+  const mock3 = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        throw Object.assign(new Error('Codex RPC failed (-32602)'), { rpcCode: -32602, inputErrorCode: 'input_too_large' });
+      }
+    },
+  });
+  const adapter3 = createAdapter(FakeLlmAdapter, { open: async () => mock3.client });
+  await assert.rejects(collect(adapter3.stream(baseOptions())), err => {
+    assert.equal(err.code, 'CONTEXT_WINDOW_EXCEEDED');
+    assert.deepEqual(err.failure, { message: err.message, code: 'CONTEXT_WINDOW_EXCEEDED' });
+    assert.match(err.message, /CLI length limit/);
+    return true;
+  });
+});

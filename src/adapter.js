@@ -179,6 +179,37 @@ async function toCodexImageInput(block, { attachments, imageDetail, maxBytes, si
   throw new Error('Image attachment could not be loaded for Codex CLI.');
 }
 
+const MAX_TURN_INPUT_CHARS = 900_000;
+
+function codedError(message, code) {
+  return Object.assign(new Error(message), {
+    code,
+    failure: Object.freeze({ message, code }),
+  });
+}
+
+function splitOversizedHistory(history, historyJson) {
+  let recentChars = 2; // "[]"
+  let splitIndex = history.length;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const itemLen = JSON.stringify(history[i]).length;
+    const added = itemLen + (splitIndex < history.length ? 1 : 0);
+    if (recentChars + added > MAX_TURN_INPUT_CHARS) break;
+    recentChars += added;
+    splitIndex = i;
+  }
+  if (splitIndex >= history.length) {
+    return {
+      overflowSection: `DSH conversation transcript (JSON):\n${historyJson}`,
+      turnText: 'Continue the DSH conversation from the transcript in developer instructions.',
+    };
+  }
+  return {
+    overflowSection: `Earlier DSH conversation transcript (JSON):\n${JSON.stringify(history.slice(0, splitIndex))}`,
+    turnText: JSON.stringify(history.slice(splitIndex)),
+  };
+}
+
 async function serialize({ messages, system }, { attachments, imageDetail, hasTools, signal } = {}) {
   if (!Array.isArray(messages)) throw new Error('Unsupported DSH conversation format.');
   const maxBytes = perImageMaxBytes(countNonOffloadedImages(messages));
@@ -229,9 +260,18 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
     else history.push({ role, content: parts, ...(role === 'tool' ? { toolCallId, isError: isError === true } : {}) });
   }
   if (!history.length) throw new Error('Add a message before sending to Codex.');
+  const baseInstructions = hasTools ? instructionsWithTools : instructionsTextOnly;
+  const historyJson = JSON.stringify(history);
+  if (historyJson.length <= MAX_TURN_INPUT_CHARS) {
+    return {
+      developerInstructions: [...systemText, baseInstructions].join('\n\n'),
+      input: [{ type: 'text', text: historyJson, text_elements: [] }, ...imageInputs],
+    };
+  }
+  const { overflowSection, turnText } = splitOversizedHistory(history, historyJson);
   return {
-    developerInstructions: [...systemText, hasTools ? instructionsWithTools : instructionsTextOnly].join('\n\n'),
-    input: [{ type: 'text', text: JSON.stringify(history), text_elements: [] }, ...imageInputs],
+    developerInstructions: [...systemText, baseInstructions, overflowSection].join('\n\n'),
+    input: [{ type: 'text', text: turnText, text_elements: [] }, ...imageInputs],
   };
 }
 
@@ -458,9 +498,9 @@ function stepUsage(params) {
 
 function turnError(error) {
   switch (error?.codexErrorInfo) {
-    case 'usageLimitExceeded': case 'rateLimitExceeded': case 'sessionBudgetExceeded': return new Error('Codex usage or rate limit reached. Check your ChatGPT quota before trying again.');
-    case 'unauthorized': return new Error(loginMessage);
-    case 'contextWindowExceeded': return new Error('Codex context window exceeded. Shorten the conversation before trying again.');
+    case 'usageLimitExceeded': case 'rateLimitExceeded': case 'sessionBudgetExceeded': return codedError('Codex usage or rate limit reached. Check your ChatGPT quota before trying again.', 'RATE_LIMIT');
+    case 'unauthorized': return codedError(loginMessage, 'AUTH');
+    case 'contextWindowExceeded': return codedError('Codex context window exceeded. Shorten the conversation before trying again.', 'CONTEXT_WINDOW_EXCEEDED');
     default: return new Error('Codex did not complete the turn. Check your CLI sign-in, quota, and selected model.');
   }
 }
@@ -952,6 +992,9 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
         if (options.signal?.aborted) throw new Error('Codex turn cancelled.');
         if (controller.signal.aborted) throw controller.signal.reason;
         if (typeof error?.message === 'string' && error.message.includes('unsupported interactive action')) throw badAction();
+        if (error?.inputErrorCode === 'input_too_large') {
+          throw codedError('Codex input exceeded CLI length limit. Compact or shorten the conversation before trying again.', 'CONTEXT_WINDOW_EXCEEDED');
+        }
         throw error;
       } finally {
         clearIdle();

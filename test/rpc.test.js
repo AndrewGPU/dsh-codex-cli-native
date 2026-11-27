@@ -122,11 +122,21 @@ test('JSON-RPC error rejects sanitized without closing transport and error: null
   const f = fixture((message, stdout) => {
     init(message, stdout);
     if (message.method === 'fail') stdout.write(JSON.stringify({ id: message.id, error: { code: -32000, message: 'secret' } }) + '\n');
+    if (message.method === 'tooLarge') stdout.write(JSON.stringify({ id: message.id, error: { code: -32602, message: 'secret', data: { input_error_code: 'input_too_large' } } }) + '\n');
     if (message.method === 'ok') stdout.write(JSON.stringify({ id: message.id, result: { ok: true }, error: null }) + '\n');
   });
   const client = await connect(f);
   await assert.rejects(client.request('fail'), err => {
     assert.match(err.message, /Codex RPC failed \(-32000\)/);
+    assert.equal(err.rpcCode, -32000);
+    assert.equal(err.inputErrorCode, undefined);
+    assert.doesNotMatch(err.message, /secret/);
+    return true;
+  });
+  await assert.rejects(client.request('tooLarge'), err => {
+    assert.match(err.message, /Codex RPC failed \(-32602\)/);
+    assert.equal(err.rpcCode, -32602);
+    assert.equal(err.inputErrorCode, 'input_too_large');
     assert.doesNotMatch(err.message, /secret/);
     return true;
   });
