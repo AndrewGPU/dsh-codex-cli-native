@@ -136,16 +136,16 @@ test('JSON-RPC error rejects sanitized without closing transport and error: null
 
 test('bounds: outbound MAX_LINE / writableLength, inbound MAX_LINE, MAX_PENDING, MAX_QUEUED_NOTIFICATIONS', async () => {
   const a = fixture(init); const ca = await connect(a);
-  await assert.rejects(ca.request('big', { data: 'a'.repeat(8 * 1024 * 1024) }), /write limit exceeded/);
+  await assert.rejects(ca.request('big', { data: 'a'.repeat(24 * 1024 * 1024) }), /write limit exceeded/);
   await ca.close();
 
   const b = fixture(init); const cb = await connect(b);
-  Object.defineProperty(b.handle.stdin, 'writableLength', { get: () => 8 * 1024 * 1024 });
+  Object.defineProperty(b.handle.stdin, 'writableLength', { get: () => 24 * 1024 * 1024 });
   await assert.rejects(cb.request('backpressure'), /write limit exceeded/);
   await cb.close();
 
   const c = fixture(init); const cc = await connect(c);
-  c.stdout.write('a'.repeat(8 * 1024 * 1024 + 1) + '\n');
+  c.stdout.write('a'.repeat(24 * 1024 * 1024 + 1) + '\n');
   assert.match((await cc.closed).message, /line limit exceeded/);
 
   const d = fixture(init); const cd = await connect(d);
@@ -189,4 +189,106 @@ test('early child.done exit rejects pending requests and throwing subscriber is 
   assert.deepEqual(seen, ['ping']);
   assert.equal(await cg.request('ok'), true);
   await cg.close();
+
+  const h = fixture(init); const ch = await connect(h);
+  const afterClose = [];
+  ch.subscribe(() => { ch.close(); });
+  ch.subscribe(n => afterClose.push(n.method));
+  h.stdout.write(JSON.stringify({ method: 'stop-here', params: {} }) + '\n');
+  assert.deepEqual(afterClose, []);
+  await ch.close();
+});
+
+test('capabilities are passed in initialize and item/tool/call routes via setToolCallHandler', async () => {
+  const f = fixture((message, stdout) => {
+    init(message, stdout);
+    if (message.method === 'turn/start') {
+      stdout.write(JSON.stringify({ method: 'item/tool/call', id: 'tc-1', params: { tool: 'read_file' } }) + '\n');
+    } else if (message.id === 'tc-1') {
+      stdout.write(JSON.stringify({ id: f.sent.find(m => m.method === 'turn/start').id, result: { done: true } }) + '\n');
+    }
+  });
+  const client = await connectCodex({
+    subprocess: f.subprocess,
+    argv: ['codex', 'app-server'],
+    cwd: '/',
+    env: {},
+    capabilities: { experimentalApi: true },
+  });
+  assert.deepEqual(f.sent[0].params.capabilities, { experimentalApi: true });
+  assert.throws(() => client.setToolCallHandler('invalid'), TypeError);
+
+  const calls = [];
+  client.setToolCallHandler(({ id, params, reply }) => {
+    calls.push({ id, params });
+    assert.equal(reply({ contentItems: [{ type: 'inputText', text: 'ok' }], success: true }), true);
+    assert.equal(reply({ contentItems: [], success: false }), false);
+  });
+
+  assert.deepEqual(await client.request('turn/start'), { done: true });
+  assert.deepEqual(calls, [{ id: 'tc-1', params: { tool: 'read_file' } }]);
+  assert.deepEqual(f.sent.find(m => m.id === 'tc-1'), {
+    id: 'tc-1',
+    result: { contentItems: [{ type: 'inputText', text: 'ok' }], success: true },
+  });
+
+  // Clearing handler causes subsequent item/tool/call to fail closed.
+  client.setToolCallHandler(null);
+  f.stdout.write(JSON.stringify({ method: 'item/tool/call', id: 'tc-2', params: {} }) + '\n');
+  assert.match((await client.closed).message, /unsupported interactive action/);
+  assert.equal(f.sent.find(m => m.id === 'tc-2').error.code, -32601);
+});
+
+test('throwing toolCallHandler and non-tool server requests still fail closed', async () => {
+  const f = fixture(init);
+  const client = await connectCodex({
+    subprocess: f.subprocess,
+    argv: ['codex', 'app-server'],
+    cwd: '/',
+    env: {},
+    onToolCall: () => { throw new Error('boom'); },
+  });
+  f.stdout.write(JSON.stringify({ method: 'item/tool/call', id: 'tc-err', params: {} }) + '\n');
+  assert.match((await client.closed).message, /unsupported interactive action/);
+  assert.equal(f.sent.find(m => m.id === 'tc-err').error.code, -32601);
+
+  const g = fixture(init);
+  const client2 = await connectCodex({
+    subprocess: g.subprocess,
+    argv: ['codex', 'app-server'],
+    cwd: '/',
+    env: {},
+    onToolCall: ({ reply }) => reply({ ok: true }),
+  });
+  g.stdout.write(JSON.stringify({ method: 'item/commandExecution/requestApproval', id: 'srv-1', params: {} }) + '\n');
+  assert.match((await client2.closed).message, /unsupported interactive action/);
+  assert.equal(g.sent.find(m => m.id === 'srv-1').error.code, -32601);
+});
+
+test('reply() fails closed on undefined, non-serializable, and oversized results', async () => {
+  const circular = {};
+  circular.self = circular;
+  const cases = [
+    ['tc-undef', undefined, /Invalid Codex request/],
+    ['tc-circ', circular, /Invalid Codex request/],
+    ['tc-bigint', { n: 1n }, /Invalid Codex request/],
+    ['tc-big', { data: 'a'.repeat(24 * 1024 * 1024) }, /write limit exceeded/],
+  ];
+  for (const [id, payload, pattern] of cases) {
+    const f = fixture(init);
+    let capturedReply;
+    const client = await connectCodex({
+      subprocess: f.subprocess,
+      argv: ['codex', 'app-server'],
+      cwd: '/',
+      env: {},
+      onToolCall: ({ reply }) => { capturedReply = reply; },
+    });
+    f.stdout.write(JSON.stringify({ method: 'item/tool/call', id, params: {} }) + '\n');
+    assert.equal(typeof capturedReply, 'function');
+    assert.throws(() => capturedReply(payload), pattern);
+    assert.equal(capturedReply({ ok: true }), false);
+    assert.match((await client.closed).message, pattern);
+    assert.equal(f.sent.find(m => m.id === id), undefined);
+  }
 });

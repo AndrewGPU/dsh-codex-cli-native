@@ -35,9 +35,27 @@ async function resolveCodex(subprocess, executable, signal) {
   }
 }
 
+function readRawSetting(value) {
+  return typeof value?.get === 'function' ? value.get() : value;
+}
+
 function readSetting(value) {
-  const raw = typeof value?.get === 'function' ? value.get() : value;
+  const raw = readRawSetting(value);
   return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function readEnumSetting(value, allowed, fallback) {
+  const str = readSetting(value);
+  return allowed.includes(str) ? str : fallback;
+}
+
+function readIdleTimeoutMs(value) {
+  const raw = readRawSetting(value);
+  const num = typeof raw === 'number'
+    ? raw
+    : (typeof raw === 'string' && raw.trim() ? Number(raw.trim()) : NaN);
+  const sec = Number.isFinite(num) && num >= 30 && num <= 3600 ? num : 600;
+  return Math.round(sec) * 1000;
 }
 
 function checkNativeConfig(result) {
@@ -48,6 +66,9 @@ function checkNativeConfig(result) {
   return {
     modelProvider: typeof config.model_provider === 'string' && config.model_provider ? config.model_provider : null,
     model: typeof config.model === 'string' && config.model ? config.model : null,
+    modelContextWindow: Number.isSafeInteger(config.model_context_window) && config.model_context_window > 0
+      ? config.model_context_window
+      : null,
   };
 }
 
@@ -58,9 +79,17 @@ export function createOpen(subprocess, config, lifetime) {
     if (!isAbsolute(codexHome)) throw new Error('codexHome 必须是绝对路径（不展开 ~）。');
     return { executable, codexHome };
   };
+  const readPreferences = () => ({
+    speedMode: readEnumSetting(config?.speedMode, ['fast', 'standard'], 'standard'),
+    outputVerbosity: readEnumSetting(config?.outputVerbosity, ['default', 'low', 'medium', 'high'], 'default'),
+    reasoningSummary: readEnumSetting(config?.reasoningSummary, ['auto', 'concise', 'detailed', 'none'], 'auto'),
+    imageDetail: readEnumSetting(config?.imageDetail, ['auto', 'low', 'high', 'original'], 'auto'),
+    idleTimeoutMs: readIdleTimeoutMs(config?.idleTimeoutSec),
+  });
   // Validate eagerly when a static non-volatile codexHome is passed at startup.
   if (typeof config?.codexHome?.get !== 'function') resolveSettings();
-  async function open(requestSignal) {
+  async function open(requestSignal, options = {}) {
+    const persistent = options?.persistent === true;
     const signal = requestSignal ? AbortSignal.any([requestSignal, lifetime]) : lifetime;
     signal.throwIfAborted();
     const { executable, codexHome } = resolveSettings();
@@ -71,14 +100,46 @@ export function createOpen(subprocess, config, lifetime) {
       throw new Error('Codex 登录/配置目录不存在或不可用。请检查 codexHome 路径后再试。');
     }
     const cwd = await mkdtemp(join(tmpdir(), 'dsh-codex-cli-'));
+    const { outputVerbosity } = readPreferences();
     const args = [path, 'app-server', '--listen', 'stdio://',
       '-c', 'web_search="disabled"',
       '-c', 'analytics.enabled=false',
+      ...(outputVerbosity !== 'default' ? ['-c', `model_verbosity="${outputVerbosity}"`] : []),
       ...DISABLE_FEATURES.flatMap(feature => ['-c', `features.${feature}=false`])];
+    const capabilities = options?.experimentalApi === true ? { experimentalApi: true } : null;
     let client;
+    let spawnedHandle;
     const discardCwd = () => rmdir(cwd).catch(() => {}); // Empty plugin-owned scratch only.
+    const onStartupAbort = persistent && requestSignal
+      ? () => {
+          if (client) void client.close();
+          else spawnedHandle?.terminate();
+        }
+      : null;
+    const startupSubprocess = onStartupAbort
+      ? {
+          spawn(spec) {
+            spawnedHandle = subprocess.spawn(spec);
+            if (requestSignal.aborted) spawnedHandle?.terminate();
+            return spawnedHandle;
+          },
+        }
+      : subprocess;
+    if (onStartupAbort) requestSignal.addEventListener('abort', onStartupAbort, { once: true });
     try {
-      client = await connectCodex({ subprocess, argv: args, cwd, env: nativeEnvironment(codexHome), signal });
+      signal.throwIfAborted();
+      client = await connectCodex({
+        subprocess: startupSubprocess,
+        argv: args,
+        cwd,
+        env: nativeEnvironment(codexHome),
+        signal: persistent ? lifetime : signal,
+        capabilities,
+      });
+      if (persistent && requestSignal?.aborted) {
+        await client.close();
+        requestSignal.throwIfAborted();
+      }
       const effectiveConfig = checkNativeConfig(await client.request('config/read', { includeLayers: false, cwd }));
       signal.throwIfAborted();
       return { ...client, config: effectiveConfig, close: async () => { await client.close(); await discardCwd(); } };
@@ -87,6 +148,8 @@ export function createOpen(subprocess, config, lifetime) {
       await discardCwd();
       signal.throwIfAborted();
       throw error;
+    } finally {
+      if (onStartupAbort) requestSignal.removeEventListener('abort', onStartupAbort);
     }
   }
   open.cacheKey = () => {
@@ -94,5 +157,7 @@ export function createOpen(subprocess, config, lifetime) {
     const codexHome = readSetting(config?.codexHome) || join(homedir(), '.codex');
     return `${executable}\0${codexHome}`;
   };
+  open.preferences = readPreferences;
+  open.speedMode = () => readPreferences().speedMode;
   return open;
 }

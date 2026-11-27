@@ -122,7 +122,7 @@ function createReactHarness() {
   };
 }
 
-function setupPlugin(React, form) {
+function setupPlugin(React, form, { modelDirectories } = {}) {
   const def = loadClientModule();
   const plugin = def.factory(id => {
     if (id === 'react') return React;
@@ -131,7 +131,16 @@ function setupPlugin(React, form) {
   const locales = [];
   const slotInjects = [];
   const slotRegistrations = [];
+  const injectedDeps = [];
   const ctx = {
+    get(service) {
+      if (service === 'modelDirectories') return modelDirectories;
+      return undefined;
+    },
+    inject(deps, fn) {
+      injectedDeps.push(deps);
+      return fn(ctx);
+    },
     effect(fn, label) {
       const dispose = fn();
       return { label, dispose };
@@ -159,26 +168,31 @@ function setupPlugin(React, form) {
     },
   };
   plugin.apply(ctx);
-  return { def, plugin, locales, slotInjects, slotRegistrations };
+  return { def, plugin, locales, slotInjects, slotRegistrations, injectedDeps };
 }
 
 test('module metadata and ctx.apply registrations', () => {
   const harness = createReactHarness();
-  const { def, plugin, locales, slotInjects, slotRegistrations } = setupPlugin(harness.React, null);
+  const { def, plugin, locales, slotInjects, slotRegistrations, injectedDeps } = setupPlugin(harness.React, null);
 
   assert.equal(def.id, 'dsh-codex-cli-native');
   assert.deepEqual(plugin.inject, ['slots', 'locale', 'configForms']);
+  assert.deepEqual(injectedDeps, [['modelDirectories']]);
   assert.equal(locales.length, 1);
   assert.equal(locales[0].ns, 'codexCliNative');
   assert.ok(locales[0].dicts.zh && locales[0].dicts.en);
+  assert.deepEqual(Object.keys(locales[0].dicts.zh).sort(), Object.keys(locales[0].dicts.en).sort());
 
-  assert.deepEqual(slotInjects, ['plugins.bundle.config']);
-  assert.equal(slotRegistrations.length, 1);
+  assert.deepEqual(slotInjects, ['plugins.bundle.config', 'conversation.input.right']);
+  assert.equal(slotRegistrations.length, 2);
   assert.deepEqual(slotRegistrations[0].meta, {
     name: 'plugins.bundle.config',
     key: 'dsh-codex-cli-native',
     locale: 'codexCliNative',
   });
+  assert.equal(slotRegistrations[1].meta.name, 'conversation.input.right');
+  assert.equal(slotRegistrations[1].meta.id, 'codex-cli-native-speed');
+  assert.equal(typeof slotRegistrations[1].meta.inject, 'function');
 
   const renderer = slotRegistrations[0].renderer;
   const t = key => key;
@@ -188,12 +202,20 @@ test('module metadata and ctx.apply registrations', () => {
   assert.equal(el.props.t, t);
 });
 
-test('ConfigPage validates, saves trimmed paths, and resets to defaults', async () => {
+test('ConfigPage validates, saves all 7 fields, and resets to defaults', async () => {
   const harness = createReactHarness();
   const mutations = [];
   let snapshot = {
     status: 'ready',
-    value: { executable: '/usr/local/bin/codex', codexHome: '/Users/alice/.codex' },
+    value: {
+      executable: '/usr/local/bin/codex',
+      codexHome: '/Users/alice/.codex',
+      speedMode: 'standard',
+      outputVerbosity: 'default',
+      reasoningSummary: 'auto',
+      imageDetail: 'auto',
+      idleTimeoutSec: 600,
+    },
     revision: 7,
     writable: true,
   };
@@ -223,46 +245,89 @@ test('ConfigPage validates, saves trimmed paths, and resets to defaults', async 
 
   const getInputs = () => harness.findAll(n => n.type === 'input');
   const getButtons = () => harness.findAll(n => n.type === 'button');
+  const getBtn = label => getButtons().find(b => b.props.children[0] === label);
+  const getSaveBtn = () => getButtons().find(b => b.props.children[0] === 'save' || b.props.children[0] === 'saving');
+  const getResetBtn = () => getBtn('reset');
   const getStatuses = () => harness.findAll(n => n.type === 'p' && n.props.role === 'status');
+
+  // idleTimeoutSec uses text + numeric inputMode so partial edits are preserved without scroll-wheel mutation.
+  assert.equal(getInputs()[2].props.type, 'text');
+  assert.equal(getInputs()[2].props.inputMode, 'numeric');
+  assert.equal(getInputs()[2].props.autoComplete, 'off');
 
   // Invalid ~ and relative codexHome values are rejected client-side without calling mutate.
   getInputs()[1].props.onChange({ target: { value: '  ~/.codex-alt  ' } });
-  await getButtons()[0].props.onClick();
+  await getSaveBtn().props.onClick();
   assert.equal(mutations.length, 0);
   assert.equal(getStatuses().at(-1).props.children[0], 'invalidCodexHome');
 
   getInputs()[1].props.onChange({ target: { value: 'relative/.codex' } });
-  await getButtons()[0].props.onClick();
+  await getSaveBtn().props.onClick();
   assert.equal(mutations.length, 0);
   assert.equal(getStatuses().at(-1).props.children[0], 'invalidCodexHome');
 
-  // Valid trimmed paths call form.mutate with set ops and expected revision.
+  // Restore valid codexHome, then verify idleTimeoutSec rejects <30, >3600, decimals, and non-numeric strings.
+  getInputs()[1].props.onChange({ target: { value: '/Users/alice/.codex' } });
+  for (const bad of ['29', '3601', '12.5', 'abc', '']) {
+    getInputs()[2].props.onChange({ target: { value: bad } });
+    await getSaveBtn().props.onClick();
+    assert.equal(mutations.length, 0, `expected ${JSON.stringify(bad)} to be rejected`);
+    assert.equal(getStatuses().at(-1).props.children[0], 'invalidIdleTimeout');
+  }
+
+  // Valid trimmed paths + all 4 new fields + speedMode call form.mutate with set ops and expected revision.
   getInputs()[0].props.onChange({ target: { value: '  /opt/homebrew/bin/codex  ' } });
   getInputs()[1].props.onChange({ target: { value: '  /Users/alice/.codex-dsh  ' } });
-  await getButtons()[0].props.onClick();
+  getBtn('speedFast').props.onClick();
+  getBtn('verbosityHigh').props.onClick();
+  getBtn('reasoningSummaryDetailed').props.onClick();
+  getBtn('imageDetailOriginal').props.onClick();
+  getInputs()[2].props.onChange({ target: { value: '300' } });
+  await getSaveBtn().props.onClick();
 
   assert.equal(mutations.length, 1);
   assert.deepEqual(mutations[0], {
     ops: [
       { op: 'set', path: ['executable'], value: '/opt/homebrew/bin/codex' },
       { op: 'set', path: ['codexHome'], value: '/Users/alice/.codex-dsh' },
+      { op: 'set', path: ['speedMode'], value: 'fast' },
+      { op: 'set', path: ['outputVerbosity'], value: 'high' },
+      { op: 'set', path: ['reasoningSummary'], value: 'detailed' },
+      { op: 'set', path: ['imageDetail'], value: 'original' },
+      { op: 'set', path: ['idleTimeoutSec'], value: 300 },
     ],
     revision: 7,
   });
   assert.equal(getStatuses().at(-1).props.children[0], 'saveSuccess');
+  assert.equal(getBtn('verbosityHigh').props['aria-pressed'], true);
+  assert.equal(getBtn('reasoningSummaryDetailed').props['aria-pressed'], true);
+  assert.equal(getBtn('imageDetailOriginal').props['aria-pressed'], true);
+  assert.equal(getInputs()[2].props.value, '300');
 
-  // Reset calls form.mutate with unset ops and updated revision.
-  await getButtons()[1].props.onClick();
+  // Reset calls form.mutate with unset ops for all 7 fields and resets local state to defaults.
+  await getResetBtn().props.onClick();
   assert.equal(mutations.length, 2);
   assert.deepEqual(mutations[1], {
     ops: [
       { op: 'unset', path: ['executable'] },
       { op: 'unset', path: ['codexHome'] },
+      { op: 'unset', path: ['speedMode'] },
+      { op: 'unset', path: ['outputVerbosity'] },
+      { op: 'unset', path: ['reasoningSummary'] },
+      { op: 'unset', path: ['imageDetail'] },
+      { op: 'unset', path: ['idleTimeoutSec'] },
     ],
     revision: 8,
   });
   assert.equal(getInputs()[0].props.value, '');
   assert.equal(getInputs()[1].props.value, '');
+  assert.equal(getInputs()[2].props.value, '600');
+  assert.equal(getBtn('speedStandard').props['aria-pressed'], true);
+  assert.equal(getBtn('verbosityDefault').props['aria-pressed'], true);
+  assert.equal(getBtn('reasoningSummaryAuto').props['aria-pressed'], true);
+  assert.equal(getBtn('imageDetailAuto').props['aria-pressed'], true);
+  assert.equal(getSaveBtn().props.disabled, true);
+  assert.equal(getResetBtn().props.disabled, true);
   assert.equal(getStatuses().at(-1).props.children[0], 'resetSuccess');
 
   harness.unmount();
@@ -290,38 +355,220 @@ test('ConfigPage handles loading, unavailable, read-only, Windows paths, and mut
   };
   const getInputs = () => harness.findAll(n => n.type === 'input');
   const getButtons = () => harness.findAll(n => n.type === 'button');
+  const getSaveBtn = () => getButtons().find(b => b.props.children[0] === 'save' || b.props.children[0] === 'saving');
+  const getResetBtn = () => getButtons().find(b => b.props.children[0] === 'reset');
   const getStatuses = () => harness.findAll(n => n.type === 'p' && n.props.role === 'status');
 
   assert.equal(getStatuses()[0].props.children[0], 'loading');
-  assert.equal(getButtons()[0].props.disabled, true);
-  assert.equal(getButtons()[1].props.disabled, true);
+  assert.equal(getSaveBtn().props.disabled, true);
+  assert.equal(getResetBtn().props.disabled, true);
 
   emit({ status: 'unavailable', value: {}, revision: 1, writable: false });
   assert.equal(getStatuses()[0].props.children[0], 'unavailable');
   assert.equal(getInputs()[0].props.disabled, true);
 
-  emit({ status: 'ready', value: { executable: 'codex', codexHome: '' }, revision: 2, writable: false });
+  emit({
+    status: 'ready',
+    value: {
+      executable: 'codex',
+      codexHome: '',
+      speedMode: 'standard',
+      outputVerbosity: 'low',
+      reasoningSummary: 'concise',
+      imageDetail: 'high',
+      idleTimeoutSec: 120,
+    },
+    revision: 2,
+    writable: false,
+  });
   assert.equal(getStatuses()[0].props.children[0], 'readOnly');
   assert.equal(getInputs()[0].props.value, 'codex');
-  assert.equal(getButtons()[0].props.disabled, true);
-  assert.equal(getButtons()[1].props.disabled, true);
+  assert.equal(getInputs()[2].props.value, '120');
+  assert.equal(getButtons().find(b => b.props.children[0] === 'verbosityLow').props['aria-pressed'], true);
+  assert.equal(getButtons().find(b => b.props.children[0] === 'reasoningSummaryConcise').props['aria-pressed'], true);
+  assert.equal(getButtons().find(b => b.props.children[0] === 'imageDetailHigh').props['aria-pressed'], true);
+  assert.equal(getSaveBtn().props.disabled, true);
+  assert.equal(getResetBtn().props.disabled, true);
 
-  emit({ status: 'ready', value: { executable: 'codex', codexHome: '' }, revision: 2, writable: true });
-  assert.equal(getButtons()[0].props.disabled, true); // unchanged
-  assert.equal(getButtons()[1].props.disabled, false); // executable is non-empty
+  emit({
+    status: 'ready',
+    value: {
+      executable: 'codex',
+      codexHome: '',
+      speedMode: 'standard',
+      outputVerbosity: 'low',
+      reasoningSummary: 'concise',
+      imageDetail: 'high',
+      idleTimeoutSec: 120,
+    },
+    revision: 2,
+    writable: true,
+  });
+  assert.equal(getSaveBtn().props.disabled, true); // unchanged
+  assert.equal(getResetBtn().props.disabled, false); // non-default values present
 
   // Accepts Windows absolute path and handles false / thrown errors without leaking stack traces.
   getInputs()[1].props.onChange({ target: { value: 'C:\\Users\\alice\\.codex' } });
-  await getButtons()[0].props.onClick();
+  await getSaveBtn().props.onClick();
   assert.equal(getStatuses().at(-1).props.children[0], 'saveRejected');
 
   mutateImpl = async () => {
     throw new Error('INTERNAL_STACK_SECRET');
   };
-  await getButtons()[0].props.onClick();
+  await getSaveBtn().props.onClick();
   const errorText = getStatuses().at(-1).props.children[0];
   assert.equal(errorText, 'saveFailed');
   assert.ok(!errorText.includes('INTERNAL_STACK_SECRET'));
 
+  harness.unmount();
+});
+
+test('SpeedShortcut lightning button renders only for codex-cli-native and toggles speedMode live', async () => {
+  const harness = createReactHarness();
+  const setCalls = [];
+  let formSnap = { status: 'ready', value: { speedMode: 'standard' }, revision: 1, writable: true };
+  const formListeners = new Set();
+  const form = {
+    getSnapshot: () => formSnap,
+    subscribe(fn) { formListeners.add(fn); return () => formListeners.delete(fn); },
+    async set(field, value) {
+      setCalls.push([field, value]);
+      formSnap = { ...formSnap, value: { ...formSnap.value, [field]: value }, revision: formSnap.revision + 1 };
+      for (const fn of formListeners) fn();
+      return true;
+    },
+  };
+  let dirSnap = { current: { provider: 'openai-codex', model: 'gpt-6-sol' } };
+  const dirListeners = new Set();
+  const store = {
+    getSnapshot: () => dirSnap,
+    subscribe(fn) { dirListeners.add(fn); return () => dirListeners.delete(fn); },
+  };
+  const modelDirectories = {
+    directoryFor(id) {
+      if (id === 'bad') throw new Error('no scope');
+      return { store };
+    },
+  };
+
+  const { slotRegistrations } = setupPlugin(harness.React, form, { modelDirectories });
+  const shortcut = slotRegistrations[1];
+  // Safe when sessionId is undefined or directoryFor throws.
+  assert.equal(shortcut.meta.inject(undefined).directory, null);
+  assert.equal(shortcut.meta.inject('bad').directory, null);
+
+  const injected = shortcut.meta.inject('sess-1');
+  harness.mount(harness.React.createElement(shortcut.renderer, { ...injected, t: k => k, locked: false }));
+  // Hidden when another provider is selected.
+  assert.equal(harness.getTree(), null);
+
+  // Appears when codex-cli-native is selected and toggles standard <-> fast.
+  dirSnap = { current: { provider: 'codex-cli-native', model: 'gpt-6-sol' } };
+  for (const fn of dirListeners) fn();
+  let btn = harness.findAll(n => n.type === 'button')[0];
+  assert.ok(btn);
+  assert.equal(btn.props['data-speed'], 'standard');
+  assert.equal(btn.props['aria-pressed'], false);
+
+  await btn.props.onClick();
+  assert.deepEqual(setCalls, [['speedMode', 'fast']]);
+  btn = harness.findAll(n => n.type === 'button')[0];
+  assert.equal(btn.props['data-speed'], 'fast');
+  assert.equal(btn.props['aria-pressed'], true);
+
+  await btn.props.onClick();
+  assert.deepEqual(setCalls, [['speedMode', 'fast'], ['speedMode', 'standard']]);
+  harness.unmount();
+});
+
+test('ConfigPage fences expected revision at dirty base when external updates advance snapshot', async () => {
+  const harness = createReactHarness();
+  const seenRevisions = [];
+  let snapshot = {
+    status: 'ready',
+    value: {
+      executable: '/usr/local/bin/codex',
+      codexHome: '',
+      speedMode: 'standard',
+      outputVerbosity: 'default',
+      reasoningSummary: 'auto',
+      imageDetail: 'auto',
+      idleTimeoutSec: 600,
+    },
+    revision: 7,
+    writable: true,
+  };
+  const listeners = new Set();
+  const form = {
+    getSnapshot: () => snapshot,
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    async mutate(ops, revision) {
+      seenRevisions.push(revision);
+      return revision === snapshot.revision;
+    },
+  };
+
+  const { slotRegistrations } = setupPlugin(harness.React, form);
+  harness.mount(slotRegistrations[0].renderer({ view: 'page', t: k => k }));
+
+  const getInputs = () => harness.findAll(n => n.type === 'input');
+  const getSaveBtn = () => harness.findAll(n => n.type === 'button').find(b => b.props.children[0] === 'save' || b.props.children[0] === 'saving');
+  const getStatuses = () => harness.findAll(n => n.type === 'p' && n.props.role === 'status');
+
+  // Edit executable at revision 7 so ConfigPage becomes dirty.
+  getInputs()[0].props.onChange({ target: { value: '/opt/homebrew/bin/codex' } });
+
+  // External update (e.g. SpeedShortcut) bumps snapshot to revision 8 while dirty === true.
+  snapshot = { ...snapshot, value: { ...snapshot.value, speedMode: 'fast' }, revision: 8 };
+  for (const fn of listeners) fn();
+
+  // Clicking Save submits base revision 7 (not 8) so host rejects stale mutation cleanly.
+  await getSaveBtn().props.onClick();
+  assert.deepEqual(seenRevisions, [7]);
+  assert.equal(getStatuses().at(-1).props.children[0], 'saveRejected');
+  harness.unmount();
+});
+
+test('SpeedShortcut ignores rapid duplicate clicks while form.set is pending', async () => {
+  const harness = createReactHarness();
+  const setCalls = [];
+  let resolvePending;
+  let formSnap = { status: 'ready', value: { speedMode: 'standard' }, revision: 1, writable: true };
+  const formListeners = new Set();
+  const form = {
+    getSnapshot: () => formSnap,
+    subscribe(fn) { formListeners.add(fn); return () => formListeners.delete(fn); },
+    set(field, value) {
+      setCalls.push([field, value]);
+      return new Promise(resolve => {
+        resolvePending = () => {
+          formSnap = { ...formSnap, value: { ...formSnap.value, [field]: value }, revision: formSnap.revision + 1 };
+          for (const fn of formListeners) fn();
+          resolve(true);
+        };
+      });
+    },
+  };
+  const store = {
+    getSnapshot: () => ({ current: { provider: 'codex-cli-native', model: 'gpt-6-sol' } }),
+    subscribe: () => () => {},
+  };
+
+  const { slotRegistrations } = setupPlugin(harness.React, form, { modelDirectories: { directoryFor: () => ({ store }) } });
+  const shortcut = slotRegistrations[1];
+  const injected = shortcut.meta.inject('sess-1');
+  harness.mount(harness.React.createElement(shortcut.renderer, { ...injected, t: k => k, locked: false }));
+
+  const btn = harness.findAll(n => n.type === 'button')[0];
+  const first = btn.props.onClick();
+  const second = btn.props.onClick();
+  assert.equal(setCalls.length, 1);
+
+  resolvePending();
+  await Promise.all([first, second]);
+  assert.deepEqual(setCalls, [['speedMode', 'fast']]);
   harness.unmount();
 });

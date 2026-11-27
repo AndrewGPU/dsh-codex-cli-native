@@ -11,8 +11,10 @@ const APP_CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/co
 
 function mockSubprocess(configResult, options = {}) {
   const specs = [];
+  const sent = [];
   return {
     specs,
+    sent,
     async resolveExecutable(cmd, env, signal) {
       if (options.resolveExecutable) return options.resolveExecutable(cmd, env, signal);
       return cmd;
@@ -28,6 +30,8 @@ function mockSubprocess(configResult, options = {}) {
         let idx;
         while ((idx = buf.indexOf('\n')) >= 0) {
           const msg = JSON.parse(buf.slice(0, idx)); buf = buf.slice(idx + 1);
+          sent.push(msg);
+          options.onMethod?.(msg);
           if (msg.method === 'initialize') {
             if (!options.hangInit) stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
           }
@@ -92,19 +96,25 @@ test('createOpen rejects missing/non-directory home, invalid config, cleans up c
       },
     });
     let dynHome = root;
+    let dynSpeed = 'standard';
     const volatileConfig = {
       executable: { get: () => ' /bin/codex ' },
       codexHome: { get: () => dynHome },
+      speedMode: { get: () => dynSpeed },
     };
     const openVolatile = createOpen(validSub, volatileConfig, new AbortController().signal);
+    assert.equal(openVolatile.speedMode(), 'standard');
+    dynSpeed = 'fast';
+    assert.equal(openVolatile.speedMode(), 'fast');
     const client = await openVolatile();
     const spec = validSub.specs[0];
     assert.deepEqual(spec.argv.slice(0, 4), ['/bin/codex', 'app-server', '--listen', 'stdio://']);
     assert.ok(!spec.argv.includes('--disable'));
     assert.ok(!spec.argv.includes('model_provider="openai"'));
     assert.ok(spec.argv.includes('features.apps=false'));
+    assert.ok(!spec.argv.some(arg => arg.startsWith('model_verbosity=')));
     assert.equal(spec.env.NODE_USE_ENV_PROXY, undefined);
-    assert.deepEqual(client.config, { modelProvider: 'sub2api', model: 'gpt-5.4' });
+    assert.deepEqual(client.config, { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: null });
     assert.ok((await stat(spec.cwd)).isDirectory());
     await client.close();
     await assert.rejects(stat(spec.cwd));
@@ -116,8 +126,10 @@ test('createOpen rejects missing/non-directory home, invalid config, cleans up c
     await assert.rejects(openVolatile(), /目录不存在/);
 
     const ac = new AbortController();
-    const abortSub = mockSubprocess({}, { hangConfig: true });
-    setTimeout(() => ac.abort(), 10);
+    const abortSub = mockSubprocess({}, {
+      hangConfig: true,
+      onMethod: msg => { if (msg.method === 'config/read') ac.abort(); },
+    });
     await assert.rejects(createOpen(abortSub, { executable: '/bin/codex', codexHome: root }, ac.signal)(), { name: 'AbortError' });
     await assert.rejects(stat(abortSub.specs[0].cwd));
   } finally {
@@ -196,7 +208,7 @@ test('isolated official CLI initializes and reports no account', { skip: !localC
     },
   };
   const open = createOpen(subprocess, { executable: localCli, codexHome: home }, new AbortController().signal);
-  const client = await open(AbortSignal.timeout(15000));
+  const client = await open(AbortSignal.timeout(15000), { experimentalApi: true });
   try {
     const result = await client.request('account/read', { refreshToken: false }, 5000);
     assert.equal(result.account, null);
@@ -206,4 +218,93 @@ test('isolated official CLI initializes and reports no account', { skip: !localC
   }
   assert.equal(cwdTracker.length, 1);
   await assert.rejects(stat(cwdTracker[0]));
+});
+
+test('preferences, model_verbosity, modelContextWindow, experimentalApi, and persistent lifetime', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-pref-'));
+  try {
+    let prefs = {
+      speedMode: 'standard',
+      outputVerbosity: 'default',
+      reasoningSummary: 'auto',
+      imageDetail: 'auto',
+      idleTimeoutSec: 600,
+    };
+    const sub = mockSubprocess({
+      config: { model_provider: 'openai', model: 'gpt-5.4', web_search: 'disabled', model_context_window: 272000 },
+    });
+    const lifetime = new AbortController();
+    const open = createOpen(sub, {
+      executable: '/bin/codex',
+      codexHome: root,
+      speedMode: { get: () => prefs.speedMode },
+      outputVerbosity: { get: () => prefs.outputVerbosity },
+      reasoningSummary: { get: () => prefs.reasoningSummary },
+      imageDetail: { get: () => prefs.imageDetail },
+      idleTimeoutSec: { get: () => prefs.idleTimeoutSec },
+    }, lifetime.signal);
+
+    assert.deepEqual(open.preferences(), {
+      speedMode: 'standard',
+      outputVerbosity: 'default',
+      reasoningSummary: 'auto',
+      imageDetail: 'auto',
+      idleTimeoutMs: 600000,
+    });
+
+    prefs = {
+      speedMode: 'fast',
+      outputVerbosity: 'high',
+      reasoningSummary: 'concise',
+      imageDetail: 'original',
+      idleTimeoutSec: 120.4,
+    };
+    assert.deepEqual(open.preferences(), {
+      speedMode: 'fast',
+      outputVerbosity: 'high',
+      reasoningSummary: 'concise',
+      imageDetail: 'original',
+      idleTimeoutMs: 120000,
+    });
+    assert.equal(open.speedMode(), 'fast');
+
+    // Out-of-range / invalid values fall back to defaults.
+    prefs.idleTimeoutSec = 10;
+    prefs.outputVerbosity = 'invalid';
+    assert.equal(open.preferences().idleTimeoutMs, 600000);
+    assert.equal(open.preferences().outputVerbosity, 'default');
+
+    prefs.outputVerbosity = 'high';
+    const req1 = new AbortController();
+    const client = await open(req1.signal, { experimentalApi: true, persistent: true });
+    assert.ok(sub.specs[0].argv.includes('model_verbosity="high"'));
+    assert.deepEqual(sub.sent[0].params.capabilities, { experimentalApi: true });
+    assert.deepEqual(client.config, { modelProvider: 'openai', model: 'gpt-5.4', modelContextWindow: 272000 });
+
+    // Persistent client survives requestSignal abort after open() returns, and closes on lifetime abort.
+    req1.abort();
+    await new Promise(resolve => setTimeout(resolve, 15));
+    let settled = false;
+    client.closed.then(() => { settled = true; });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(settled, false);
+    lifetime.abort();
+    assert.match((await client.closed).message, /cancelled/);
+    await client.close();
+    await assert.rejects(stat(sub.specs[0].cwd));
+
+    // Persistent startup still aborts if requestSignal fires during startup (init or config/read).
+    for (const [hang, method] of [[{ hangInit: true }, 'initialize'], [{ hangConfig: true }, 'config/read']]) {
+      const ac = new AbortController();
+      const abortSub = mockSubprocess({ config: { web_search: 'disabled' } }, {
+        ...hang,
+        onMethod: msg => { if (msg.method === method) ac.abort(); },
+      });
+      const openAbort = createOpen(abortSub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+      await assert.rejects(openAbort(ac.signal, { persistent: true }), { name: 'AbortError' });
+      await assert.rejects(stat(abortSub.specs[0].cwd));
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

@@ -17,7 +17,34 @@ window.__ModuleLoader__.load({
         codexHomeLabel: 'CODEX_HOME directory',
         codexHomePlaceholder: '/Users/yourname/.codex',
         codexHomeHint: 'Optional. Absolute path to your Codex login and configuration directory (leave blank for default ~/.codex; do not use ~).',
+        speedModeLabel: 'Speed mode',
+        speedStandard: 'Standard',
+        speedFast: 'Fast',
+        speedHint: 'Fast mode sends priority serviceTier via official Codex CLI. You can also toggle it with the lightning button beside the model selector.',
+        speedShortcutToFast: 'Fast mode · Standard → Fast (priority)',
+        speedShortcutToStandard: 'Fast mode · Fast → Standard',
+        outputVerbosityLabel: 'Output verbosity',
+        verbosityDefault: 'Default',
+        verbosityLow: 'Low',
+        verbosityMedium: 'Medium',
+        verbosityHigh: 'High',
+        outputVerbosityHint: 'Controls how verbose Codex responses are when supported by the model.',
+        reasoningSummaryLabel: 'Reasoning summary',
+        reasoningSummaryAuto: 'Auto',
+        reasoningSummaryConcise: 'Concise',
+        reasoningSummaryDetailed: 'Detailed',
+        reasoningSummaryNone: 'None',
+        reasoningSummaryHint: 'Controls whether and how reasoning summaries are requested from Codex.',
+        imageDetailLabel: 'Image detail',
+        imageDetailAuto: 'Auto',
+        imageDetailLow: 'Low',
+        imageDetailHigh: 'High',
+        imageDetailOriginal: 'Original',
+        imageDetailHint: 'Controls vision detail level for image attachments.',
+        idleTimeoutLabel: 'Idle timeout (seconds)',
+        idleTimeoutHint: 'Whole number between 30 and 3600 seconds (default: 600).',
         invalidCodexHome: 'CODEX_HOME must be an absolute path (for example /Users/yourname/.codex or C:\\Users\\yourname\\.codex) and must not start with ~.',
+        invalidIdleTimeout: 'Idle timeout must be a whole number between 30 and 3600 seconds.',
         save: 'Save',
         saving: 'Saving…',
         reset: 'Reset to defaults',
@@ -37,7 +64,34 @@ window.__ModuleLoader__.load({
         codexHomeLabel: 'CODEX_HOME 目录',
         codexHomePlaceholder: '/Users/yourname/.codex',
         codexHomeHint: '可选。Codex 登录与配置目录的绝对路径（留空使用默认 ~/.codex；不可填写以 ~ 开头的路径）。',
+        speedModeLabel: '速度模式',
+        speedStandard: '标准',
+        speedFast: '加速 (Fast)',
+        speedHint: '加速模式会通过官方 Codex CLI 传递 priority 加速档位；也可以直接在输入框模型选择器旁的闪电按钮一键切换。',
+        speedShortcutToFast: '加速模式 · 标准 → 加速 (Fast)',
+        speedShortcutToStandard: '加速模式 · 加速 → 标准',
+        outputVerbosityLabel: '输出详略度',
+        verbosityDefault: '默认',
+        verbosityLow: '简洁',
+        verbosityMedium: '适中',
+        verbosityHigh: '详细',
+        outputVerbosityHint: '控制模型回复的详略程度（当所选模型支持时生效）。',
+        reasoningSummaryLabel: '推理摘要',
+        reasoningSummaryAuto: '自动',
+        reasoningSummaryConcise: '精简',
+        reasoningSummaryDetailed: '详细',
+        reasoningSummaryNone: '关闭',
+        reasoningSummaryHint: '控制是否向 Codex 请求推理摘要及其详细程度。',
+        imageDetailLabel: '图片细节度',
+        imageDetailAuto: '自动',
+        imageDetailLow: '低',
+        imageDetailHigh: '高',
+        imageDetailOriginal: '原图',
+        imageDetailHint: '控制发送图片附件时的视觉解析细节度。',
+        idleTimeoutLabel: '空闲超时（秒）',
+        idleTimeoutHint: '30 到 3600 之间的整数秒数（默认：600）。',
         invalidCodexHome: 'CODEX_HOME 必须是绝对路径（例如 /Users/yourname/.codex 或 C:\\Users\\yourname\\.codex），且不能以 ~ 开头。',
+        invalidIdleTimeout: '空闲超时必须是 30 到 3600 之间的整数（秒）。',
         save: '保存',
         saving: '正在保存…',
         reset: '恢复默认',
@@ -57,16 +111,90 @@ window.__ModuleLoader__.load({
 .codex-cli-config input{width:100%;box-sizing:border-box}
 .codex-cli-config input:disabled{opacity:.55;cursor:not-allowed}
 .codex-cli-config .actions{display:flex;flex-wrap:wrap;gap:8px}
+.codex-cli-config .choices{display:flex;flex-wrap:wrap;gap:8px}
 .codex-cli-config button{cursor:pointer}
-.codex-cli-config button.primary{border-color:var(--dsw-alias-state-business-primary)}
+.codex-cli-config button.primary,.codex-cli-config button[aria-pressed="true"]{border-color:var(--dsw-alias-state-business-primary)}
 .codex-cli-config button:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
 .codex-cli-config button:disabled{opacity:.55;cursor:not-allowed}
 .codex-cli-config button:focus-visible,.codex-cli-config input:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
 .codex-cli-config .error{color:var(--dsw-alias-state-error-primary)}
 .codex-cli-config .success{color:var(--dsw-alias-state-business-primary)}`;
 
+    const shortcutCss = `.codexCliNativeSpeedSeat{display:inline-flex;align-items:center;flex:none}
+.codexCliNativeSpeedBtn{display:inline-flex;align-items:center;justify-content:center;min-width:25px;min-height:27px;padding:2px 5px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary,CanvasText);font:inherit;cursor:pointer}
+.codexCliNativeSpeedBtn svg{width:14px;height:14px;display:block}
+.codexCliNativeSpeedBtn[data-speed="standard"] svg{fill:none;stroke:currentColor;stroke-width:1.1}
+.codexCliNativeSpeedBtn[data-speed="fast"]{color:var(--dsw-alias-state-business-primary,var(--dsw-alias-label-primary,CanvasText))}
+.codexCliNativeSpeedBtn[data-speed="fast"] svg{fill:currentColor;stroke:none}
+.codexCliNativeSpeedBtn:hover:not(:disabled){background:color-mix(in srgb,currentColor 10%,transparent)}
+.codexCliNativeSpeedBtn:focus-visible{outline:2px solid currentColor;outline-offset:1px}
+.codexCliNativeSpeedBtn:disabled{cursor:default;opacity:.5}
+[data-slot="conversation.input.right"]:has(.codexCliNativeSpeedSeat){display:flex;align-items:center}
+div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[data-slot="conversation.input.model"]){column-gap:0}`;
+
+    const boltPath = 'M9.58 1.077a.75.75 0 0 1 .405.82L9.165 6h4.085a.75.75 0 0 1 .567 1.241l-6.5 7.5a.75.75 0 0 1-1.302-.638L6.835 10H2.75a.75.75 0 0 1-.567-1.241l6.5-7.5a.75.75 0 0 1 .897-.182Z';
+    const DEFAULT_IDLE_TIMEOUT = 600;
+    const MIN_IDLE_TIMEOUT = 30;
+    const MAX_IDLE_TIMEOUT = 3600;
+    const SPEED_OPTIONS = [
+      ['standard', 'speedStandard'],
+      ['fast', 'speedFast'],
+    ];
+    const VERBOSITY_OPTIONS = [
+      ['default', 'verbosityDefault'],
+      ['low', 'verbosityLow'],
+      ['medium', 'verbosityMedium'],
+      ['high', 'verbosityHigh'],
+    ];
+    const REASONING_SUMMARY_OPTIONS = [
+      ['auto', 'reasoningSummaryAuto'],
+      ['concise', 'reasoningSummaryConcise'],
+      ['detailed', 'reasoningSummaryDetailed'],
+      ['none', 'reasoningSummaryNone'],
+    ];
+    const IMAGE_DETAIL_OPTIONS = [
+      ['auto', 'imageDetailAuto'],
+      ['low', 'imageDetailLow'],
+      ['high', 'imageDetailHigh'],
+      ['original', 'imageDetailOriginal'],
+    ];
+
     function stringValue(value) {
       return typeof value === 'string' ? value : '';
+    }
+
+    function choiceValue(value, options, fallback) {
+      return options.some(([key]) => key === value) ? value : fallback;
+    }
+
+    function speedValue(value) {
+      return value === 'fast' ? 'fast' : 'standard';
+    }
+
+    function verbosityValue(value) {
+      return choiceValue(value, VERBOSITY_OPTIONS, 'default');
+    }
+
+    function reasoningSummaryValue(value) {
+      return choiceValue(value, REASONING_SUMMARY_OPTIONS, 'auto');
+    }
+
+    function imageDetailValue(value) {
+      return choiceValue(value, IMAGE_DETAIL_OPTIONS, 'auto');
+    }
+
+    function idleTimeoutValue(value) {
+      return typeof value === 'number' && Number.isInteger(value) && value >= MIN_IDLE_TIMEOUT && value <= MAX_IDLE_TIMEOUT
+        ? value
+        : DEFAULT_IDLE_TIMEOUT;
+    }
+
+    function parseIdleTimeout(raw) {
+      const trimmed = typeof raw === 'string' ? raw.trim() : String(raw ?? '').trim();
+      if (!/^\d+$/.test(trimmed)) return null;
+      const num = Number(trimmed);
+      if (!Number.isSafeInteger(num) || num < MIN_IDLE_TIMEOUT || num > MAX_IDLE_TIMEOUT) return null;
+      return num;
     }
 
     function isAbsolutePath(value) {
@@ -89,11 +217,17 @@ window.__ModuleLoader__.load({
       const [snap, setSnap] = React.useState(() => readSnapshot(form));
       const [executable, setExecutable] = React.useState(() => stringValue(snap.value?.executable));
       const [codexHome, setCodexHome] = React.useState(() => stringValue(snap.value?.codexHome));
+      const [speedMode, setSpeedMode] = React.useState(() => speedValue(snap.value?.speedMode));
+      const [outputVerbosity, setOutputVerbosity] = React.useState(() => verbosityValue(snap.value?.outputVerbosity));
+      const [reasoningSummary, setReasoningSummary] = React.useState(() => reasoningSummaryValue(snap.value?.reasoningSummary));
+      const [imageDetail, setImageDetail] = React.useState(() => imageDetailValue(snap.value?.imageDetail));
+      const [idleTimeoutSec, setIdleTimeoutSec] = React.useState(() => String(idleTimeoutValue(snap.value?.idleTimeoutSec)));
       const [dirty, setDirty] = React.useState(false);
       const [saving, setSaving] = React.useState(false);
       const [feedback, setFeedback] = React.useState(null);
       const aliveRef = React.useRef(false);
       const savingRef = React.useRef(false);
+      const baseRevisionRef = React.useRef(snap.revision);
 
       React.useEffect(() => {
         aliveRef.current = true;
@@ -116,20 +250,64 @@ window.__ModuleLoader__.load({
       const isWritable = isReady && Boolean(snap.writable);
       const savedExecutable = isReady ? stringValue(snap.value?.executable) : '';
       const savedCodexHome = isReady ? stringValue(snap.value?.codexHome) : '';
+      const savedSpeedMode = isReady ? speedValue(snap.value?.speedMode) : 'standard';
+      const savedOutputVerbosity = isReady ? verbosityValue(snap.value?.outputVerbosity) : 'default';
+      const savedReasoningSummary = isReady ? reasoningSummaryValue(snap.value?.reasoningSummary) : 'auto';
+      const savedImageDetail = isReady ? imageDetailValue(snap.value?.imageDetail) : 'auto';
+      const savedIdleTimeoutSec = isReady ? idleTimeoutValue(snap.value?.idleTimeoutSec) : DEFAULT_IDLE_TIMEOUT;
 
       React.useEffect(() => {
         if (!isReady || dirty) return;
+        baseRevisionRef.current = snap.revision;
         setExecutable(savedExecutable);
         setCodexHome(savedCodexHome);
-      }, [isReady, dirty, savedExecutable, savedCodexHome]);
+        setSpeedMode(savedSpeedMode);
+        setOutputVerbosity(savedOutputVerbosity);
+        setReasoningSummary(savedReasoningSummary);
+        setImageDetail(savedImageDetail);
+        setIdleTimeoutSec(String(savedIdleTimeoutSec));
+      }, [
+        isReady,
+        dirty,
+        snap.revision,
+        savedExecutable,
+        savedCodexHome,
+        savedSpeedMode,
+        savedOutputVerbosity,
+        savedReasoningSummary,
+        savedImageDetail,
+        savedIdleTimeoutSec,
+      ]);
 
       const nextExecutable = executable.trim();
       const nextCodexHome = codexHome.trim();
-      const unchanged = nextExecutable === savedExecutable && nextCodexHome === savedCodexHome;
-      const bothEmpty = nextExecutable === '' && nextCodexHome === '' && savedExecutable === '' && savedCodexHome === '';
+      const nextIdleTimeoutStr = idleTimeoutSec.trim();
+      const parsedIdleTimeout = parseIdleTimeout(idleTimeoutSec);
+      const unchanged = nextExecutable === savedExecutable
+        && nextCodexHome === savedCodexHome
+        && speedMode === savedSpeedMode
+        && outputVerbosity === savedOutputVerbosity
+        && reasoningSummary === savedReasoningSummary
+        && imageDetail === savedImageDetail
+        && parsedIdleTimeout !== null
+        && parsedIdleTimeout === savedIdleTimeoutSec;
+      const allDefault = nextExecutable === ''
+        && nextCodexHome === ''
+        && savedExecutable === ''
+        && savedCodexHome === ''
+        && speedMode === 'standard'
+        && savedSpeedMode === 'standard'
+        && outputVerbosity === 'default'
+        && savedOutputVerbosity === 'default'
+        && reasoningSummary === 'auto'
+        && savedReasoningSummary === 'auto'
+        && imageDetail === 'auto'
+        && savedImageDetail === 'auto'
+        && nextIdleTimeoutStr === String(DEFAULT_IDLE_TIMEOUT)
+        && savedIdleTimeoutSec === DEFAULT_IDLE_TIMEOUT;
       const inputsDisabled = !isWritable || saving;
       const saveDisabled = !isWritable || saving || unchanged;
-      const resetDisabled = !isWritable || saving || bothEmpty;
+      const resetDisabled = !isWritable || saving || allDefault;
 
       async function runMutation(ops, nextValues, successKey) {
         if (savingRef.current || !isWritable || !form || typeof form.mutate !== 'function') return;
@@ -137,11 +315,17 @@ window.__ModuleLoader__.load({
         setSaving(true);
         setFeedback(null);
         try {
-          const ok = await form.mutate(ops, snap.revision);
+          const expectedRevision = dirty ? baseRevisionRef.current : snap.revision;
+          const ok = await form.mutate(ops, expectedRevision);
           if (!aliveRef.current) return;
           if (ok) {
             setExecutable(nextValues.executable);
             setCodexHome(nextValues.codexHome);
+            setSpeedMode(nextValues.speedMode);
+            setOutputVerbosity(nextValues.outputVerbosity);
+            setReasoningSummary(nextValues.reasoningSummary);
+            setImageDetail(nextValues.imageDetail);
+            setIdleTimeoutSec(nextValues.idleTimeoutSec);
             setDirty(false);
             setFeedback({ kind: 'success', text: t(successKey) });
           } else {
@@ -162,12 +346,29 @@ window.__ModuleLoader__.load({
           setFeedback({ kind: 'error', text: t('invalidCodexHome') });
           return;
         }
+        if (parsedIdleTimeout === null) {
+          setFeedback({ kind: 'error', text: t('invalidIdleTimeout') });
+          return;
+        }
         await runMutation(
           [
             { op: 'set', path: ['executable'], value: nextExecutable },
             { op: 'set', path: ['codexHome'], value: nextCodexHome },
+            { op: 'set', path: ['speedMode'], value: speedMode },
+            { op: 'set', path: ['outputVerbosity'], value: outputVerbosity },
+            { op: 'set', path: ['reasoningSummary'], value: reasoningSummary },
+            { op: 'set', path: ['imageDetail'], value: imageDetail },
+            { op: 'set', path: ['idleTimeoutSec'], value: parsedIdleTimeout },
           ],
-          { executable: nextExecutable, codexHome: nextCodexHome },
+          {
+            executable: nextExecutable,
+            codexHome: nextCodexHome,
+            speedMode,
+            outputVerbosity,
+            reasoningSummary,
+            imageDetail,
+            idleTimeoutSec: String(parsedIdleTimeout),
+          },
           'saveSuccess',
         );
       }
@@ -178,9 +379,42 @@ window.__ModuleLoader__.load({
           [
             { op: 'unset', path: ['executable'] },
             { op: 'unset', path: ['codexHome'] },
+            { op: 'unset', path: ['speedMode'] },
+            { op: 'unset', path: ['outputVerbosity'] },
+            { op: 'unset', path: ['reasoningSummary'] },
+            { op: 'unset', path: ['imageDetail'] },
+            { op: 'unset', path: ['idleTimeoutSec'] },
           ],
-          { executable: '', codexHome: '' },
+          {
+            executable: '',
+            codexHome: '',
+            speedMode: 'standard',
+            outputVerbosity: 'default',
+            reasoningSummary: 'auto',
+            imageDetail: 'auto',
+            idleTimeoutSec: String(DEFAULT_IDLE_TIMEOUT),
+          },
           'resetSuccess',
+        );
+      }
+
+      function renderChoiceField(labelKey, value, options, onSelect, hintKey) {
+        return h('div', { className: 'field' },
+          h('label', null, t(labelKey)),
+          h('div', { className: 'choices', role: 'group', 'aria-label': t(labelKey) },
+            options.map(([optValue, textKey]) => h('button', {
+              key: optValue,
+              type: 'button',
+              disabled: inputsDisabled,
+              'aria-pressed': value === optValue,
+              onClick: () => {
+                onSelect(optValue);
+                setDirty(true);
+                setFeedback(null);
+              },
+            }, t(textKey))),
+          ),
+          h('p', { className: 'hint' }, t(hintKey)),
         );
       }
 
@@ -226,6 +460,28 @@ window.__ModuleLoader__.load({
           ),
           h('p', { className: 'hint' }, t('codexHomeHint')),
         ),
+        renderChoiceField('speedModeLabel', speedMode, SPEED_OPTIONS, setSpeedMode, 'speedHint'),
+        renderChoiceField('outputVerbosityLabel', outputVerbosity, VERBOSITY_OPTIONS, setOutputVerbosity, 'outputVerbosityHint'),
+        renderChoiceField('reasoningSummaryLabel', reasoningSummary, REASONING_SUMMARY_OPTIONS, setReasoningSummary, 'reasoningSummaryHint'),
+        renderChoiceField('imageDetailLabel', imageDetail, IMAGE_DETAIL_OPTIONS, setImageDetail, 'imageDetailHint'),
+        h('div', { className: 'field' },
+          h('label', null, t('idleTimeoutLabel'),
+            h('input', {
+              type: 'text',
+              inputMode: 'numeric',
+              autoComplete: 'off',
+              value: idleTimeoutSec,
+              disabled: inputsDisabled,
+              'aria-label': t('idleTimeoutLabel'),
+              onChange: event => {
+                setIdleTimeoutSec(event.target.value);
+                setDirty(true);
+                setFeedback(null);
+              },
+            }),
+          ),
+          h('p', { className: 'hint' }, t('idleTimeoutHint')),
+        ),
         h('div', { className: 'actions' },
           h('button', {
             type: 'button',
@@ -247,6 +503,94 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function SpeedShortcut({ directory, configForms, t, locked }) {
+      const form = configForms && typeof configForms.get === 'function' ? configForms.get(formId) : null;
+      const [dirSnap, setDirSnap] = React.useState(() => directory?.getSnapshot?.() ?? null);
+      const [formSnap, setFormSnap] = React.useState(() => readSnapshot(form));
+      const [busy, setBusy] = React.useState(false);
+      const aliveRef = React.useRef(false);
+      const busyRef = React.useRef(false);
+
+      React.useEffect(() => {
+        aliveRef.current = true;
+        setDirSnap(directory?.getSnapshot?.() ?? null);
+        if (!directory || typeof directory.subscribe !== 'function') return () => { aliveRef.current = false; };
+        const unsub = directory.subscribe(() => {
+          if (aliveRef.current) setDirSnap(directory.getSnapshot());
+        });
+        return () => {
+          aliveRef.current = false;
+          if (typeof unsub === 'function') unsub();
+        };
+      }, [directory]);
+
+      React.useEffect(() => {
+        setFormSnap(readSnapshot(form));
+        if (!form || typeof form.subscribe !== 'function') return;
+        const unsub = form.subscribe(() => {
+          if (aliveRef.current) setFormSnap(readSnapshot(form));
+        });
+        return () => { if (typeof unsub === 'function') unsub(); };
+      }, [form]);
+
+      const current = dirSnap?.current;
+      const visible = current?.provider === formId && formSnap.status === 'ready';
+
+      React.useEffect(() => {
+        if (!visible || typeof document === 'undefined' || !document.head) return;
+        const style = document.createElement('style');
+        style.textContent = shortcutCss;
+        document.head.append(style);
+        return () => style.remove();
+      }, [visible]);
+
+      if (!visible) return null;
+
+      const speed = speedValue(formSnap.value?.speedMode);
+      const isFast = speed === 'fast';
+      const next = isFast ? 'standard' : 'fast';
+      const hint = t(isFast ? 'speedShortcutToStandard' : 'speedShortcutToFast');
+      const disabled = Boolean(locked) || busy || !formSnap.writable;
+
+      async function toggle() {
+        if (disabled || busyRef.current || !form || typeof form.set !== 'function') return;
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          await form.set('speedMode', next);
+        } catch {
+          // Form state remains authoritative on failure.
+        } finally {
+          busyRef.current = false;
+          if (aliveRef.current) setBusy(false);
+        }
+      }
+
+      return h('span', { className: 'codexCliNativeSpeedSeat', 'data-speed': speed },
+        h('button', {
+          type: 'button',
+          className: 'codexCliNativeSpeedBtn',
+          'data-speed': speed,
+          title: hint,
+          'aria-label': hint,
+          'aria-pressed': isFast,
+          disabled,
+          onClick: toggle,
+        }, h('svg', { viewBox: '0 0 16 16', 'aria-hidden': 'true' },
+          h('path', { fillRule: 'evenodd', clipRule: 'evenodd', d: boltPath }),
+        )),
+      );
+    }
+
+    function resolveDirectory(directories, sessionId) {
+      if (sessionId === undefined || !directories || typeof directories.directoryFor !== 'function') return null;
+      try {
+        return directories.directoryFor(sessionId)?.store ?? null;
+      } catch {
+        return null;
+      }
+    }
+
     return {
       inject: ['slots', 'locale', 'configForms'],
       apply(ctx) {
@@ -256,6 +600,22 @@ window.__ModuleLoader__.load({
           key: 'dsh-codex-cli-native',
           locale: namespace,
         }, props => props?.view === 'page' ? h(ConfigPage, { t: props.t, configForms: ctx.configForms }) : null));
+        const registerSpeed = scope => {
+          const directories = scope.get?.('modelDirectories');
+          scope.slots.inject('conversation.input.right', () => scope.slots.register({
+            name: 'conversation.input.right',
+            id: 'codex-cli-native-speed',
+            order: 16,
+            locale: namespace,
+            inject: sessionId => ({
+              sessionId,
+              configForms: ctx.configForms,
+              directory: resolveDirectory(directories, sessionId),
+            }),
+          }, SpeedShortcut));
+        };
+        if (typeof ctx.inject === 'function') ctx.inject(['modelDirectories'], registerSpeed);
+        else registerSpeed(ctx);
       },
     };
   },

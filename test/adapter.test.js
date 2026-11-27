@@ -4,31 +4,69 @@ import { createAdapter, PROVIDER, readAccount } from '../src/adapter.js';
 
 class FakeLlmAdapter {}
 
-function mockClient({ account = { type: 'chatgpt', planType: 'plus' }, requiresOpenaiAuth = true, config = { modelProvider: 'openai', model: null }, pages, thread, turn, onRequest } = {}) {
+function mockClient({
+  account = { type: 'chatgpt', planType: 'plus' },
+  requiresOpenaiAuth = true,
+  config = { modelProvider: 'openai', model: null },
+  pages,
+  thread,
+  turn,
+  onRequest,
+} = {}) {
   const listeners = new Set();
   const requests = [];
+  const toolReplies = [];
+  const toolDenials = [];
+  let toolCallHandler = null;
   let resolveClosed;
   const closed = new Promise(resolve => { resolveClosed = resolve; });
   let isClosed = false;
   let closeCalls = 0;
 
+  function closeWith(error) {
+    if (isClosed) return;
+    isClosed = true;
+    resolveClosed(error);
+  }
+
   return {
     requests,
+    toolReplies,
+    toolDenials,
     get closeCalls() { return closeCalls; },
     emit(event) {
       for (const listener of [...listeners]) listener(event);
     },
-    closeWith(error) {
-      if (isClosed) return;
-      isClosed = true;
-      resolveClosed(error);
+    emitToolCall({ id = `tc_req_${toolReplies.length + toolDenials.length + 1}`, params }) {
+      if (!toolCallHandler) {
+        toolDenials.push({ id, code: -32601 });
+        closeWith(new Error('Codex requested an unsupported interactive action'));
+        return;
+      }
+      let replied = false;
+      const reply = result => {
+        if (replied || isClosed) return false;
+        replied = true;
+        toolReplies.push({ id, result });
+        return true;
+      };
+      try {
+        toolCallHandler({ id, params, reply });
+      } catch (err) {
+        toolDenials.push({ id, code: -32601, error: err });
+        closeWith(new Error('Codex requested an unsupported interactive action'));
+      }
     },
+    closeWith,
     client: {
       config,
       closed,
       subscribe(listener) {
         listeners.add(listener);
         return () => listeners.delete(listener);
+      },
+      setToolCallHandler(handler) {
+        toolCallHandler = handler;
       },
       async request(method, params) {
         requests.push({ method, params });
@@ -44,7 +82,8 @@ function mockClient({ account = { type: 'chatgpt', planType: 'plus' }, requiresO
               model: 'gpt-5-codex',
               displayName: 'GPT-5 Codex',
               description: 'Coding model',
-              inputModalities: ['text'],
+              inputModalities: ['text', 'image'],
+              contextWindow: 200000,
               supportedReasoningEfforts: [
                 { reasoningEffort: 'low', description: 'Fast' },
                 { reasoningEffort: 'high', description: 'Deep' },
@@ -70,10 +109,7 @@ function mockClient({ account = { type: 'chatgpt', planType: 'plus' }, requiresO
       },
       async close() {
         closeCalls++;
-        if (!isClosed) {
-          isClosed = true;
-          resolveClosed(new Error('Codex transport closed'));
-        }
+        closeWith(new Error('Codex transport closed'));
       },
     },
   };
@@ -90,6 +126,13 @@ const baseOptions = (overrides = {}) => ({
   model: 'gpt-5-codex',
   messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
   ...overrides,
+});
+
+const toolSchema = (name = 'read_file', extra = {}) => ({
+  name,
+  description: `Run ${name}`,
+  parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+  ...extra,
 });
 
 test('readAccount sanitizes fields and strips unknown plan types', async () => {
@@ -109,7 +152,7 @@ test('readAccount sanitizes fields and strips unknown plan types', async () => {
   }
 });
 
-test('listModels paginates, filters hidden/non-text, supports apiKey and custom providers, caches and dedups', async () => {
+test('listModels paginates, preserves image modality, strips reasoning/fastTier/context, supports custom providers and caching', async () => {
   let openCalls = 0;
   const pages = [
     {
@@ -121,6 +164,7 @@ test('listModels paginates, filters hidden/non-text, supports apiKey and custom 
           model: 'gpt-5-codex',
           displayName: 'GPT-5 Codex',
           inputModalities: ['text', 'image'],
+          contextWindow: 256000,
           supportedReasoningEfforts: [{ reasoningEffort: 'medium' }],
           defaultReasoningEffort: 'medium',
         },
@@ -129,7 +173,7 @@ test('listModels paginates, filters hidden/non-text, supports apiKey and custom 
     },
     {
       data: [
-        { model: 'gpt-5-mini', inputModalities: ['text'] },
+        { model: 'gpt-5-mini', inputModalities: ['text'], context_window: 128000 },
         { model: 'gpt-5-codex', displayName: 'Duplicate', inputModalities: ['text'] },
       ],
       nextCursor: null,
@@ -149,10 +193,11 @@ test('listModels paginates, filters hidden/non-text, supports apiKey and custom 
   assert.equal(openCalls, 1);
   assert.deepEqual(a, b);
   assert.deepEqual(a, [
-    { provider: PROVIDER, id: 'gpt-5-codex', name: 'GPT-5 Codex', inputModalities: ['text'] },
+    { provider: PROVIDER, id: 'gpt-5-codex', name: 'GPT-5 Codex', inputModalities: ['text', 'image'] },
     { provider: PROVIDER, id: 'gpt-5-mini', name: 'gpt-5-mini', inputModalities: ['text'] },
   ]);
   assert.equal('reasoning' in a[0], false);
+  assert.equal('context' in a[0], false);
 
   const cached = await adapter.listModels();
   assert.equal(openCalls, 1);
@@ -174,21 +219,26 @@ test('listModels paginates, filters hidden/non-text, supports apiKey and custom 
     async open() {
       return mockClient({
         account: null,
-        config: { modelProvider: 'sub2api', model: 'gpt-5.4-custom' },
+        config: { modelProvider: 'sub2api', model: 'gpt-5.4-custom', modelContextWindow: 400000 },
         onRequest(method) { if (method === 'model/list') throw new Error('unsupported'); },
       }).client;
     },
   });
   assert.deepEqual(await sub2apiAdapter.listModels(), [
-    { provider: PROVIDER, id: 'gpt-5.4-custom', name: 'gpt-5.4-custom', inputModalities: ['text'] },
+    { provider: PROVIDER, id: 'gpt-5.4-custom', name: 'gpt-5.4-custom', inputModalities: ['text', 'image'] },
   ]);
+  const resolvedCustom = await sub2apiAdapter.resolveModel(PROVIDER, 'gpt-5.4-custom');
+  assert.deepEqual(resolvedCustom.context, { contextWindow: 400000 });
+  assert.deepEqual(resolvedCustom.inputModalities, ['text', 'image']);
 });
 
-test('resolveModel returns reasoning metadata and rejects unconfigured default openai or unlisted models', async () => {
+test('resolveModel returns reasoning, context, and modalities and rejects unconfigured default openai or unlisted models', async () => {
   const adapter = createAdapter(FakeLlmAdapter, {
     async open() { return mockClient().client; },
   });
   const model = await adapter.resolveModel(PROVIDER, 'gpt-5-codex');
+  assert.deepEqual(model.inputModalities, ['text', 'image']);
+  assert.deepEqual(model.context, { contextWindow: 200000 });
   assert.deepEqual(model.reasoning, {
     efforts: [
       { id: 'low', name: 'low', description: 'Fast' },
@@ -204,34 +254,56 @@ test('resolveModel returns reasoning metadata and rejects unconfigured default o
   await assert.rejects(unauth.resolveModel(PROVIDER, 'gpt-5-codex'), /Sign in or configure credentials/);
 });
 
-test('stream rejects unsupported options, accounts, models, efforts, and attachments', async () => {
+test('stream ignores unsupported sampling params, passes through projected attachments, and rejects invalid options/blocks/accounts', async () => {
+  const okMock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          okMock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          okMock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
   const adapter = createAdapter(FakeLlmAdapter, {
-    async open() { return mockClient().client; },
+    async open() { return okMock.client; },
   });
 
-  await assert.rejects(collect(adapter.stream(baseOptions({ provider: 'other' }))), /Select an exact Codex CLI Native model/);
-  await assert.rejects(collect(adapter.stream(baseOptions({ maxTokens: 100 }))), /output token limit/);
-  await assert.rejects(collect(adapter.stream(baseOptions({ temperature: 0.2 }))), /output token limit/);
-  await assert.rejects(collect(adapter.stream(baseOptions({ stop: ['END'] }))), /output token limit/);
-  await assert.rejects(collect(adapter.stream(baseOptions({
-    messages: [{ role: 'user', content: [{ type: 'image', url: 'data:image/png;base64,AA==' }] }],
-  }))), /accepts text only/);
-  await assert.rejects(collect(adapter.stream(baseOptions({
-    messages: [{ role: 'user', content: [{ type: 'file', fileId: 'f1' }] }],
-  }))), /accepts text only/);
+  // maxTokens, temperature, stop are ignored instead of throwing
+  const samplingChunks = await collect(adapter.stream(baseOptions({ maxTokens: 100, temperature: 0.2, stop: ['END'] })));
+  assert.equal(samplingChunks.at(-1).type, 'finish');
 
+  // Projected file/image texts pass through cleanly
   const projectedTexts = [
     '[image omitted because this model accepts text only; user sent 1 image]',
     '[image omitted to fit request image limits; detail dropped]',
-    '[File "notes.txt" (42 bytes, sha256:01234567): verbatim read-only copy saved at /tmp/notes.txt]',
+    '[File "notes.txt" (42 bytes, sha256:01234567): verbatim read-only copy saved at "/tmp/notes.txt"]',
     '[File "notes.txt" (42 bytes, sha256:01234567) was uploaded, but this model cannot read it]',
   ];
-  for (const text of projectedTexts) {
-    await assert.rejects(collect(adapter.stream(baseOptions({
-      messages: [{ role: 'user', content: [{ type: 'text', text }] }],
-    }))), /accepts text only/);
-  }
+  const passthroughMock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          passthroughMock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'got it' } });
+          passthroughMock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const passthroughAdapter = createAdapter(FakeLlmAdapter, { async open() { return passthroughMock.client; } });
+  const ptChunks = await collect(passthroughAdapter.stream(baseOptions({
+    messages: [{ role: 'user', content: projectedTexts.map(text => ({ type: 'text', text })) }],
+  })));
+  assert.equal(ptChunks.at(-1).type, 'finish');
+  const ptTranscript = JSON.parse(passthroughMock.requests.find(r => r.method === 'turn/start').params.input[0].text);
+  assert.deepEqual(ptTranscript[0].content, projectedTexts);
 
+  await assert.rejects(collect(adapter.stream(baseOptions({ provider: 'other' }))), /Select an exact Codex CLI Native model/);
+  await assert.rejects(collect(adapter.stream(baseOptions({
+    messages: [{ role: 'user', content: [{ type: 'unknown-block' }] }],
+  }))), /Unsupported DSH content block/);
   await assert.rejects(collect(adapter.stream(baseOptions({ model: 'unknown' }))), /Selected model is unavailable/);
   await assert.rejects(collect(adapter.stream(baseOptions({ reasoningEffort: 'xhigh' }))), /Selected reasoning effort is unavailable/);
 
@@ -239,6 +311,91 @@ test('stream rejects unsupported options, accounts, models, efforts, and attachm
     async open() { return mockClient({ account: null }).client; },
   });
   await assert.rejects(collect(unauthAdapter.stream(baseOptions())), /Sign in or configure credentials/);
+});
+
+test('stream serializes image attachments (readImageRequest, imageHostPath fallback, offloaded, image-only) and file markers', async () => {
+  const imageRequests = [];
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'nice image' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const open = async () => mock.client;
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'high', idleTimeoutMs: 60000 });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    getAttachments: () => ({
+      imageHostPath(ref) { return ref.attachmentId === 'off1' ? '/host/off.png' : undefined; },
+      async readImageRequest(ref, target) {
+        imageRequests.push({ ref, target });
+        return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
+      },
+    }),
+  });
+
+  // Image-only user message plus offloaded image and unprojected file block
+  const chunks = await collect(adapter.stream(baseOptions({
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'image', attachment: { attachmentId: 'img1', name: 'chart.png' } },
+          { type: 'image', offloaded: true, attachment: { attachmentId: 'off1', name: 'old.png' } },
+          { type: 'image', offloaded: true, attachment: { attachmentId: 'off2', name: 'missing.png' } },
+          { type: 'file', attachment: { name: 'data.csv', bytes: 512 } },
+        ],
+      },
+    ],
+  })));
+  assert.equal(chunks.at(-1).type, 'finish');
+  assert.equal(imageRequests.length, 1);
+  assert.deepEqual(imageRequests[0].target, { width: 2048, height: 2048, maxBytes: 2_000_000 });
+  const turnInput = mock.requests.find(r => r.method === 'turn/start').params.input;
+  assert.equal(turnInput.length, 2);
+  assert.deepEqual(JSON.parse(turnInput[0].text), [
+    {
+      role: 'user',
+      content: [
+        { imageIndex: 1, name: 'chart.png' },
+        '[Image "old.png" offloaded; read-only copy at "/host/off.png"]',
+        '[image offloaded]',
+        '[File "data.csv" (512 bytes)]',
+      ],
+    },
+  ]);
+  assert.deepEqual(turnInput[1], {
+    type: 'image',
+    url: `data:image/png;base64,${Buffer.from([1, 2, 3]).toString('base64')}`,
+    detail: 'high',
+  });
+
+  // Fallback to localImage via imageHostPath when readImageRequest is absent, and auto imageDetail omits detail
+  const localMock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          localMock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'local ok' } });
+          localMock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const localAdapter = createAdapter(FakeLlmAdapter, {
+    open: async () => localMock.client,
+    getAttachments: () => ({ imageHostPath: ref => `/var/att/${ref.attachmentId}.png` }),
+  });
+  await collect(localAdapter.stream(baseOptions({
+    messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'img2' } }] }],
+  })));
+  const localInput = localMock.requests.find(r => r.method === 'turn/start').params.input;
+  assert.deepEqual(localInput[1], { type: 'localImage', path: '/var/att/img2.png' });
 });
 
 test('stream rejects invalid thread/start confirmations', async () => {
@@ -310,6 +467,8 @@ test('stream happy path emits reasoning, deltas, block-end, disjoint usage, and 
 
   const adapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
   const chunks = await collect(adapter.stream(baseOptions({ reasoningEffort: 'high' })));
+  assert.equal('serviceTier' in mock.requests.find(r => r.method === 'thread/start').params, false);
+  assert.equal('dynamicTools' in mock.requests.find(r => r.method === 'thread/start').params, false);
   assert.deepEqual(chunks, [
     { type: 'block-start', index: 0, blockType: 'text' },
     { type: 'text-delta', index: 0, text: 'Hello ' },
@@ -334,19 +493,422 @@ test('stream happy path emits reasoning, deltas, block-end, disjoint usage, and 
   assert.equal(mock.closeCalls, 1);
 });
 
+test('stream handles dynamicTools, parallel item/tool/call batching, multi-step live resume, and usage.last', async () => {
+  const openCalls = [];
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'msg_pre', delta: 'Checking files...' } });
+          mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'rs_pre', type: 'reasoning', summary: ['Thinking step'] } } });
+          mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'dt_1', type: 'dynamicToolCall' } } });
+          mock.emitToolCall({
+            id: 'req_1',
+            params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_1', tool: 'read_file', arguments: { path: 'a.txt' } },
+          });
+          setImmediate(() => {
+            mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'dt_2', type: 'dynamicToolCall' } } });
+            mock.emitToolCall({
+              id: 'req_2',
+              params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_2', tool: 'run_cmd', arguments: '{"cmd":"pwd"}' },
+            });
+          });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const open = async (signal, opts) => {
+    openCalls.push(opts);
+    return mock.client;
+  };
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'concise', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  open.cacheKey = () => 'k1';
+
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    toolBatchSettleMs: 60,
+    toolBatchMaxMs: 250,
+    getAttachments: () => ({
+      async readImageRequest() {
+        return { mediaType: 'image/jpeg', data: new Uint8Array([9, 8, 7]) };
+      },
+    }),
+  });
+
+  const tools = [
+    toolSchema('read_file'),
+    toolSchema('run_cmd', { deferLoading: true }),
+    toolSchema('read_file'), // duplicate skipped
+  ];
+
+  // Step 1: emits commentary text + reasoning block-ends, then 2 parallel tool calls, and parks without closing client
+  const step1Chunks = await collect(adapter.stream(baseOptions({ sessionId: 'sess_1', tools })));
+  assert.deepEqual(openCalls, [{ experimentalApi: true, persistent: true }]);
+  const startThread = mock.requests.find(r => r.method === 'thread/start').params;
+  assert.match(startThread.developerInstructions, /Use the registered DSH tools/);
+  assert.deepEqual(startThread.dynamicTools, [
+    { type: 'function', name: 'read_file', description: 'Run read_file', inputSchema: tools[0].parameters },
+    { type: 'function', name: 'run_cmd', description: 'Run run_cmd', inputSchema: tools[1].parameters, deferLoading: true },
+  ]);
+  assert.equal(mock.requests.find(r => r.method === 'turn/start').params.summary, 'concise');
+  assert.deepEqual(step1Chunks, [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: 'Checking files...' },
+    { type: 'block-start', index: 1, blockType: 'reasoning' },
+    { type: 'reasoning-delta', index: 1, text: 'Thinking step' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: 'Checking files...' } },
+    { type: 'block-end', index: 1, block: { type: 'reasoning', text: 'Thinking step' } },
+    { type: 'block-start', index: 2, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 2, id: 'call_1', name: 'read_file', argumentsDelta: '{"path":"a.txt"}' },
+    { type: 'block-end', index: 2, block: { type: 'tool-call', id: 'call_1', name: 'read_file', arguments: '{"path":"a.txt"}' } },
+    { type: 'block-start', index: 3, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 3, id: 'call_2', name: 'run_cmd', argumentsDelta: '{"cmd":"pwd"}' },
+    { type: 'block-end', index: 3, block: { type: 'tool-call', id: 'call_2', name: 'run_cmd', arguments: '{"cmd":"pwd"}' } },
+    { type: 'finish', reason: { kind: 'tool-calls' } },
+  ]);
+  assert.equal(mock.closeCalls, 0);
+
+  // Schedule Step 2 emission when both tool replies arrive (even out-of-order in DSH history)
+  queueMicrotask(() => {
+    mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'msg_pre', type: 'agentMessage', text: 'Checking files...', phase: 'commentary' } } });
+    mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'dt_1', type: 'dynamicToolCall' } } });
+    mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'dt_2', type: 'dynamicToolCall' } } });
+    mock.emitToolCall({
+      id: 'req_3',
+      params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_3', tool: 'read_file', arguments: '{"path":"b.txt"}' },
+    });
+  });
+
+  const step2Messages = [
+    ...baseOptions().messages,
+    {
+      role: 'assistant',
+      content: [
+        { type: 'text', text: 'Checking files...' },
+        { type: 'tool-call', id: 'call_1', name: 'read_file', arguments: '{"path":"a.txt"}' },
+        { type: 'tool-call', id: 'call_2', name: 'run_cmd', arguments: '{"cmd":"pwd"}' },
+      ],
+    },
+    // Out-of-order tool results + image + error + empty
+    { role: 'tool', toolCallId: 'call_2', isError: true, content: [] },
+    {
+      role: 'tool',
+      toolCallId: 'call_1',
+      isError: false,
+      content: [
+        { type: 'text', text: 'file contents' },
+        { type: 'image', attachment: { attachmentId: 'shot1' } },
+        { type: 'image', offloaded: true, attachment: { attachmentId: 'shot2' } },
+      ],
+    },
+  ];
+  const step2Chunks = await collect(adapter.stream(baseOptions({ sessionId: 'sess_1', tools, messages: step2Messages })));
+  assert.equal(openCalls.length, 1); // Reused parked client!
+  assert.deepEqual(mock.toolReplies, [
+    {
+      id: 'req_1',
+      result: {
+        success: true,
+        contentItems: [
+          { type: 'inputText', text: 'file contents' },
+          { type: 'inputImage', imageUrl: `data:image/jpeg;base64,${Buffer.from([9, 8, 7]).toString('base64')}` },
+          { type: 'inputText', text: '[image unavailable]' },
+        ],
+      },
+    },
+    {
+      id: 'req_2',
+      result: {
+        success: false,
+        contentItems: [{ type: 'inputText', text: '' }],
+      },
+    },
+  ]);
+  assert.deepEqual(step2Chunks, [
+    { type: 'block-start', index: 0, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 0, id: 'call_3', name: 'read_file', argumentsDelta: '{"path":"b.txt"}' },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_3', name: 'read_file', arguments: '{"path":"b.txt"}' } },
+    { type: 'finish', reason: { kind: 'tool-calls' } },
+  ]);
+  assert.equal(mock.closeCalls, 0);
+
+  // Step 3: completes with usage.last and does not re-emit msg_pre from turn.items
+  queueMicrotask(() => {
+    mock.emit({
+      method: 'thread/tokenUsage/updated',
+      params: {
+        threadId: 'thr_1',
+        turnId: 'turn_1',
+        tokenUsage: {
+          last: { inputTokens: 30, cachedInputTokens: 10, cacheWriteInputTokens: 0, outputTokens: 15, reasoningOutputTokens: 5, totalTokens: 45 },
+          total: { inputTokens: 130, cachedInputTokens: 30, cacheWriteInputTokens: 0, outputTokens: 55, reasoningOutputTokens: 15, totalTokens: 185 },
+        },
+      },
+    });
+    mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'msg_final', delta: 'All done.' } });
+    mock.emit({
+      method: 'turn/completed',
+      params: {
+        threadId: 'thr_1',
+        turn: {
+          id: 'turn_1',
+          status: 'completed',
+          items: [
+            { id: 'msg_pre', type: 'agentMessage', text: 'Checking files...', phase: 'commentary' },
+            { id: 'rs_pre', type: 'reasoning', summary: ['Thinking step'] },
+            { id: 'dt_1', type: 'dynamicToolCall' },
+            { id: 'msg_final', type: 'agentMessage', text: 'All done.', phase: 'final_answer' },
+          ],
+        },
+      },
+    });
+  });
+
+  const step3Messages = [
+    ...step2Messages,
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'call_3', name: 'read_file', arguments: '{"path":"b.txt"}' }] },
+    { role: 'tool', toolCallId: 'call_3', isError: false, content: [{ type: 'text', text: 'b ok' }] },
+  ];
+  const step3Chunks = await collect(adapter.stream(baseOptions({ sessionId: 'sess_1', tools, messages: step3Messages })));
+  assert.equal(openCalls.length, 1);
+  assert.deepEqual(step3Chunks, [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: 'All done.' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: 'All done.' } },
+    {
+      type: 'usage',
+      usage: { inputTokens: 20, outputTokens: 15, totalTokens: 45, cacheReadTokens: 10, cacheWriteTokens: 0, reasoningTokens: 5 },
+    },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]);
+  assert.equal(mock.closeCalls, 1);
+});
+
+test('batch collection pushes back non-tool events without dropping turn/completed', async () => {
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock.emitToolCall({
+            id: 'req_1',
+            params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c1', tool: 'read_file', arguments: '{}' },
+          });
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm_after', delta: 'Final!' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client, toolBatchSettleMs: 30, toolBatchMaxMs: 100 });
+  const step1 = await collect(adapter.stream(baseOptions({ sessionId: 's_pushback', tools: [toolSchema('read_file')] })));
+  assert.equal(step1.at(-1).reason.kind, 'tool-calls');
+
+  // Resuming consumes the pushed-back delta and turn/completed immediately!
+  const step2 = await collect(adapter.stream(baseOptions({
+    sessionId: 's_pushback',
+    tools: [toolSchema('read_file')],
+    messages: [
+      ...baseOptions().messages,
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read_file', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'ok' }] },
+    ],
+  })));
+  assert.equal(step2.find(c => c.type === 'text-delta').text, 'Final!');
+  assert.equal(step2.at(-1).reason.kind, 'stop');
+});
+
+test('falls back to fresh thread on stateless calls, mismatches, or closed parked client, evicts oldest past 8, and dispose() closes parked sessions', async () => {
+  const mocks = [];
+  const openOpts = [];
+  let toolsChanged = false;
+  const parkIndices = new Set([0, 2, 4, 6]);
+  const open = async (signal, opts) => {
+    openOpts.push(opts ?? null);
+    const m = mockClient({
+      pages: [{
+        data: [
+          { model: 'gpt-5-codex', inputModalities: ['text', 'image'] },
+          { model: 'gpt-5-other', inputModalities: ['text'] },
+        ],
+        nextCursor: null,
+      }],
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        const idx = mocks.indexOf(m);
+        queueMicrotask(() => {
+          if (parkIndices.has(idx) || idx >= 8) {
+            m.emitToolCall({ id: 'r1', params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c1', tool: 't1', arguments: '{}' } });
+          } else {
+            m.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: `fresh-${idx}` } });
+            m.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+          }
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(m);
+    return m.client;
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open, toolBatchSettleMs: 5, toolBatchMaxMs: 20 });
+
+  // 1. Stateless (no sessionId): closes client immediately after tool-calls, next step opens fresh thread
+  const s1 = await collect(adapter.stream(baseOptions({ tools: [toolSchema('t1')] })));
+  assert.equal(s1.at(-1).reason.kind, 'tool-calls');
+  assert.deepEqual(openOpts[0], { experimentalApi: true, persistent: false });
+  assert.equal(mocks[0].closeCalls, 1);
+
+  const s2 = await collect(adapter.stream(baseOptions({
+    tools: [toolSchema('t1')],
+    messages: [
+      ...baseOptions().messages,
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 't1', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'res' }] },
+    ],
+  })));
+  assert.equal(s2.find(c => c.type === 'text-delta').text, 'fresh-1');
+  assert.equal(mocks.length, 2);
+
+  // 2. Parked session falls back when tools change
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_mismatch', tools: [toolSchema('t1')] })));
+  assert.equal(mocks[2].closeCalls, 0);
+  toolsChanged = true;
+  const mismatchRes = await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_mismatch',
+    tools: toolsChanged ? [toolSchema('t1'), toolSchema('t2')] : [toolSchema('t1')],
+    messages: [
+      ...baseOptions().messages,
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 't1', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'res' }] },
+    ],
+  })));
+  assert.equal(mocks[2].closeCalls, 1); // Old parked client closed!
+  assert.equal(mismatchRes.find(c => c.type === 'text-delta').text, 'fresh-3');
+
+  // 3. Parked session falls back on model or history mismatch
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_model', tools: [toolSchema('t1')] })));
+  assert.equal(mocks[4].closeCalls, 0);
+  const modelMismatch = await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_model',
+    model: 'gpt-5-other',
+    tools: [toolSchema('t1')],
+    messages: [
+      ...baseOptions().messages,
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 't1', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'res' }] },
+    ],
+  })));
+  assert.equal(mocks[4].closeCalls, 1);
+  assert.equal(modelMismatch.find(c => c.type === 'text-delta').text, 'fresh-5');
+
+  // 4. Parked session closed externally falls back cleanly to a fresh thread
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_dead', tools: [toolSchema('t1')] })));
+  mocks[6].closeWith(new Error('died while parked'));
+  await new Promise(r => setTimeout(r, 0));
+  const deadFallback = await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_dead',
+    tools: [toolSchema('t1')],
+    messages: [
+      ...baseOptions().messages,
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 't1', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'res' }] },
+    ],
+  })));
+  assert.equal(deadFallback.find(c => c.type === 'text-delta').text, 'fresh-7');
+
+  // 5. Park 9 sessions -> oldest (index 8) is evicted and closed; remaining 8 closed on dispose()
+  const baseIdx = mocks.length;
+  for (let i = 0; i < 9; i++) {
+    await collect(adapter.stream(baseOptions({ sessionId: `sess_evict_${i}`, tools: [toolSchema('t1')] })));
+  }
+  assert.equal(mocks[baseIdx].closeCalls, 1);
+  for (let i = 1; i < 9; i++) assert.equal(mocks[baseIdx + i].closeCalls, 0);
+  await adapter.dispose();
+  for (let i = 1; i < 9; i++) assert.equal(mocks[baseIdx + i].closeCalls, 1);
+});
+
+test('security fail-closed: unregistered tool, wrong threadId/turnId, and native actions fail closed even with dynamicTools active', async () => {
+  const cases = [
+    // Unregistered tool name in item/tool/call
+    mock => mock.emitToolCall({ params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c1', tool: 'evil_tool', arguments: '{}' } }),
+    // Wrong threadId in item/tool/call
+    mock => mock.emitToolCall({ params: { threadId: 'thr_other', turnId: 'turn_1', callId: 'c1', tool: 'read_file', arguments: '{}' } }),
+    // Wrong turnId in item/tool/call
+    mock => mock.emitToolCall({ params: { threadId: 'thr_1', turnId: 'turn_other', callId: 'c1', tool: 'read_file', arguments: '{}' } }),
+    // Native commandExecution still blocked with dynamicTools active
+    mock => mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'cmd1', type: 'commandExecution' } } }),
+    // Native mcpToolCall still blocked with dynamicTools active
+    mock => mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'mcp1', type: 'mcpToolCall' } } }),
+  ];
+  for (const trigger of cases) {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method === 'turn/start') {
+          queueMicrotask(() => trigger(mock));
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        }
+      },
+    });
+    const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client });
+    await assert.rejects(collect(adapter.stream(baseOptions({ sessionId: 'sec_1', tools: [toolSchema('read_file')] }))), /native action outside text chat/);
+    assert.equal(mock.closeCalls, 1);
+  }
+
+  // Without tools registered, dynamicToolCall item is ALSO rejected!
+  const noToolsMock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          noToolsMock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'dt1', type: 'dynamicToolCall' } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const noToolsAdapter = createAdapter(FakeLlmAdapter, { open: async () => noToolsMock.client });
+  await assert.rejects(collect(noToolsAdapter.stream(baseOptions())), /native action outside text chat/);
+  assert.equal(noToolsMock.closeCalls, 1);
+});
+
+test('idle timeout resets on activity and aborts when idle past idleTimeoutMs', async () => {
+  // Activity every 20ms for 80ms succeeds even with idleTimeoutMs=45
+  const activeMock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        setTimeout(() => activeMock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'a' } }), 20);
+        setTimeout(() => activeMock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'b' } }), 45);
+        setTimeout(() => activeMock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'c' } }), 70);
+        setTimeout(() => activeMock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } }), 85);
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const activeOpen = async () => activeMock.client;
+  activeOpen.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 45 });
+  const activeAdapter = createAdapter(FakeLlmAdapter, { open: activeOpen });
+  const activeChunks = await collect(activeAdapter.stream(baseOptions()));
+  assert.equal(activeChunks.at(-1).type, 'finish');
+
+  // Stalled stream past idleTimeoutMs=30 fails with timeout error
+  const idleMock = mockClient();
+  const idleOpen = async () => idleMock.client;
+  idleOpen.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 30 });
+  const idleAdapter = createAdapter(FakeLlmAdapter, { open: idleOpen });
+  await assert.rejects(collect(idleAdapter.stream(baseOptions())), /Codex turn timed out/);
+  assert.equal(idleMock.closeCalls, 1);
+});
+
 test('stream ignores transient willRetry=true error and fails on willRetry=false', async () => {
   const retryMock = mockClient({
     async onRequest(method) {
       if (method !== 'turn/start') return;
       queueMicrotask(() => {
-        mockemit();
-      });
-      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
-      function mockemit() {
         retryMock.emit({ method: 'error', params: { threadId: 'thr_1', turnId: 'turn_1', willRetry: true, error: { codexErrorInfo: 'rateLimitExceeded' } } });
         retryMock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'Recovered' } });
         retryMock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
-      }
+      });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
     },
   });
   const okAdapter = createAdapter(FakeLlmAdapter, { async open() { return retryMock.client; } });
@@ -581,4 +1143,565 @@ test('stream serializes history roles cleanly and handles protocol/account/pagin
   });
   const mismatchAdapter = createAdapter(FakeLlmAdapter, { async open() { return mismatch.client; } });
   await assert.rejects(collect(mismatchAdapter.stream(baseOptions())), /Unexpected Codex turn data/);
+
+  // Fast speedMode passes serviceTier (from advertised serviceTiers or priority fallback) without exposing fastTier in catalog.
+  const fastModelPage = {
+    data: [{
+      model: 'gpt-5-codex',
+      displayName: 'GPT-5 Codex',
+      inputModalities: ['text'],
+      serviceTiers: [{ id: 'priority', name: 'Fast', description: '2x' }],
+    }],
+    nextCursor: null,
+  };
+  const fastMock = mockClient({
+    async onRequest(method) {
+      if (method === 'model/list') return fastModelPage;
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          fastMock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'fast!' } });
+          fastMock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const fastOpen = async () => fastMock.client;
+  fastOpen.speedMode = () => 'fast';
+  const fastAdapter = createAdapter(FakeLlmAdapter, { open: fastOpen });
+  const fastList = await fastAdapter.listModels();
+  assert.equal('fastTier' in fastList[0], false);
+  const fastResolved = await fastAdapter.resolveModel(PROVIDER, 'gpt-5-codex');
+  assert.equal('fastTier' in fastResolved, false);
+  const fastChunks = await collect(fastAdapter.stream(baseOptions()));
+  assert.equal(fastChunks.find(c => c.type === 'text-delta').text, 'fast!');
+  assert.equal(fastMock.requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
+});
+
+test('priorBlocks item updated in item/completed and repeated in turn/completed.items neither crashes nor duplicates text', async () => {
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'msg_shared', delta: 'Step 1: ' } });
+          mock.emitToolCall({
+            id: 'req_1',
+            params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c1', tool: 'read_file', arguments: '{}' },
+          });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client, toolBatchSettleMs: 5, toolBatchMaxMs: 20 });
+  const tools = [toolSchema('read_file')];
+  const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_prior', tools })));
+  assert.equal(step1.at(-1).reason.kind, 'tool-calls');
+
+  queueMicrotask(() => {
+    mock.emit({
+      method: 'item/completed',
+      params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'msg_shared', type: 'agentMessage', text: 'Step 1: Step 2 done.', phase: 'final_answer' } },
+    });
+    mock.emit({
+      method: 'turn/completed',
+      params: {
+        threadId: 'thr_1',
+        turn: {
+          id: 'turn_1',
+          status: 'completed',
+          items: [{ id: 'msg_shared', type: 'agentMessage', text: 'Step 1: Step 2 done.', phase: 'final_answer' }],
+        },
+      },
+    });
+  });
+
+  const step2 = await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_prior',
+    tools,
+    messages: [
+      ...baseOptions().messages,
+      { role: 'assistant', content: [{ type: 'text', text: 'Step 1: ' }, { type: 'tool-call', id: 'c1', name: 'read_file', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'ok' }] },
+    ],
+  })));
+  assert.deepEqual(step2.filter(c => c.type === 'text-delta').map(c => c.text), ['Step 2 done.']);
+  assert.deepEqual(step2.find(c => c.type === 'block-end').block, { type: 'text', text: 'Step 2 done.' });
+  assert.equal(step2.at(-1).reason.kind, 'stop');
+  assert.equal(mock.closeCalls, 1);
+});
+
+test('tc.reply() throwing synchronously mid-batch falls back cleanly to a fresh ephemeral thread', async () => {
+  const mocks = [];
+  const adapter = createAdapter(FakeLlmAdapter, {
+    toolBatchSettleMs: 60,
+    toolBatchMaxMs: 250,
+    async open() {
+      const idx = mocks.length;
+      const m = mockClient({
+        async onRequest(method) {
+          if (method !== 'turn/start') return;
+          if (idx > 0) {
+            queueMicrotask(() => {
+              m.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm_fresh', delta: 'recovered-fresh' } });
+              m.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+            });
+          }
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        },
+      });
+      if (idx === 0) {
+        let capturedHandler;
+        const origSet = m.client.setToolCallHandler;
+        m.client.setToolCallHandler = fn => { capturedHandler = fn; origSet(fn); };
+        const origReq = m.client.request;
+        m.client.request = async (method, params) => {
+          const res = await origReq(method, params);
+          if (method === 'turn/start') {
+            queueMicrotask(() => {
+              capturedHandler({
+                id: 'r1',
+                params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c1', tool: 'read_file', arguments: '{}' },
+                reply: () => true,
+              });
+              capturedHandler({
+                id: 'r2',
+                params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c2', tool: 'read_file', arguments: '{}' },
+                reply: () => { throw new Error('EPIPE broken pipe'); },
+              });
+            });
+          }
+          return res;
+        };
+      }
+      mocks.push(m);
+      return m.client;
+    },
+  });
+
+  const tools = [toolSchema('read_file')];
+  const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_throw', tools })));
+  assert.equal(step1.at(-1).reason.kind, 'tool-calls');
+  assert.equal(mocks[0].closeCalls, 0);
+
+  const step2 = await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_throw',
+    tools,
+    messages: [
+      ...baseOptions().messages,
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool-call', id: 'c1', name: 'read_file', arguments: '{}' },
+          { type: 'tool-call', id: 'c2', name: 'read_file', arguments: '{}' },
+        ],
+      },
+      { role: 'tool', toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'ok1' }] },
+      { role: 'tool', toolCallId: 'c2', isError: false, content: [{ type: 'text', text: 'ok2' }] },
+    ],
+  })));
+  assert.equal(mocks.length, 2);
+  assert.equal(mocks[0].closeCalls, 1);
+  assert.equal(step2.find(c => c.type === 'text-delta').text, 'recovered-fresh');
+  assert.equal(step2.at(-1).reason.kind, 'stop');
+});
+
+test('pre-ack item/tool/call accepts matching turnId and fails closed on mismatched turnId', async () => {
+  // Matching pre-ack turnId
+  const okMock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        okMock.emitToolCall({
+          id: 'pre_1',
+          params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c_pre', tool: 'read_file', arguments: '{"path":"x"}' },
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const okAdapter = createAdapter(FakeLlmAdapter, { open: async () => okMock.client, toolBatchSettleMs: 5, toolBatchMaxMs: 20 });
+  const okChunks = await collect(okAdapter.stream(baseOptions({ tools: [toolSchema('read_file')] })));
+  assert.equal(okChunks.at(-1).reason.kind, 'tool-calls');
+  assert.equal(okChunks.find(c => c.type === 'tool-call-delta').id, 'c_pre');
+
+  // Mismatched pre-ack turnId fails closed
+  const badMock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        badMock.emitToolCall({
+          id: 'pre_bad',
+          params: { threadId: 'thr_1', turnId: 'turn_other', callId: 'c_bad', tool: 'read_file', arguments: '{}' },
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const badAdapter = createAdapter(FakeLlmAdapter, { open: async () => badMock.client, toolBatchSettleMs: 5, toolBatchMaxMs: 20 });
+  await assert.rejects(collect(badAdapter.stream(baseOptions({ tools: [toolSchema('read_file')] }))), /native action outside text chat/);
+  assert.equal(badMock.closeCalls, 1);
+});
+
+test('early break (generator.return()) closes client cleanly', async () => {
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'part1' } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client });
+  const seen = [];
+  for await (const chunk of adapter.stream(baseOptions())) {
+    seen.push(chunk);
+    if (chunk.type === 'text-delta') break;
+  }
+  assert.equal(seen.some(c => c.type === 'text-delta'), true);
+  assert.equal(mock.closeCalls, 1);
+});
+
+test('serialize() preserves empty tool message and tool-result images on fresh-thread fallback', async () => {
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'done' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open: async () => mock.client,
+    getAttachments: () => ({
+      async readImageRequest() {
+        return { mediaType: 'image/png', data: new Uint8Array([7, 8, 9]) };
+      },
+    }),
+  });
+  const chunks = await collect(adapter.stream(baseOptions({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'run tools' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool-call', id: 'tc_empty', name: 'noop', arguments: '{}' },
+          { type: 'tool-call', id: 'tc_img', name: 'screenshot', arguments: '{}' },
+        ],
+      },
+      { role: 'tool', toolCallId: 'tc_empty', isError: true, content: [] },
+      {
+        role: 'tool',
+        toolCallId: 'tc_img',
+        isError: false,
+        content: [
+          { type: 'text', text: 'captured' },
+          { type: 'image', attachment: { attachmentId: 'img_t1', name: 'screen.png' } },
+        ],
+      },
+    ],
+  })));
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  const turnInput = mock.requests.find(r => r.method === 'turn/start').params.input;
+  const transcript = JSON.parse(turnInput[0].text);
+  assert.deepEqual(transcript[2], { role: 'tool', content: [''], toolCallId: 'tc_empty', isError: true });
+  assert.deepEqual(transcript[3], {
+    role: 'tool',
+    content: ['captured', { imageIndex: 1, name: 'screen.png' }],
+    toolCallId: 'tc_img',
+    isError: false,
+  });
+  assert.deepEqual(turnInput[1], {
+    type: 'image',
+    url: `data:image/png;base64,${Buffer.from([7, 8, 9]).toString('base64')}`,
+  });
+});
+
+test('toCodexImageInput falls back to imageHostPath on non-abort readImageRequest failure, validates block.url, and scales perImageMaxBytes', async () => {
+  // 1. readImageRequest throws (non-abort) -> falls back to imageHostPath
+  const fallbackMock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          fallbackMock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          fallbackMock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const fallbackAdapter = createAdapter(FakeLlmAdapter, {
+    open: async () => fallbackMock.client,
+    getAttachments: () => ({
+      async readImageRequest() { throw new Error('sharp decode failed'); },
+      imageHostPath: ref => `/host/fallback/${ref.attachmentId}.png`,
+    }),
+  });
+  await collect(fallbackAdapter.stream(baseOptions({
+    messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'f1' } }] }],
+  })));
+  assert.deepEqual(fallbackMock.requests.find(r => r.method === 'turn/start').params.input[1], {
+    type: 'localImage',
+    path: '/host/fallback/f1.png',
+  });
+
+  // 2. Abort during readImageRequest rethrows instead of falling back
+  const ac = new AbortController();
+  const abortAdapter = createAdapter(FakeLlmAdapter, {
+    open: async () => mockClient().client,
+    getAttachments: () => ({
+      async readImageRequest() { ac.abort(); throw new Error('aborted'); },
+      imageHostPath: () => '/host/should-not-use.png',
+    }),
+  });
+  await assert.rejects(collect(abortAdapter.stream(baseOptions({
+    signal: ac.signal,
+    messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'f2' } }] }],
+  }))), /Codex turn cancelled/);
+
+  // 3. Direct block.url rejects unsafe schemes and allows https:// + data:image/, and scales maxBytes for 100 images
+  const unsafeAdapter = createAdapter(FakeLlmAdapter, { open: async () => mockClient().client });
+  await assert.rejects(collect(unsafeAdapter.stream(baseOptions({
+    messages: [{ role: 'user', content: [{ type: 'image', url: 'file:///etc/passwd' }] }],
+  }))), /Image attachment could not be loaded/);
+
+  const seenMaxBytes = [];
+  const scaleMock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          scaleMock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'scaled' } });
+          scaleMock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const scaleAdapter = createAdapter(FakeLlmAdapter, {
+    open: async () => scaleMock.client,
+    getAttachments: () => ({
+      async readImageRequest(ref, target) {
+        seenMaxBytes.push(target.maxBytes);
+        return { mediaType: 'image/png', data: new Uint8Array([1]) };
+      },
+    }),
+  });
+  const manyImages = Array.from({ length: 100 }, (_, i) => ({ type: 'image', attachment: { attachmentId: `i${i}` } }));
+  await collect(scaleAdapter.stream(baseOptions({ messages: [{ role: 'user', content: manyImages }] })));
+  assert.equal(seenMaxBytes[0], 120_000);
+});
+
+test('canResume rejects mid-loop system, tool schema, or prefix history edits and parkSession eviction race with dispose() leaks nothing', async () => {
+  // 1. Fingerprint rejects system prompt change, tool schema change (same name), and prefix history edit
+  const mocks = [];
+  const adapter = createAdapter(FakeLlmAdapter, {
+    toolBatchSettleMs: 5,
+    toolBatchMaxMs: 20,
+    async open() {
+      const idx = mocks.length;
+      const m = mockClient({
+        async onRequest(method) {
+          if (method !== 'turn/start') return;
+          queueMicrotask(() => {
+            if (idx % 2 === 0) {
+              m.emitToolCall({ id: 'r1', params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c1', tool: 't1', arguments: '{}' } });
+            } else {
+              m.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: `fresh-${idx}` } });
+              m.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+            }
+          });
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        },
+      });
+      mocks.push(m);
+      return m.client;
+    },
+  });
+  const resumeSuffix = [
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 't1', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'ok' }] },
+  ];
+
+  // System prompt changed
+  await collect(adapter.stream(baseOptions({ sessionId: 'fp_sys', system: 'sys A', tools: [toolSchema('t1')] })));
+  const rSys = await collect(adapter.stream(baseOptions({
+    sessionId: 'fp_sys', system: 'sys B', tools: [toolSchema('t1')], messages: [...baseOptions().messages, ...resumeSuffix],
+  })));
+  assert.equal(rSys.find(c => c.type === 'text-delta').text, 'fresh-1');
+  assert.equal(mocks[0].closeCalls, 1);
+
+  // Tool schema changed with same name
+  await collect(adapter.stream(baseOptions({ sessionId: 'fp_schema', tools: [toolSchema('t1', { description: 'v1' })] })));
+  const rSchema = await collect(adapter.stream(baseOptions({
+    sessionId: 'fp_schema', tools: [toolSchema('t1', { description: 'v2' })], messages: [...baseOptions().messages, ...resumeSuffix],
+  })));
+  assert.equal(rSchema.find(c => c.type === 'text-delta').text, 'fresh-3');
+  assert.equal(mocks[2].closeCalls, 1);
+
+  // Prefix history edited
+  await collect(adapter.stream(baseOptions({ sessionId: 'fp_hist', tools: [toolSchema('t1')] })));
+  const rHist = await collect(adapter.stream(baseOptions({
+    sessionId: 'fp_hist',
+    tools: [toolSchema('t1')],
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'edited hello' }] }, ...resumeSuffix],
+  })));
+  assert.equal(rHist.find(c => c.type === 'text-delta').text, 'fresh-5');
+  assert.equal(mocks[4].closeCalls, 1);
+
+  // 2. Concurrent dispose() during parkSession eviction closes both evicted AND newly parked entries
+  let releaseSlowClose;
+  const raceMocks = [];
+  const raceAdapter = createAdapter(FakeLlmAdapter, {
+    toolBatchSettleMs: 5,
+    toolBatchMaxMs: 20,
+    async open() {
+      const idx = raceMocks.length;
+      const m = mockClient({
+        async onRequest(method) {
+          if (method !== 'turn/start') return;
+          queueMicrotask(() => {
+            m.emitToolCall({ id: 'r1', params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c1', tool: 't1', arguments: '{}' } });
+          });
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        },
+      });
+      if (idx === 0) {
+        const origClose = m.client.close;
+        m.client.close = () => new Promise(resolve => {
+          releaseSlowClose = () => origClose().then(resolve);
+        });
+      }
+      raceMocks.push(m);
+      return m.client;
+    },
+  });
+  for (let i = 0; i < 8; i++) {
+    await collect(raceAdapter.stream(baseOptions({ sessionId: `race_${i}`, tools: [toolSchema('t1')] })));
+  }
+  const ninthParkPromise = collect(raceAdapter.stream(baseOptions({ sessionId: 'race_8', tools: [toolSchema('t1')] })));
+  // Wait until raceMocks[0].close() has started (evicting oldest entry inside parkSession)
+  while (!releaseSlowClose) await new Promise(r => setTimeout(r, 5));
+  const disposePromise = raceAdapter.dispose();
+  releaseSlowClose();
+  await Promise.all([ninthParkPromise, disposePromise]);
+  for (let i = 0; i < 9; i++) assert.equal(raceMocks[i].closeCalls, 1);
+});
+
+test('hidden models stay resolvable, custom provider allows unlisted models without cache poisoning, and concurrent resolveModel deduplicates safely', async () => {
+  // 1. Hidden models are omitted from listModels() but still resolve and stream cleanly.
+  const hiddenPage = {
+    data: [
+      { model: 'visible-m', inputModalities: ['text', 'image'], supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+      { model: 'legacy-hidden', hidden: true, inputModalities: ['text'], supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+    ],
+    nextCursor: null,
+  };
+  let hiddenMock;
+  const hiddenAdapter = createAdapter(FakeLlmAdapter, {
+    async open() {
+      hiddenMock = mockClient({
+        async onRequest(method) {
+          if (method === 'model/list') return hiddenPage;
+          if (method === 'turn/start') {
+            queueMicrotask(() => {
+              hiddenMock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'from hidden' } });
+              hiddenMock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+            });
+            return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+          }
+        },
+      });
+      return hiddenMock.client;
+    },
+  });
+  const listed = await hiddenAdapter.listModels();
+  assert.deepEqual(listed.map(m => m.id), ['visible-m']);
+  const resolvedHidden = await hiddenAdapter.resolveModel(PROVIDER, 'legacy-hidden');
+  assert.equal(resolvedHidden.id, 'legacy-hidden');
+  assert.equal('hidden' in resolvedHidden, false);
+  const hiddenChunks = await collect(hiddenAdapter.stream(baseOptions({ model: 'legacy-hidden', reasoningEffort: 'low' })));
+  assert.equal(hiddenChunks.find(c => c.type === 'text-delta').text, 'from hidden');
+
+  // 2. Custom provider (sub2api): transient model/list error preserves prior models, and unlisted gateway models resolve and stream cleanly.
+  let subCalls = 0;
+  let lastSubMock;
+  const subAdapter = createAdapter(FakeLlmAdapter, {
+    async open() {
+      subCalls++;
+      const callNum = subCalls;
+      lastSubMock = mockClient({
+        account: null,
+        config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+        async onRequest(method) {
+          if (method === 'model/list') {
+            if (callNum === 1) return { data: [{ model: 'gpt-6.2-sol', inputModalities: ['text', 'image'], supportedReasoningEfforts: [{ reasoningEffort: 'max' }] }], nextCursor: null };
+            throw new Error('transient sub2api /models error');
+          }
+          if (method === 'turn/start') {
+            queueMicrotask(() => {
+              lastSubMock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'sub2api ok' } });
+              lastSubMock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+            });
+            return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+          }
+        },
+      });
+      return lastSubMock.client;
+    },
+  });
+  assert.deepEqual((await subAdapter.listModels()).map(m => m.id), ['gpt-6.2-sol', 'gpt-5.4']);
+  // Even when model/list fails on refresh or model is unlisted, sub2api resolves and streams cleanly.
+  const unlisted = await subAdapter.resolveModel(PROVIDER, 'gpt-5.3-codex');
+  assert.equal(unlisted.id, 'gpt-5.3-codex');
+  assert.deepEqual(unlisted.context, { contextWindow: 272000 });
+  assert.ok(unlisted.reasoning.efforts.some(e => e.id === 'max'));
+  // Healthy cached list was NOT wiped by the degraded refresh.
+  assert.deepEqual((await subAdapter.listModels()).map(m => m.id), ['gpt-6.2-sol', 'gpt-5.4']);
+  const subChunks = await collect(subAdapter.stream(baseOptions({ model: 'gpt-5.3-codex', reasoningEffort: 'max' })));
+  assert.equal(subChunks.find(c => c.type === 'text-delta').text, 'sub2api ok');
+
+  // 3. Concurrent resolveModel(signal) calls share one discovery; aborting one caller does not cancel the other.
+  let openCount = 0;
+  let releaseOpen;
+  const sharedAdapter = createAdapter(FakeLlmAdapter, {
+    open() {
+      openCount++;
+      return new Promise(resolve => { releaseOpen = () => resolve(mockClient().client); });
+    },
+  });
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+  const p1 = sharedAdapter.resolveModel(PROVIDER, 'gpt-5-codex', ac1.signal);
+  const p2 = sharedAdapter.resolveModel(PROVIDER, 'gpt-5-codex', ac2.signal);
+  assert.equal(openCount, 1);
+  ac1.abort(new Error('caller 1 cancelled'));
+  await assert.rejects(p1, /caller 1 cancelled/);
+  releaseOpen();
+  const res2 = await p2;
+  assert.equal(res2.id, 'gpt-5-codex');
+  assert.equal(openCount, 1);
+
+  // 4. Default openai refreshes stale cache once on miss before reporting exact model id.
+  let openaiCalls = 0;
+  const refreshAdapter = createAdapter(FakeLlmAdapter, {
+    async open() {
+      openaiCalls++;
+      return mockClient({
+        pages: [{
+          data: openaiCalls === 1
+            ? [{ model: 'gpt-5-codex', inputModalities: ['text'] }]
+            : [{ model: 'gpt-5-codex', inputModalities: ['text'] }, { model: 'gpt-6.2-sol', inputModalities: ['text', 'image'] }],
+          nextCursor: null,
+        }],
+      }).client;
+    },
+  });
+  assert.deepEqual((await refreshAdapter.listModels()).map(m => m.id), ['gpt-5-codex']);
+  const newlyAdvertised = await refreshAdapter.resolveModel(PROVIDER, 'gpt-6.2-sol');
+  assert.equal(newlyAdvertised.id, 'gpt-6.2-sol');
+  assert.equal(openaiCalls, 2);
+  await assert.rejects(refreshAdapter.resolveModel(PROVIDER, 'truly-missing'), /Model not advertised by this Codex CLI \(truly-missing\)/);
 });

@@ -1,10 +1,10 @@
 // Minimal JSONL transport for the stable Codex app-server protocol.
-const MAX_LINE = 8 * 1024 * 1024;
+const MAX_LINE = 24 * 1024 * 1024;
 const MAX_PENDING = 256;
 const MAX_QUEUED_NOTIFICATIONS = 1024;
 const DEFAULT_TIMEOUT = 30000;
 
-export async function connectCodex({ subprocess, argv, cwd, env, signal }) {
+export async function connectCodex({ subprocess, argv, cwd, env, signal, capabilities = null, onToolCall = null }) {
   signal?.throwIfAborted();
   let child;
   try {
@@ -25,11 +25,14 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal }) {
   let closePromise;
   let buffer = '';
   let draining = false;
+  let toolCallHandler = typeof onToolCall === 'function' ? onToolCall : null;
   const decoder = new TextDecoder('utf-8', { fatal: true });
 
   function stop(message) {
     if (stopped) return;
     stopped = true;
+    toolCallHandler = null;
+    buffer = '';
     const error = new Error(message);
     for (const entry of pending.values()) {
       clearTimeout(entry.timer);
@@ -79,6 +82,34 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal }) {
     if (typeof msg.method === 'string') {
       if (Object.hasOwn(msg, 'id')) {
         if (typeof msg.id !== 'string' && typeof msg.id !== 'number') { stop('Invalid Codex protocol'); return; }
+        if (msg.method === 'item/tool/call' && toolCallHandler) {
+          let replied = false;
+          const reply = result => {
+            if (replied || stopped) return false;
+            if (result === undefined) {
+              stop('Invalid Codex request');
+              throw new Error('Invalid Codex request');
+            }
+            try {
+              write({ id: msg.id, result });
+            } catch (error) {
+              if (!stopped) stop(error?.message || 'Codex transport write failed');
+              throw error;
+            }
+            replied = true;
+            return true;
+          };
+          try {
+            toolCallHandler({ id: msg.id, params: msg.params, reply });
+            return;
+          } catch {
+            if (!replied && !stopped) {
+              try { write({ id: msg.id, error: { code: -32601, message: 'Request denied' } }); } catch { /* already closed */ }
+            }
+            stop('Codex requested an unsupported interactive action');
+            return;
+          }
+        }
         try { write({ id: msg.id, error: { code: -32601, message: 'Request denied' } }); } catch { /* already closed */ }
         stop('Codex requested an unsupported interactive action');
         return;
@@ -122,6 +153,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal }) {
       while (queued.length && !stopped && listeners.size) {
         const notification = queued.shift();
         for (const listener of [...listeners]) {
+          if (stopped) break;
           try { listener(notification); } catch { /* subscriber isolation */ }
         }
       }
@@ -133,6 +165,10 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal }) {
     listeners.add(listener);
     drainNotifications();
     return () => { listeners.delete(listener); };
+  }
+  function setToolCallHandler(fn) {
+    if (fn != null && typeof fn !== 'function') throw new TypeError('Tool call handler must be a function');
+    toolCallHandler = stopped || fn == null ? null : fn;
   }
   function close() {
     if (!closePromise) {
@@ -166,12 +202,12 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal }) {
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) onAbort();
   try {
-    await request('initialize', { clientInfo: { name: 'dsh_codex_cli_native', title: 'DSH Codex CLI Native', version: '0.1.0' }, capabilities: null });
+    await request('initialize', { clientInfo: { name: 'dsh_codex_cli_native', title: 'DSH Codex CLI Native', version: '0.1.0' }, capabilities });
     write({ method: 'initialized' });
   } catch {
     await close();
     signal?.throwIfAborted();
     throw new Error('Codex initialization failed');
   }
-  return { request, subscribe, closed, close };
+  return { request, subscribe, setToolCallHandler, closed, close };
 }

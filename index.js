@@ -8,6 +8,11 @@ export const inject = ['llm', 'subprocess', 'commands'];
 export const Config = Schema.object({
   executable: Schema.string().default('').volatile().description('官方 Codex CLI 路径或 PATH 中的命令。留空优先使用已安装的 ChatGPT.app 内置 CLI。'),
   codexHome: Schema.string().default('').volatile().description('Codex 配置目录（CODEX_HOME）绝对路径。留空使用 ~/.codex。'),
+  speedMode: Schema.union([Schema.const('standard'), Schema.const('fast')]).default('standard').volatile().description('速度模式：standard（标准）或 fast（加速，priority serviceTier）。'),
+  outputVerbosity: Schema.union([Schema.const('default'), Schema.const('low'), Schema.const('medium'), Schema.const('high')]).default('default').volatile().description('输出详略度：default（默认）、low（简略）、medium（适中）或 high（详细）。'),
+  reasoningSummary: Schema.union([Schema.const('auto'), Schema.const('concise'), Schema.const('detailed'), Schema.const('none')]).default('auto').volatile().description('推理摘要：auto（自动）、concise（精简）、detailed（详细）或 none（无）。'),
+  imageDetail: Schema.union([Schema.const('auto'), Schema.const('low'), Schema.const('high'), Schema.const('original')]).default('auto').volatile().description('图片细节等级：auto（自动）、low（低）、high（高）或 original（原图）。'),
+  idleTimeoutSec: Schema.number().min(30).max(3600).step(1).default(600).volatile().description('空闲超时时间（秒，30–3600，默认 600）。'),
 });
 
 function windowText(label, value) {
@@ -39,6 +44,13 @@ async function status(open, signal, refreshModels) {
     }
     const lines = [summary];
     if (client.config?.model) lines.push(`默认模型：${client.config.model}`);
+    const prefs = open.preferences?.();
+    const speedMode = prefs?.speedMode ?? open.speedMode?.();
+    lines.push(`速度模式：${speedMode === 'fast' ? '加速（Fast / priority）' : '标准'}`);
+    if (prefs?.outputVerbosity && prefs.outputVerbosity !== 'default') lines.push(`输出详略：${prefs.outputVerbosity}`);
+    if (prefs?.reasoningSummary) lines.push(`推理摘要：${prefs.reasoningSummary}`);
+    if (prefs?.imageDetail) lines.push(`图片细节：${prefs.imageDetail}`);
+    if (Number.isFinite(prefs?.idleTimeoutMs) && prefs.idleTimeoutMs > 0) lines.push(`空闲超时：${Math.round(prefs.idleTimeoutMs / 1000)} 秒`);
     if (account.type === 'chatgpt') {
       try {
         const quota = (await client.request('account/rateLimits/read', {}, 10000))?.rateLimits;
@@ -57,7 +69,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => {
     const lifetime = new AbortController();
     const open = createOpen(ctx.subprocess, config, lifetime.signal);
-    const adapter = createAdapter(LlmAdapter, { open });
+    const adapter = createAdapter(LlmAdapter, { open, getAttachments: () => ctx.get?.('attachments') });
     const disposeAdapter = ctx.llm.registerAdapter([PROVIDER], adapter);
     const refreshModels = () => {
       adapter.invalidateCatalog();
@@ -73,11 +85,13 @@ export function apply(ctx, config = {}) {
       });
     } catch (error) {
       lifetime.abort();
+      adapter.dispose?.();
       disposeAdapter();
       throw error;
     }
     return () => {
       lifetime.abort();
+      adapter.dispose?.();
       disposeCommand();
       disposeAdapter();
     };
