@@ -2850,3 +2850,14 @@ test('https image URLs share the inline byte budget while localImage paths do no
   const turnStart = mock.requests.find(r => r.method === 'turn/start');
   assert.equal(turnStart.params.input.some(i => i.type === 'localImage' && i.path === localPath), true);
 });
+
+test('an oversized single message fails fast instead of overflowing the RPC line limit', async () => {
+  let openCalls = 0;
+  const open = async () => { openCalls++; return mockClient().client; };
+  open.cacheKey = () => 'k1';
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  await assert.rejects(collect(adapter.stream(baseOptions({
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(13_000_000) }] }],
+  }))), { code: 'CONTEXT_WINDOW_EXCEEDED' });
+  assert.equal(openCalls, 0); // rejected before spawning the CLI
+});

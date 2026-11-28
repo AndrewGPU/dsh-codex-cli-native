@@ -226,6 +226,9 @@ function countNonOffloadedImages(messages) {
 const MAX_IMAGE_URL_CHARS = 8 * 1024 * 1024;
 // 12 MB of raw image bytes expands to ~16.0 MB of base64 text; leave headroom for per-URL prefixes.
 const MAX_INLINE_IMAGE_BYTES = 16_100_000;
+// History is embedded as JSON strings, so quotes/backslashes can double the envelope size; keep 12 MB
+// of history here so even a pathological escape stays below the RPC line limit (24 MiB).
+const MAX_HISTORY_BYTES = 12_000_000;
 
 /** Keep total inline base64 across all images safely below rpc.js's 24 MiB line limit. */
 function perImageMaxBytes(imageCount) {
@@ -361,6 +364,10 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
   }
   const baseInstructions = hasTools ? instructionsWithTools : instructionsTextOnly;
   const itemStrings = history.map(item => JSON.stringify(item));
+  const historyBytes = itemStrings.reduce((total, item) => total + Buffer.byteLength(item) + 1, 0);
+  if (historyBytes > MAX_HISTORY_BYTES) {
+    throw codedError('Conversation history exceeds the 12 MB per-turn limit; start a new conversation or shorten the history.', 'CONTEXT_WINDOW_EXCEEDED');
+  }
   const historyJson = '[' + itemStrings.join(',') + ']';
   if (historyJson.length <= MAX_TURN_INPUT_CHARS) {
     return {
