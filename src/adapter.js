@@ -1,7 +1,7 @@
 // Stable Codex app-server v2 (plus opt-in experimentalApi for DSH dynamicTools).
 // The host owns launching and isolating the CLI.
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const PROVIDER = 'codex-cli-native';
@@ -18,6 +18,8 @@ const VALID_REASONING_SUMMARIES = new Set(['auto', 'concise', 'detailed', 'none'
 const FALLBACK_REASONING_EFFORTS = Object.freeze(
   ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].map(id => Object.freeze({ id, name: id })),
 );
+const MAX_MODELS_CACHE = 4;
+const modelsCache = new Map();
 
 export async function readAccount(client) {
   const res = await client.request('account/read', { refreshToken: false });
@@ -71,12 +73,41 @@ function raceAbort(promise, signal) {
   });
 }
 
+// Open a pooled client while still letting a cancelled turn abort startup; discard the client if it arrives late.
+function raceOpen(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.then(client => client?.close?.().catch(() => {}), () => {});
+    return Promise.reject(signal.reason);
+  }
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  return Promise.race([promise, aborted]).catch(error => {
+    promise.then(client => client?.close?.().catch(() => {}), () => {});
+    throw error;
+  }).finally(() => signal.removeEventListener('abort', onAbort));
+}
+
 // The Codex CLI keeps a model catalog cache on disk; reuse it when the live catalog is unavailable.
 export async function readCodexModelsCache(codexHome) {
   if (!text(codexHome)) return null;
+  const path = join(codexHome, 'models_cache.json');
+  let stats;
+  try {
+    stats = await stat(path);
+  } catch {
+    return null;
+  }
+  const cached = modelsCache.get(path);
+  if (cached && cached.mtimeMs === stats.mtimeMs && cached.ctimeMs === stats.ctimeMs && cached.size === stats.size) {
+    return cached.models;
+  }
   let parsed;
   try {
-    parsed = JSON.parse(await readFile(join(codexHome, 'models_cache.json'), 'utf8'));
+    parsed = JSON.parse(await readFile(path, 'utf8'));
   } catch {
     return null;
   }
@@ -103,7 +134,13 @@ export async function readCodexModelsCache(codexHome) {
     }
     models.set(id, model);
   }
-  return models.size ? models : null;
+  const result = models.size ? models : null;
+  if (modelsCache.size >= MAX_MODELS_CACHE) {
+    const first = modelsCache.keys().next().value;
+    modelsCache.delete(first);
+  }
+  modelsCache.set(path, { mtimeMs: stats.mtimeMs, ctimeMs: stats.ctimeMs, size: stats.size, models: result });
+  return result;
 }
 
 async function mergeCachedModels(models, fallbackModels, codexHome) {
@@ -187,6 +224,8 @@ function countNonOffloadedImages(messages) {
 }
 
 const MAX_IMAGE_URL_CHARS = 8 * 1024 * 1024;
+// 12 MB of raw image bytes expands to ~16.0 MB of base64 text; leave headroom for per-URL prefixes.
+const MAX_INLINE_IMAGE_BYTES = 16_100_000;
 
 /** Keep total inline base64 across all images safely below rpc.js's 24 MiB line limit. */
 function perImageMaxBytes(imageCount) {
@@ -240,11 +279,11 @@ function codedError(message, code) {
   });
 }
 
-function splitOversizedHistory(history, historyJson) {
+function splitOversizedHistory(history, itemStrings) {
   let recentChars = 2; // "[]"
   let splitIndex = history.length;
   for (let i = history.length - 1; i >= 0; i--) {
-    const itemLen = JSON.stringify(history[i]).length;
+    const itemLen = itemStrings[i].length;
     const added = itemLen + (splitIndex < history.length ? 1 : 0);
     if (recentChars + added > MAX_TURN_INPUT_CHARS) break;
     recentChars += added;
@@ -252,13 +291,13 @@ function splitOversizedHistory(history, historyJson) {
   }
   if (splitIndex >= history.length) {
     return {
-      overflowSection: `DSH conversation transcript (JSON):\n${historyJson}`,
+      overflowSection: `DSH conversation transcript (JSON):\n[${itemStrings.join(',')}]`,
       turnText: 'Continue the DSH conversation from the transcript in developer instructions.',
     };
   }
   return {
-    overflowSection: `Earlier DSH conversation transcript (JSON):\n${JSON.stringify(history.slice(0, splitIndex))}`,
-    turnText: JSON.stringify(history.slice(splitIndex)),
+    overflowSection: `Earlier DSH conversation transcript (JSON):\n[${itemStrings.slice(0, splitIndex).join(',')}]`,
+    turnText: `[${itemStrings.slice(splitIndex).join(',')}]`,
   };
 }
 
@@ -312,15 +351,24 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
     else history.push({ role, content: parts, ...(role === 'tool' ? { toolCallId, isError: isError === true } : {}) });
   }
   if (!history.length) throw codedError('Add a message before sending to Codex.', 'CODEX_REQUEST_REJECTED');
+  // Inline images (data: URLs and pass-through https URLs) share one per-turn budget so the request stays under the RPC line limit.
+  let inlineImageBytes = 0;
+  for (const image of imageInputs) {
+    if (image.type === 'image' && typeof image.url === 'string') inlineImageBytes += Buffer.byteLength(image.url);
+  }
+  if (inlineImageBytes > MAX_INLINE_IMAGE_BYTES) {
+    throw codedError('Inline image data exceeds the 16 MB per-turn limit.', 'CODEX_REQUEST_REJECTED');
+  }
   const baseInstructions = hasTools ? instructionsWithTools : instructionsTextOnly;
-  const historyJson = JSON.stringify(history);
+  const itemStrings = history.map(item => JSON.stringify(item));
+  const historyJson = '[' + itemStrings.join(',') + ']';
   if (historyJson.length <= MAX_TURN_INPUT_CHARS) {
     return {
       developerInstructions: [...systemText, baseInstructions].join('\n\n'),
       input: [{ type: 'text', text: historyJson, text_elements: [] }, ...imageInputs],
     };
   }
-  const { overflowSection, turnText } = splitOversizedHistory(history, historyJson);
+  const { overflowSection, turnText } = splitOversizedHistory(history, itemStrings);
   return {
     developerInstructions: [...systemText, baseInstructions, overflowSection].join('\n\n'),
     input: [{ type: 'text', text: turnText, text_elements: [] }, ...imageInputs],
@@ -782,6 +830,7 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
     }
   }
   const maxBytes = perImageMaxBytes(imageCount);
+  let inlineImageBytes = 0; // Tool-result images share the same per-turn inline budget as the transcript.
   const responses = [];
   for (const tc of pendingCalls) {
     const msg = toolByCallId.get(tc.callId);
@@ -799,13 +848,17 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
             const req = await attachments.readImageRequest(block.attachment, { width: 2048, height: 2048, maxBytes }, signal);
             if (!isValidImageResponse(req)) throw codedError('Invalid image attachment response.', 'CODEX_REQUEST_REJECTED');
             const imageUrl = `data:${req.mediaType};base64,${Buffer.from(req.data).toString('base64')}`;
-            contentItems.push({ type: 'inputImage', imageUrl });
+            const size = Buffer.byteLength(imageUrl);
+            if (inlineImageBytes + size > MAX_INLINE_IMAGE_BYTES) contentItems.push({ type: 'inputText', text: '[image unavailable]' });
+            else { inlineImageBytes += size; contentItems.push({ type: 'inputImage', imageUrl }); }
           } catch (err) {
             if (signal?.aborted) throw err;
             contentItems.push({ type: 'inputText', text: '[image unavailable]' });
           }
         } else if (isValidImageUrl(block.url)) {
-          contentItems.push({ type: 'inputImage', imageUrl: block.url });
+          const size = Buffer.byteLength(block.url);
+          if (inlineImageBytes + size > MAX_INLINE_IMAGE_BYTES) contentItems.push({ type: 'inputText', text: '[image unavailable]' });
+          else { inlineImageBytes += size; contentItems.push({ type: 'inputImage', imageUrl: block.url }); }
         } else {
           contentItems.push({ type: 'inputText', text: '[image unavailable]' });
         }
@@ -823,6 +876,61 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
   let disposed = false;
   const parked = new Map();
   const currentKey = () => typeof open.cacheKey === 'function' ? open.cacheKey() : '';
+
+  // Warm client pool for ephemeral text-only turns. Keys come from open.cacheKey();
+  // the pool is per-adapter, bounded to 2 entries, and evicted after 90s of idleness.
+  const WARM_MAX = 2;
+  const WARM_TTL_MS = 90_000;
+  const warmPool = new Map();
+  async function closeWarmClient(client) { if (client) await client.close().catch(() => {}); }
+  function takeWarm(key) {
+    const entry = warmPool.get(key);
+    if (!entry) return undefined;
+    warmPool.delete(key);
+    clearTimeout(entry.timer);
+    return entry.client;
+  }
+  function returnWarm(key, client) {
+    if (disposed) { closeWarmClient(client); return; }
+    // Replace a stale entry for the same key instead of orphaning its client.
+    const existing = warmPool.get(key);
+    if (existing) {
+      clearTimeout(existing.timer);
+      warmPool.delete(key);
+      if (existing.client !== client) closeWarmClient(existing.client);
+    }
+    while (warmPool.size >= WARM_MAX) {
+      const oldestKey = warmPool.keys().next().value;
+      const oldest = warmPool.get(oldestKey);
+      warmPool.delete(oldestKey);
+      if (oldest) { clearTimeout(oldest.timer); closeWarmClient(oldest.client); }
+    }
+    const timer = setTimeout(() => {
+      if (warmPool.get(key)?.client === client) warmPool.delete(key);
+      closeWarmClient(client);
+    }, WARM_TTL_MS);
+    timer.unref?.();
+    warmPool.set(key, { client, timer });
+    // Evict a client that closes while idle instead of handing a dead one to the next turn.
+    if (typeof client?.closed?.then === 'function') {
+      client.closed.then(() => {
+        const entry = warmPool.get(key);
+        if (entry?.client !== client) return;
+        clearTimeout(entry.timer);
+        warmPool.delete(key);
+        closeWarmClient(client); // idempotent; also removes the client's scratch dir
+      }).catch(() => {});
+    }
+  }
+  function drainWarmPool() {
+    const closing = [];
+    for (const entry of warmPool.values()) {
+      clearTimeout(entry.timer);
+      closing.push(entry.client.close().catch(() => {}));
+    }
+    warmPool.clear();
+    return closing;
+  }
 
   async function closeEntry(entry) {
     if (!entry) return;
@@ -869,8 +977,8 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
     if (toClose.length) await Promise.allSettled(toClose.map(closeEntry));
   }
 
-  async function load(signal, key, epoch) {
-    const client = await open(signal);
+  async function load(signal, key, epoch, providedClient) {
+    const client = providedClient ?? await open(signal);
     try {
       const account = await readAccount(client);
       if (!isAccountReady(account, client.config)) {
@@ -892,9 +1000,9 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
         }
       }
       return { models: result.models, config: result.config, fromCache: false };
-    } finally { await client.close(); }
+    } finally { if (!providedClient) await client.close(); }
   }
-  function catalog(signal, { force = false } = {}) {
+  function fetchCatalog(signal, { force = false } = {}) {
     signal?.throwIfAborted();
     const key = currentKey();
     if (!force && cache && cache.key === key && cache.until > Date.now()) {
@@ -915,16 +1023,24 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
       shared = undefined;
       sharedKey = undefined;
     }
+    async refreshCatalog(client) {
+      this.invalidateCatalog();
+      return load(undefined, currentKey(), catalogEpoch, client);
+    }
+    catalog(signal, opts) {
+      return fetchCatalog(signal, opts);
+    }
     dispose() {
       disposed = true;
       const closing = [];
       for (const sessionId of [...parked.keys()]) closing.push(closeEntry(takeParked(sessionId)));
+      closing.push(...drainWarmPool());
       return Promise.allSettled(closing).then(() => {});
     }
     providerInfo() { return { id: PROVIDER, name: 'Codex CLI Native' }; }
     providerRetryPolicy() { return retryPolicy; }
     async listModels() {
-      const entry = await catalog();
+      const entry = await fetchCatalog();
       if (!entry) return [];
       return structuredClone(
         [...entry.models.values()]
@@ -933,10 +1049,10 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
       );
     }
     async resolveModel(provider, model, signal) {
-      let entry = await catalog(signal);
+      let entry = await fetchCatalog(signal);
       if (!entry) throw codedError(loginMessage, 'AUTH');
       if (!entry.models.has(model) && entry.fromCache) {
-        entry = await catalog(signal, { force: true });
+        entry = await fetchCatalog(signal, { force: true });
         if (!entry) throw codedError(loginMessage, 'AUTH');
       }
       let found = entry.models.get(model);
@@ -956,18 +1072,22 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
       const allowDynamicTools = dynamicTools.length > 0;
       const allowedToolNames = new Set(dynamicTools.map(t => t.name));
       const sessionId = text(options.sessionId) ? options.sessionId : null;
-      const fingerprint = {
-        cacheKey: currentKey(),
-        model,
-        reasoningEffort: reasoningEffort ?? null,
-        speedMode: prefs.speedMode,
-        outputVerbosity: prefs.outputVerbosity,
-        reasoningSummary: prefs.reasoningSummary,
-        systemDigest: sha256(typeof options.system === 'string' ? options.system : ''),
-        toolsDigest: digestJson(dynamicTools),
-        prefixDigest: digestJson(options.messages),
-        baseMessageCount: options.messages.length,
-      };
+      const warmPath = !allowDynamicTools && typeof open.cacheKey === 'function';
+      let fingerprint = null;
+      if (allowDynamicTools || (sessionId && parked.has(sessionId))) {
+        fingerprint = {
+          cacheKey: currentKey(),
+          model,
+          reasoningEffort: reasoningEffort ?? null,
+          speedMode: prefs.speedMode,
+          outputVerbosity: prefs.outputVerbosity,
+          reasoningSummary: prefs.reasoningSummary,
+          systemDigest: sha256(typeof options.system === 'string' ? options.system : ''),
+          toolsDigest: digestJson(dynamicTools),
+          prefixDigest: digestJson(options.messages),
+          baseMessageCount: options.messages.length,
+        };
+      }
       const attachments = typeof getAttachments === 'function' ? getAttachments() : undefined;
 
       const controller = new AbortController();
@@ -982,6 +1102,11 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
 
       let entry, client, mail, priorBlocks, gen;
       let shouldKeepAlive = false;
+      let warmClient = null;
+      let warmClientKey = null;
+      let onWarmAbort = null;
+      let warmClientClosed = false;
+      let recycled = false;
       try {
         resetIdle();
         signal.throwIfAborted();
@@ -1031,13 +1156,30 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
             signal,
           });
           signal.throwIfAborted();
-          client = allowDynamicTools
-            ? await open(signal, { experimentalApi: true, persistent: Boolean(sessionId) })
-            : await open(signal);
+          if (warmPath) {
+            // outputVerbosity is baked into the CLI argv at spawn, so it belongs in the pool key.
+            const key = currentKey() + '\0' + prefs.outputVerbosity;
+            client = takeWarm(key) ?? await raceOpen(open(undefined), signal);
+            warmClient = client;
+            warmClientKey = key;
+            onWarmAbort = () => {
+              warmClientClosed = true;
+              const c = warmClient;
+              warmClient = null;
+              if (c) c.close().catch(() => {});
+            };
+            signal.addEventListener('abort', onWarmAbort, { once: true });
+            signal.throwIfAborted();
+          } else {
+            client = allowDynamicTools
+              ? await open(signal, { experimentalApi: true, persistent: Boolean(sessionId) })
+              : await open(signal);
+          }
           const account = await readAccount(client);
           if (!isAccountReady(account, client.config)) { cache = undefined; throw codedError(loginMessage, 'AUTH'); }
           // Verify the exact model and optional effort on the authenticated generation client.
-          const priorModels = lastGood && lastGood.key === fingerprint.cacheKey ? lastGood.models : undefined;
+          const key = currentKey();
+          const priorModels = lastGood && lastGood.key === key ? lastGood.models : undefined;
           const { models } = await readModels(client, client.config, priorModels, open.codexHome?.() ?? '');
           const advertised = models.get(model);
           const info = advertised ?? (isCustomProvider(client.config) ? fallbackModel(model, client.config) : null);
@@ -1084,6 +1226,12 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
         }
         signal.throwIfAborted();
 
+        if (outcome?.kind === 'stop' && warmClient && !warmClientClosed && !signal.aborted && !disposed && !mail?.isClosed() && !mail?.hasFailure()) {
+          returnWarm(warmClientKey, warmClient);
+          warmClient = null;
+          recycled = true;
+        }
+
         if (outcome?.kind === 'tool-calls') {
           clearIdle();
           if (sessionId && !disposed && !mail.isClosed() && !mail.hasFailure()) {
@@ -1113,7 +1261,8 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
         if (!shouldKeepAlive) {
           await gen?.return?.().catch(() => {});
           mail?.dispose();
-          await client?.close();
+          if (onWarmAbort) signal.removeEventListener('abort', onWarmAbort);
+          if (!recycled && !warmClientClosed) await client?.close();
         }
       }
       yield { type: 'finish', reason: { kind: 'stop' } };

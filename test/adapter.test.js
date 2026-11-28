@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, utimes, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createAdapter, PROVIDER, readAccount } from '../src/adapter.js';
+import { createAdapter, PROVIDER, readAccount, readCodexModelsCache } from '../src/adapter.js';
 
 class FakeLlmAdapter {}
 
@@ -2557,4 +2557,296 @@ test('builtin provider keeps the live catalog without the CLI cache', async () =
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('warm text-only client reuse, abort closes warm client, and dispose drains pool', async () => {
+  let openCount = 0;
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => {
+        mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+        mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+      });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const open = async () => { openCount++; return mock.client; };
+  open.cacheKey = () => 'k1';
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  await collect(adapter.stream(baseOptions()));
+  assert.equal(openCount, 1);
+  assert.equal(mock.closeCalls, 0);
+  await collect(adapter.stream(baseOptions()));
+  assert.equal(openCount, 1);
+  assert.equal(mock.closeCalls, 0);
+  await adapter.dispose();
+  assert.equal(mock.closeCalls, 1);
+});
+
+test('warm client abort during turn closes client and throws CODEX_TURN_INTERRUPTED', async () => {
+  const ac = new AbortController();
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'partial' } });
+          ac.abort();
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const open = async () => mock.client;
+  open.cacheKey = () => 'k1';
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  await assert.rejects(collect(adapter.stream(baseOptions({ signal: ac.signal }))), err => {
+    assert.equal(err.code, 'CODEX_TURN_INTERRUPTED');
+    return true;
+  });
+  assert.equal(mock.closeCalls, 1);
+});
+
+test('a failed or already-closed warm turn is not recycled into the pool', async () => {
+  // EMPTY_RESPONSE: the turn throws before the recycle point, so nothing may be pooled.
+  let emptyOpens = 0;
+  const emptyOpen = async () => {
+    emptyOpens++;
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } }));
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    return mock.client;
+  };
+  emptyOpen.cacheKey = () => 'k1';
+  const emptyAdapter = createAdapter(FakeLlmAdapter, { open: emptyOpen });
+  await assert.rejects(collect(emptyAdapter.stream(baseOptions())), { code: 'EMPTY_RESPONSE' });
+  await assert.rejects(collect(emptyAdapter.stream(baseOptions())), { code: 'EMPTY_RESPONSE' });
+  assert.equal(emptyOpens, 2);
+  await emptyAdapter.dispose();
+
+  // A client that closes right after the turn completed still ends in `stop`, so the
+  // closed-client guard (not the throw path) has to keep it out of the pool.
+  const mocks = [];
+  const closedOpen = async () => {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+          mock.closeWith(new Error('Codex subprocess exited'));
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  closedOpen.cacheKey = () => 'k1';
+  const closedAdapter = createAdapter(FakeLlmAdapter, { open: closedOpen });
+  assert.deepEqual((await collect(closedAdapter.stream(baseOptions()))).at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  await collect(closedAdapter.stream(baseOptions()));
+  assert.equal(mocks.length, 2);
+  assert.equal(mocks[0].closeCalls, 1);
+  await closedAdapter.dispose();
+});
+
+test('a consumer that stops early leaves no warm client for the next turn', async () => {
+  let openCount = 0;
+  const open = async () => {
+    openCount++;
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'partial' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    return mock.client;
+  };
+  open.cacheKey = () => 'k1';
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const stream = adapter.stream(baseOptions());
+  assert.equal((await stream.next()).done, false);
+  await stream.return();
+  assert.equal(openCount, 1);
+  await collect(adapter.stream(baseOptions()));
+  assert.equal(openCount, 2);
+  await adapter.dispose();
+});
+
+test('inline data URL images over the 16 MB per-turn budget are rejected before opening a client', async () => {
+  let openCalls = 0;
+  const open = async () => {
+    openCalls++;
+    // Fail fast if the budget check ever stops rejecting: an empty turn ends the stream.
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } }));
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    return mock.client;
+  };
+  open.cacheKey = () => 'k1';
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const url = `data:image/png;base64,${'A'.repeat(5 * 1024 * 1024)}`;
+  const messagesWith = count => [{ role: 'user', content: Array.from({ length: count }, () => ({ type: 'image', url })) }];
+
+  await assert.rejects(collect(adapter.stream(baseOptions({ messages: messagesWith(4) }))), err => {
+    assert.equal(err.code, 'CODEX_REQUEST_REJECTED');
+    assert.equal(err.message, 'Inline image data exceeds the 16 MB per-turn limit.');
+    assert.deepEqual(err.failure, { message: err.message, code: 'CODEX_REQUEST_REJECTED' });
+    return true;
+  });
+  assert.equal(openCalls, 0);
+
+  // Two 5 MiB data URLs stay under the budget and reach the CLI unchanged.
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => {
+        mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+        mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+      });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const okAdapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
+  const chunks = await collect(okAdapter.stream(baseOptions({ messages: messagesWith(2) })));
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  const turnStart = mock.requests.find(r => r.method === 'turn/start');
+  assert.equal(turnStart.params.input.filter(i => i.type === 'image').length, 2);
+  assert.equal(turnStart.params.input[1].url, url);
+});
+
+test('readCodexModelsCache memoizes by mtime and size', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-cache-memo-'));
+  try {
+    const path = join(dir, 'models_cache.json');
+    await writeFile(path, JSON.stringify({ models: [{ slug: 'a', display_name: 'A', input_modalities: ['text'] }] }));
+    const first = await readCodexModelsCache(dir);
+    assert.equal(first.get('a').name, 'A');
+    assert.equal(await readCodexModelsCache(dir), first); // unchanged file is served from the memo
+    await writeFile(path, JSON.stringify({ models: [{ slug: 'b', display_name: 'B', input_modalities: ['text'] }] }));
+    const now = Date.now();
+    await utimes(path, now / 1000, (now + 1000) / 1000);
+    const second = await readCodexModelsCache(dir);
+    assert.equal(second.get('b').name, 'B');
+    // Same size and restored mtime still change ctime, so a rewrite must not be served from the memo.
+    const before = await stat(path);
+    await writeFile(path, JSON.stringify({ models: [{ slug: 'c', display_name: 'C', input_modalities: ['text'] }] }));
+    await utimes(path, before.atime, before.mtime);
+    const third = await readCodexModelsCache(dir);
+    assert.equal(third.get('c').name, 'C');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('refreshCatalog uses provided client without opening or closing it', async () => {
+  let openCalls = 0;
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method !== 'model/list') return;
+      return { data: [{ model: 'gpt-5-codex', displayName: 'GPT-5 Codex', inputModalities: ['text'] }], nextCursor: null };
+    },
+  });
+  const open = async () => { openCalls++; return mockClient().client; };
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const result = await adapter.refreshCatalog(mock.client);
+  assert.equal(openCalls, 0);
+  assert.equal(mock.closeCalls, 0);
+  assert.equal(result.fromCache, false);
+  const cached = await adapter.catalog();
+  assert.equal(cached.fromCache, true);
+});
+
+test('aborting during warm client startup rejects at once and discards the late client', async () => {
+  const ac = new AbortController();
+  let resolveOpen;
+  const mock = mockClient();
+  const open = () => new Promise(resolve => { resolveOpen = () => resolve(mock.client); });
+  open.cacheKey = () => 'k1';
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const pending = collect(adapter.stream(baseOptions({ signal: ac.signal })));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  ac.abort();
+  await assert.rejects(pending, { code: 'CODEX_TURN_INTERRUPTED' });
+  resolveOpen();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(mock.closeCalls, 1); // the client that arrived after the abort is closed, not leaked
+});
+
+test('a pooled client that dies while idle is evicted and closed', async () => {
+  const mocks = [];
+  const open = async () => {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  open.cacheKey = () => 'k1';
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  assert.deepEqual((await collect(adapter.stream(baseOptions()))).at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  assert.equal(mocks.length, 1);
+  mocks[0].closeWith(new Error('Codex app-server exited'));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(mocks[0].closeCalls, 1); // eviction closes it so launch.js can remove its scratch dir
+  assert.deepEqual((await collect(adapter.stream(baseOptions()))).at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  assert.equal(mocks.length, 2); // the dead client was never handed out again
+});
+
+test('https image URLs share the inline byte budget while localImage paths do not', async () => {
+  let openCalls = 0;
+  const rejectingOpen = async () => { openCalls++; return mockClient().client; };
+  rejectingOpen.cacheKey = () => 'k1';
+  const rejecting = createAdapter(FakeLlmAdapter, { open: rejectingOpen });
+  const bigUrl = 'https://cdn.example.com/' + 'a'.repeat(8 * 1024 * 1024 - 24);
+  assert.equal(bigUrl.length, 8 * 1024 * 1024);
+  await assert.rejects(collect(rejecting.stream(baseOptions({
+    messages: [{ role: 'user', content: [{ type: 'image', url: bigUrl }, { type: 'image', url: bigUrl }] }],
+  }))), { code: 'CODEX_REQUEST_REJECTED' });
+  assert.equal(openCalls, 0);
+
+  const localPath = '/tmp/' + 'x'.repeat(2_000_000);
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => {
+        mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+        mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+      });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    async open() { return mock.client; },
+    getAttachments: () => ({ imageHostPath: () => localPath }),
+  });
+  const chunks = await collect(adapter.stream(baseOptions({
+    messages: [{ role: 'user', content: [
+      { type: 'image', url: 'data:image/png;base64,AAAA' },
+      { type: 'image', attachment: { name: 'big' } },
+    ] }],
+  })));
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  const turnStart = mock.requests.find(r => r.method === 'turn/start');
+  assert.equal(turnStart.params.input.some(i => i.type === 'localImage' && i.path === localPath), true);
 });

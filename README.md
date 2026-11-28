@@ -25,6 +25,8 @@
 
 - Codex CLI 内置的 shell、文件读写、MCP 与 `web_search` 动作在运行时被禁用或以 fail-closed 方式拦截，不会修改或覆盖用户 `config.toml` 中的 `mcp_servers` 配置，但绝不会被执行；所有工具执行、工作区权限与审批弹窗均留在 DSH 内完成。
 - 插件不读取登录凭证或 App Cookie，不发送直连模型 HTTP 请求，也不干扰 `dsh-codex-subscription`。请仅使用信任的官方 Codex CLI 二进制及配置。
+- 图片输入会内联进模型请求：本地附件由 DSH 缩放后转成 base64 data URL；DSH 侧若传入 `https://` 远程图片 URL，该 URL 会原样转发给 Codex 后端（可能包含带签名的私有链接）。敏感图片请以本地附件方式发送。
+- 单轮内联图片总量上限 16.1 MB（按字节计，约等于 12 MB 原始图片字节；单条 `https://` URL 上限 8 MiB 字符、其字节数同样计入该预算），超出时本轮以 `CODEX_REQUEST_REJECTED` 中止，不会触发传输层上限。
 
 ## 与 `dsh-codex-subscription` 对比
 
@@ -52,6 +54,14 @@ DSH 界面里的失败提示会带上稳定的 `code`，便于区分「Codex 越
 | `CODEX_TURN_FAILED` | Codex 返回未识别的回合失败原因 | 否 |
 | `CODEX_MODEL_NOT_FOUND` | 选择的模型或推理档位在本机 Codex CLI 上不可用 | 否，刷新模型列表后重选 |
 | `CODEX_TURN_INTERRUPTED` | 本轮被取消或中断 | 否 |
+| `CODEX_IDLE_TIMEOUT` | 本轮超过空闲超时（默认 600 秒）未产生进展，已中止 | 否，可重新发送 |
+| `CODEX_STREAM_LIMIT` | 单轮事件缓冲或回答文本超出插件上限 | 否 |
+| `CODEX_THREAD_CLOSED` | Codex 线程在本轮完成前被关闭 | 否 |
+| `CODEX_THREAD_ROLLBACK` | Codex 线程回滚失败，需新开一轮 | 否 |
+| `CODEX_UNAVAILABLE` | Codex 服务暂时不可用（过载、容量或 flex 档不可用） | 是，稍后重试 |
+| `CODEX_HOOK_DENIED` | Codex inference hook 拒绝了本轮 | 否 |
+| `CODEX_POLICY_VIOLATION` | Codex 策略（网络安全/生物/对齐）拒绝了本轮 | 否 |
+| `CODEX_TURN_NOT_STEERABLE` | 当前轮次已不可再注入输入，需新开一轮 | 否 |
 | `CODEX_CLI_NOT_FOUND` | 本机找不到 Codex CLI 可执行文件 | 否，检查 executable 设置 |
 | `CODEX_CONFIG_INVALID` | codexHome 等插件配置非法或目录不存在 | 否，修正配置后重试 |
 | `TIMEOUT` | Codex 在约定时间内没有响应 | 是 |

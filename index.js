@@ -64,8 +64,11 @@ async function status(open, signal, refreshModels) {
     }
     return { kind: 'success', text: lines.join('\n') };
   } finally {
-    await client.close();
-    if (shouldRefresh && !signal?.aborted) refreshModels?.();
+    try {
+      if (shouldRefresh && !signal?.aborted) await refreshModels?.(client);
+    } finally {
+      await client.close();
+    }
   }
 }
 
@@ -75,8 +78,8 @@ export function apply(ctx, config = {}) {
     const open = createOpen(ctx.subprocess, config, lifetime.signal);
     const adapter = createAdapter(LlmAdapter, { open, getAttachments: () => ctx.get?.('attachments') });
     const disposeAdapter = ctx.llm.registerAdapter([PROVIDER], adapter);
-    const refreshModels = () => {
-      adapter.invalidateCatalog();
+    const refreshModels = async (client) => {
+      try { await adapter.refreshCatalog?.(client); } catch { /* 刷新失败不影响状态命令 */ }
       ctx.emit?.('llm/models-updated', PROVIDER);
     };
     let disposeCommand;
@@ -89,15 +92,16 @@ export function apply(ctx, config = {}) {
       });
     } catch (error) {
       lifetime.abort();
-      adapter.dispose?.();
+      Promise.resolve(adapter.dispose?.()).catch(() => {});
       disposeAdapter();
       throw error;
     }
-    return () => {
+    return async () => {
       lifetime.abort();
-      adapter.dispose?.();
       disposeCommand();
       disposeAdapter();
+      // Await the pool shutdown so pooled CLI processes and their scratch dirs are released on unload.
+      await Promise.resolve(adapter.dispose?.()).catch(() => {});
     };
   }, 'native Codex CLI route');
 }

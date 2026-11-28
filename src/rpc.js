@@ -42,6 +42,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
   let stopped = false;
   let closePromise;
   let buffer = '';
+  let bufferBytes = 0;
   let draining = false;
   let toolCallHandler = typeof onToolCall === 'function' ? onToolCall : null;
   const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -60,6 +61,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
     stopped = true;
     toolCallHandler = null;
     buffer = '';
+    bufferBytes = 0;
     const detail = sanitizeStderr(stderrTail);
     const error = codedError(message, code ?? 'TRANSPORT');
     if (detail) error.stderrTail = detail;
@@ -81,7 +83,8 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
     if (stopped) throw codedError('Codex transport is closed', 'STREAM_CLOSED');
     let data;
     try { data = JSON.stringify(message) + '\n'; } catch { throw codedError('Invalid Codex request', 'CODEX_REQUEST_REJECTED'); }
-    if (Buffer.byteLength(data) > MAX_LINE || (child.stdin.writableLength || 0) + Buffer.byteLength(data) > MAX_LINE) {
+    const size = Buffer.byteLength(data);
+    if (size > MAX_LINE || (child.stdin.writableLength || 0) + size > MAX_LINE) {
       stop('Codex transport write limit exceeded', 'TRANSPORT');
       throw codedError('Codex transport write limit exceeded', 'TRANSPORT');
     }
@@ -169,15 +172,21 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
   function onData(chunk) {
     if (stopped) return;
     try {
-      buffer += decoder.decode(chunk, { stream: true });
+      const decoded = decoder.decode(chunk, { stream: true });
+      buffer += decoded;
+      bufferBytes += Buffer.byteLength(decoded);
+      let start = 0;
       let end;
-      while (!stopped && (end = buffer.indexOf('\n')) !== -1) {
-        const line = buffer.slice(0, end);
-        buffer = buffer.slice(end + 1);
-        if (Buffer.byteLength(line) > MAX_LINE) { stop('Codex protocol line limit exceeded', 'CODEX_PROTOCOL_MISMATCH'); return; }
+      while (!stopped && (end = buffer.indexOf('\n', start)) !== -1) {
+        const line = buffer.slice(start, end);
+        start = end + 1;
+        const lineBytes = Buffer.byteLength(line);
+        bufferBytes -= lineBytes + 1;
+        if (lineBytes > MAX_LINE) { stop('Codex protocol line limit exceeded', 'CODEX_PROTOCOL_MISMATCH'); return; }
         processLine(line);
       }
-      if (Buffer.byteLength(buffer) > MAX_LINE) stop('Codex protocol line limit exceeded', 'CODEX_PROTOCOL_MISMATCH');
+      buffer = start ? buffer.slice(start) : buffer;
+      if (bufferBytes > MAX_LINE) stop('Codex protocol line limit exceeded', 'CODEX_PROTOCOL_MISMATCH');
     } catch { stop('Invalid Codex protocol encoding', 'CODEX_PROTOCOL_MISMATCH'); }
   }
   function drainNotifications() {
@@ -243,7 +252,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) onAbort();
   try {
-    await request('initialize', { clientInfo: { name: 'dsh_codex_cli_native', title: 'DSH Codex CLI Native', version: '0.1.0' }, capabilities });
+    await request('initialize', { clientInfo: { name: 'dsh_codex_cli_native', title: 'DSH Codex CLI Native', version: '0.2.3' }, capabilities });
     write({ method: 'initialized' });
   } catch (error) {
     await close();

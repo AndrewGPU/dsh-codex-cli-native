@@ -356,6 +356,36 @@ test('child exit closes with STREAM_CLOSED and a bounded sanitized stderr tail',
   assert.doesNotMatch(stderrTail, /\u001b|\n/);
 });
 
+test('a chunk with several complete lines plus a trailing partial line is dispatched correctly', async () => {
+  const f = fixture(init); const client = await connect(f);
+  const seen = []; client.subscribe(n => seen.push(n.method));
+  f.stdout.write('{"method":"a","params":{"n":1}}\n{"method":"b","params":{}}\n{"method":"c"');
+  assert.deepEqual(seen, ['a', 'b']);
+  f.stdout.write(',"params":{"n":2}}\n');
+  assert.deepEqual(seen, ['a', 'b', 'c']);
+  await client.close();
+  assert.match((await client.closed).message, /closed/);
+});
+
+test('many tiny chunks are reassembled line by line without a spurious line limit', async () => {
+  const f = fixture(init); const client = await connect(f);
+  const seen = []; client.subscribe(n => seen.push(n.method));
+  const lines = Array.from({ length: 100 }, (_, i) => JSON.stringify({ method: `m${i}`, params: { i, text: `汉字${i}` } }));
+  const bytes = Buffer.from(lines.join('\n') + '\n');
+  for (let i = 0; i < bytes.length; i += 3) f.stdout.write(bytes.subarray(i, i + 3));
+  assert.deepEqual(seen, lines.map((_, i) => `m${i}`));
+  await client.close();
+  assert.match((await client.closed).message, /closed/);
+});
+
+test('an oversized residual buffer without a newline still fails closed on the line limit', async () => {
+  const f = fixture(init); const client = await connect(f);
+  f.stdout.write('a'.repeat(24 * 1024 * 1024 + 1));
+  const closedError = await client.closed;
+  assert.match(closedError.message, /line limit exceeded/);
+  assert.deepEqual([closedError.code, closedError.failure.code], ['CODEX_PROTOCOL_MISMATCH', 'CODEX_PROTOCOL_MISMATCH']);
+});
+
 test('stderr escapes are stripped, the tail stays bounded, and late stderr refreshes the closed error', async () => {
   const f = fixture(init); const client = await connect(f);
   const pending = client.request('wait');

@@ -557,7 +557,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         busyRef.current = true;
         setBusy(true);
         try {
-          await form.set('speedMode', next);
+          const applied = await form.set('speedMode', next);
+          if (!applied && aliveRef.current) console.warn('[codex-cli-native] speed mode change was not applied; the config may have changed.');
         } catch {
           // Form state remains authoritative on failure.
         } finally {

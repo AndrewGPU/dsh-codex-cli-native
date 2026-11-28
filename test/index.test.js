@@ -327,6 +327,7 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
       imageDetail: 'high',
       idleTimeoutSec: 300,
     });
+    envOk.adapters[0].adapter.refreshCatalog = async () => {}; // spy: index 层契约与本测试无关具体实现
     const resOk = await envOk.commands[0].handler({ signal: new AbortController().signal });
     assert.equal(resOk.kind, 'success');
     assert.match(resOk.text, /已使用 ChatGPT 订阅登录（plus）/);
@@ -347,6 +348,7 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
     });
     const envEmptyQuota = mockCtx(subEmptyQuota);
     apply(envEmptyQuota.ctx, { executable: '/bin/codex', codexHome: home });
+    envEmptyQuota.adapters[0].adapter.refreshCatalog = async () => {};
     const resEmptyQuota = await envEmptyQuota.commands[0].handler({ signal: new AbortController().signal });
     assert.equal(resEmptyQuota.kind, 'success');
     assert.match(resEmptyQuota.text, /Codex 没有返回可显示的额度窗口。/);
@@ -358,6 +360,7 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
     });
     const envNoQuota = mockCtx(subNoQuota);
     apply(envNoQuota.ctx, { executable: '/bin/codex', codexHome: home });
+    envNoQuota.adapters[0].adapter.refreshCatalog = async () => {};
     const resNoQuota = await envNoQuota.commands[0].handler({ signal: new AbortController().signal });
     assert.equal(resNoQuota.kind, 'success');
     assert.match(resNoQuota.text, /已使用 ChatGPT 订阅登录/);
@@ -373,6 +376,7 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
         if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account } }) + '\n');
       }));
       apply(env.ctx, { executable: '/bin/codex', codexHome: home });
+      env.adapters[0].adapter.refreshCatalog = async () => {};
       const res = await env.commands[0].handler({ signal: new AbortController().signal });
       assert.equal(res.kind, 'success');
       assert.match(res.text, expected);
@@ -401,6 +405,7 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
     };
     const envCustom = mockCtx(subCustom);
     apply(envCustom.ctx, { executable: '/bin/codex', codexHome: home, speedMode: 'fast', outputVerbosity: 'low' });
+    envCustom.adapters[0].adapter.refreshCatalog = async () => {};
     const resCustom = await envCustom.commands[0].handler({ signal: new AbortController().signal });
     assert.equal(resCustom.kind, 'success');
     assert.match(resCustom.text, /已使用 Codex 自定义 Provider：sub2api/);
@@ -416,8 +421,103 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
       if (msg.method === 'account/rateLimits/read') ac.abort(new Error('user cancelled'));
     }));
     apply(envAbort.ctx, { executable: '/bin/codex', codexHome: home });
+    envAbort.adapters[0].adapter.refreshCatalog = async () => {};
     await assert.rejects(envAbort.commands[0].handler({ signal: ac.signal }), /user cancelled/);
     envAbort.dispose();
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('/codex-cli-status reuses one client: open once, refresh before close, refresh failure tolerated, early-return still closes', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-codex-idx2-'));
+  try {
+    // 1. Refresh runs on the SAME live client BEFORE close; exactly one process spawn.
+    const sub = mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'apiKey' } } }) + '\n');
+      if (msg.method === 'model/list') stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ model: 'gpt-5-codex', inputModalities: ['text', 'image'] }], nextCursor: null } }) + '\n');
+    });
+    const env = mockCtx(sub);
+    apply(env.ctx, { executable: '/bin/codex', codexHome: home });
+    const adapter = env.adapters[0].adapter;
+    let gateResolve;
+    const gate = new Promise(r => { gateResolve = r; });
+    let notifyStart;
+    const refreshStarted = new Promise(r => { notifyStart = r; });
+    let seenClient;
+    const order = [];
+    adapter.refreshCatalog = async (client) => {
+      order.push('refresh-start');
+      seenClient = client;
+      notifyStart();
+      await gate;
+      order.push('refresh-end');
+    };
+    const handlerPromise = env.commands[0].handler({ signal: new AbortController().signal });
+    handlerPromise.catch(() => {}); // avoid unhandled rejection if the race below times out
+    await Promise.race([
+      refreshStarted,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('refreshCatalog was not called before close')), 5000)),
+    ]);
+    assert.deepEqual(order, ['refresh-start']);
+    assert.equal(typeof seenClient?.request, 'function');
+    assert.ok(seenClient.config && typeof seenClient.config === 'object');
+    assert.equal(sub.terminates, 0); // client is still open while refresh is pending
+    await seenClient.request('model/list', {}, 5000); // same client serves another request
+    gateResolve();
+    const res = await handlerPromise;
+    assert.equal(res.kind, 'success');
+    assert.match(res.text, /已使用 Codex API Key 配置/);
+    assert.equal(sub.spawns, 1); // one status => exactly one open
+    assert.equal(sub.terminates, 1); // closed exactly once, after refresh completed
+    assert.deepEqual(env.emitted, [['llm/models-updated', 'codex-cli-native']]);
+    env.dispose();
+
+    // 2. refreshCatalog throwing must not fail status; client is still closed.
+    const sub2 = mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'apiKey' } } }) + '\n');
+    });
+    const env2 = mockCtx(sub2);
+    apply(env2.ctx, { executable: '/bin/codex', codexHome: home });
+    env2.adapters[0].adapter.refreshCatalog = async () => { throw new Error('refresh boom'); };
+    const res2 = await env2.commands[0].handler({ signal: new AbortController().signal });
+    assert.equal(res2.kind, 'success');
+    assert.match(res2.text, /已使用 Codex API Key 配置/);
+    assert.equal(sub2.spawns, 1);
+    assert.equal(sub2.terminates, 1);
+    assert.deepEqual(env2.emitted, [['llm/models-updated', 'codex-cli-native']]);
+    env2.dispose();
+
+    // 3. Early-return branch (no login) still closes the client (and still refreshes, as before).
+    const sub3 = mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: null } }) + '\n');
+    });
+    const env3 = mockCtx(sub3);
+    apply(env3.ctx, { executable: '/bin/codex', codexHome: home });
+    let refreshed3 = 0;
+    env3.adapters[0].adapter.refreshCatalog = async () => { refreshed3++; };
+    const res3 = await env3.commands[0].handler({ signal: new AbortController().signal });
+    assert.equal(res3.kind, 'success');
+    assert.match(res3.text, /尚未检测到可用登录或第三方配置/);
+    assert.equal(sub3.spawns, 1);
+    assert.equal(sub3.terminates, 1);
+    assert.equal(refreshed3, 1);
+    env3.dispose();
+
+    // 4. Aborted signal: refresh is skipped, but the client is still closed.
+    const ac4 = new AbortController();
+    const sub4 = mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'chatgpt' } } }) + '\n');
+      if (msg.method === 'account/rateLimits/read') ac4.abort(new Error('user cancelled'));
+    });
+    const env4 = mockCtx(sub4);
+    apply(env4.ctx, { executable: '/bin/codex', codexHome: home });
+    let refreshed4 = 0;
+    env4.adapters[0].adapter.refreshCatalog = async () => { refreshed4++; };
+    await assert.rejects(env4.commands[0].handler({ signal: ac4.signal }), /user cancelled/);
+    assert.equal(sub4.terminates, 1);
+    assert.equal(refreshed4, 0);
+    env4.dispose();
   } finally {
     await rm(home, { recursive: true, force: true });
   }
