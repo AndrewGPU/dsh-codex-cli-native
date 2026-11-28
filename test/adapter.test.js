@@ -1179,13 +1179,13 @@ test('stream serializes history roles cleanly and handles protocol/account/pagin
 
   // 3. Mid-turn account/updated (lost auth), thread/closed, turnId-less disallowed event, interactive denial during turn/start, and snapshot/status failures.
   const eventFailures = [
-    [{ method: 'account/updated', params: { authMode: null } }, /Sign in or configure credentials/],
+    [{ method: 'account/updated', params: { authMode: null } }, /Sign in or configure credentials/, 'AUTH'],
     [{ method: 'thread/closed', params: { threadId: 'thr_1' } }, /closed the thread/],
     [{ method: 'model/rerouted', params: { threadId: 'thr_1' } }, /changed the requested model/],
     [{ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'interrupted', items: [] } } }, /interrupted the turn/],
     [{ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'failed', items: [], error: { codexErrorInfo: 'contextWindowExceeded' } } } }, /context window exceeded/],
   ];
-  for (const [ev, pattern] of eventFailures) {
+  for (const [ev, pattern, code] of eventFailures) {
     const m = mockClient({
       async onRequest(method) {
         if (method === 'turn/start') {
@@ -1195,7 +1195,11 @@ test('stream serializes history roles cleanly and handles protocol/account/pagin
       },
     });
     const a = createAdapter(FakeLlmAdapter, { async open() { return m.client; } });
-    await assert.rejects(collect(a.stream(baseOptions())), pattern);
+    await assert.rejects(collect(a.stream(baseOptions())), err => {
+      assert.match(err.message, pattern);
+      if (code) assert.equal(err.code, code);
+      return true;
+    });
   }
 
   // Interactive denial rejecting turn/start directly maps to canonical badAction().
@@ -2154,6 +2158,26 @@ test('turn errors map new CodexErrorInfo variants to stable codes', async () => 
   }
 });
 
+test('unmapped codexErrorInfo falls back to CODEX_TURN_FAILED', async () => {
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => mock.emit({
+        method: 'turn/completed',
+        params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'failed', items: [], error: { message: 'boom', codexErrorInfo: 'someBrandNewCode' } } },
+      }));
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
+  await assert.rejects(collect(adapter.stream(baseOptions())), err => {
+    assert.equal(err.failure.code, 'CODEX_TURN_FAILED');
+    assert.equal(err.code, 'CODEX_TURN_FAILED');
+    assert.match(err.message, /did not complete the turn/);
+    return true;
+  });
+});
+
 test('interrupted turn and thread/closed map to dedicated codes', async () => {
   const interruptedMock = mockClient({
     async onRequest(method) {
@@ -2201,6 +2225,7 @@ test('stream close and empty completion carry STREAM_CLOSED and EMPTY_RESPONSE c
   await assert.rejects(collect(closedAdapter.stream(baseOptions())), err => {
     assert.equal(err.code, 'STREAM_CLOSED');
     assert.match(err.message, /exited before completing the turn/);
+    assert.deepEqual(err.failure, { message: err.message, code: 'STREAM_CLOSED' });
     return true;
   });
 

@@ -49,6 +49,7 @@ DSH 界面里的失败提示会带上稳定的 `code`，便于区分「Codex 越
 | `TRANSPORT` | 与 app-server 的连接中断/流断开 | 是 |
 | `STREAM_CLOSED` | Codex 进程在完成前退出 | 否 |
 | `EMPTY_RESPONSE` | 本轮结束但没有产生回答文本 | 否 |
+| `CODEX_TURN_FAILED` | Codex 返回未识别的回合失败原因 | 否 |
 | `RATE_LIMIT` / `AUTH` / `CONTEXT_WINDOW_EXCEEDED` | 额度、鉴权、上下文窗口问题 | 否 |
 
 ## 测试

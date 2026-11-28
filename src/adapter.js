@@ -417,7 +417,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
   const unsubscribe = client.subscribe(event => {
     if (disposed || failure || stepSignal?.aborted || !event || typeof event.method !== 'string') return;
     const { method, params } = event;
-    if (method === 'account/updated' && params?.authMode == null && (!expectedProvider || expectedProvider === 'openai')) return fail(new Error(loginMessage));
+    if (method === 'account/updated' && params?.authMode == null && (!expectedProvider || expectedProvider === 'openai')) return fail(codedError(loginMessage, 'AUTH'));
     if (params?.threadId !== threadId) return;
     if (method === 'thread/closed') return fail(codedError('Codex closed the thread before completion.', 'CODEX_THREAD_CLOSED'));
     if (hasTurn(event) == null) { guard(event); return; }
@@ -584,7 +584,7 @@ function turnError(error) {
     case 'inferenceHookDenied': return codedError('Codex inference hook denied the turn.', 'CODEX_HOOK_DENIED');
     case 'cyberPolicy': case 'bioPolicy': case 'misalignmentPolicyViolation': return codedError('Codex policy violation. The turn was stopped.', 'CODEX_POLICY_VIOLATION');
     case 'activeTurnNotSteerable': return codedError('Codex could not steer the current turn. Start a new turn.', 'CODEX_TURN_NOT_STEERABLE');
-    default: return new Error('Codex did not complete the turn. Check your CLI sign-in, quota, and selected model.');
+    default: return codedError('Codex did not complete the turn. Check your CLI sign-in, quota, and selected model.', 'CODEX_TURN_FAILED');
   }
 }
 
