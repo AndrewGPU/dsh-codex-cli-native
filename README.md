@@ -36,6 +36,21 @@
 | Fast 加速 / 推理档位与摘要 / 详略度 / 图片细节 | 支持（含闪电快捷按钮） | 支持 |
 | 独立 ChatGPT 生态功能（画板、WebRTC 语音、手机远程、多账号凭证库、Connectors 等） | 不在范围内 | 支持 |
 
+## 运行时错误码
+
+DSH 界面里的失败提示会带上稳定的 `code`，便于区分「Codex 越界动作」与「传输/服务端故障」：
+
+| code | 含义 | 是否可重试 |
+| --- | --- | --- |
+| `CODEX_NATIVE_ACTION` | Codex 试图执行文本聊天之外的越界动作（diff、hook、审批、sandbox 等），本轮已中止 | 否，需重启对话 |
+| `CODEX_PROTOCOL_MISMATCH` | app-server 返回了插件未识别的数据结构，通常是 CLI 版本不兼容 | 否，检查 CLI 版本 |
+| `CODEX_MODEL_REROUTED` | Codex 服务端中途改派了模型 | 否 |
+| `SERVER` | Codex 服务端过载或内部错误 | 否 |
+| `TRANSPORT` | 与 app-server 的连接中断/流断开 | 是 |
+| `STREAM_CLOSED` | Codex 进程在完成前退出 | 否 |
+| `EMPTY_RESPONSE` | 本轮结束但没有产生回答文本 | 否 |
+| `RATE_LIMIT` / `AUTH` / `CONTEXT_WINDOW_EXCEEDED` | 额度、鉴权、上下文窗口问题 | 否 |
+
 ## 测试
 
 在包目录执行 `node --test`，或使用 DSH 内置运行时：

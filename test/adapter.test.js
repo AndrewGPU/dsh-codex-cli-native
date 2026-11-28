@@ -896,7 +896,11 @@ test('idle timeout resets on activity and aborts when idle past idleTimeoutMs', 
   const idleOpen = async () => idleMock.client;
   idleOpen.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 30 });
   const idleAdapter = createAdapter(FakeLlmAdapter, { open: idleOpen });
-  await assert.rejects(collect(idleAdapter.stream(baseOptions())), /Codex turn timed out/);
+  await assert.rejects(collect(idleAdapter.stream(baseOptions())), err => {
+    assert.equal(err.code, 'CODEX_IDLE_TIMEOUT');
+    assert.match(err.message, /Codex turn timed out/);
+    return true;
+  });
   assert.equal(idleMock.closeCalls, 1);
 });
 
@@ -981,6 +985,76 @@ test('stream fails closed on disallowed items/notifications and client.closed in
   const closedAdapter = createAdapter(FakeLlmAdapter, { async open() { return closedMock.client; } });
   await assert.rejects(collect(closedAdapter.stream(baseOptions())), /exited before completing the turn/);
   assert.equal(closedMock.closeCalls, 1);
+});
+
+test('stream tolerates plan updates and context compaction, and still blocks diffs', async () => {
+  const mock = mockClient({
+    async onRequest(method, params) {
+      if (method === 'turn/start') {
+        // Pre-bind plan update: emitted before turn/start returns and before turnId is bound.
+        mock.emit({ method: 'turn/plan/updated', params: { threadId: 'thr_1', turnId: 'turn_1', explanation: 'Pre-bind', plan: [{ step: 'Prepare', status: 'inProgress' }] } });
+        queueMicrotask(() => {
+          mock.emit({ method: 'turn/plan/updated', params: { threadId: 'thr_1', turnId: 'turn_1', explanation: 'Checking', plan: [{ step: 'Inspect', status: 'inProgress' }] } });
+          mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'plan_1', type: 'plan', text: 'Inspect' } } });
+          mock.emit({ method: 'item/plan/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'plan_1', delta: 'Inspect' } });
+          mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'plan_1', type: 'plan', text: 'Inspect' } } });
+          mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'compact_1', type: 'contextCompaction' } } });
+          mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'compact_1', type: 'contextCompaction' } } });
+          mock.emit({ method: 'thread/compacted', params: { threadId: 'thr_1' } });
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'msg_1', delta: 'finished' } });
+          mock.emit({
+            method: 'turn/completed',
+            params: {
+              threadId: 'thr_1',
+              turn: {
+                id: 'turn_1',
+                status: 'completed',
+                items: [
+                  { id: 'plan_1', type: 'plan', text: 'Inspect' },
+                  { id: 'compact_1', type: 'contextCompaction' },
+                  { id: 'msg_1', type: 'agentMessage', text: 'finished' },
+                ],
+              },
+            },
+          });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
+  const chunks = await collect(adapter.stream(baseOptions()));
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  assert.ok(chunks.some(chunk => chunk.type === 'text-delta' && chunk.text === 'finished'));
+  assert.equal(mock.closeCalls, 1);
+
+  const diffMock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => diffMock.emit({ method: 'turn/diff/updated', params: { threadId: 'thr_1', turnId: 'turn_1', diff: '@@' } }));
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const diffAdapter = createAdapter(FakeLlmAdapter, { async open() { return diffMock.client; } });
+  await assert.rejects(collect(diffAdapter.stream(baseOptions())), /notification "turn\/diff\/updated"/);
+});
+
+test('native-action failures report the triggering detail and a stable code', async () => {
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'c1', type: 'commandExecution' } } }));
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
+  const error = await collect(adapter.stream(baseOptions())).then(
+    () => assert.fail('expected a native-action rejection'),
+    failure => failure,
+  );
+  assert.match(error.message, /native action outside text chat \(item\/started for item type "commandExecution"\)/);
+  assert.equal(error.code, 'CODEX_NATIVE_ACTION');
+  assert.deepEqual(error.failure, { message: error.message, code: 'CODEX_NATIVE_ACTION' });
 });
 
 test('stream handles options.signal abort cleanly and always closes client', async () => {
@@ -1945,6 +2019,209 @@ test('oversized history (>900k chars) overflows earlier transcript into develope
     assert.equal(err.code, 'CONTEXT_WINDOW_EXCEEDED');
     assert.deepEqual(err.failure, { message: err.message, code: 'CONTEXT_WINDOW_EXCEEDED' });
     assert.match(err.message, /CLI length limit/);
+    return true;
+  });
+});
+
+test('invalidateCatalog preserves lastGood models on degraded/empty custom-provider refresh, does not lock cold degraded fallback, and accepts omitted inputModalities', async () => {
+  // 1. After healthy discovery, invalidateCatalog() (/codex-cli-status) + failing or empty model/list preserves prior models.
+  let mode = 'healthy';
+  const adapter = createAdapter(FakeLlmAdapter, {
+    async open() {
+      return mockClient({
+        account: { type: 'apiKey' },
+        config: { modelProvider: 'OpenAI', model: 'gpt-6-astra' },
+        onRequest(method) {
+          if (method !== 'model/list') return;
+          if (mode === 'healthy') {
+            return {
+              data: [
+                { model: 'gpt-6.2-sol', inputModalities: ['text', 'image'] },
+                { model: 'gpt-6-astra' }, // omitted inputModalities defaults to ['text', 'image']
+              ],
+              nextCursor: null,
+            };
+          }
+          if (mode === 'empty') return { data: [], nextCursor: null };
+          throw new Error('transient gateway error');
+        },
+      }).client;
+    },
+  });
+  const initial = await adapter.listModels();
+  assert.deepEqual(initial.map(m => m.id), ['gpt-6.2-sol', 'gpt-6-astra']);
+  assert.deepEqual(initial[1].inputModalities, ['text', 'image']);
+
+  // Simulate /codex-cli-status invalidating cache when model/list transiently throws: must keep gpt-6.2-sol!
+  mode = 'throw';
+  adapter.invalidateCatalog();
+  assert.deepEqual((await adapter.listModels()).map(m => m.id), ['gpt-6.2-sol', 'gpt-6-astra']);
+
+  // Simulate /codex-cli-status when model/list returns empty []: must still keep gpt-6.2-sol!
+  mode = 'empty';
+  adapter.invalidateCatalog();
+  assert.deepEqual((await adapter.listModels()).map(m => m.id), ['gpt-6.2-sol', 'gpt-6-astra']);
+
+  // 2. Cold start degraded failure is NOT cached for 60s — immediate next listModels() retries and recovers.
+  let coldCall = 0;
+  const coldAdapter = createAdapter(FakeLlmAdapter, {
+    async open() {
+      coldCall++;
+      return mockClient({
+        account: { type: 'apiKey' },
+        config: { modelProvider: 'OpenAI', model: 'gpt-6-astra' },
+        onRequest(method) {
+          if (method !== 'model/list') return;
+          if (coldCall === 1) throw new Error('cold transient error');
+          return {
+            data: [
+              { model: 'gpt-6.2-sol', inputModalities: ['text', 'image'] },
+              { model: 'gpt-6-astra', inputModalities: ['text', 'image'] },
+            ],
+            nextCursor: null,
+          };
+        },
+      }).client;
+    },
+  });
+  assert.deepEqual((await coldAdapter.listModels()).map(m => m.id), ['gpt-6-astra']);
+  assert.deepEqual((await coldAdapter.listModels()).map(m => m.id), ['gpt-6.2-sol', 'gpt-6-astra']);
+  assert.equal(coldCall, 2);
+});
+
+test('turn errors map server and transport failures to stable retry codes', async () => {
+  const cases = [
+    ['serverOverloaded', 'SERVER', /server is overloaded/],
+    [{ httpConnectionFailed: { httpStatusCode: 503 } }, 'TRANSPORT', /lost its connection/],
+  ];
+  for (const [info, code, pattern] of cases) {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => mock.emit({
+          method: 'turn/completed',
+          params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'failed', items: [], error: { codexErrorInfo: info } } },
+        }));
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    const adapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
+    await assert.rejects(collect(adapter.stream(baseOptions())), err => {
+      assert.equal(err.code, code);
+      assert.match(err.message, pattern);
+      assert.deepEqual(err.failure, { message: err.message, code });
+      return true;
+    });
+  }
+});
+
+test('turn errors map new CodexErrorInfo variants to stable codes', async () => {
+  const cases = [
+    ['responseStreamConnectionFailed', 'TRANSPORT', /lost its connection/],
+    ['responseTooManyFailedAttempts', 'TRANSPORT', /lost its connection/],
+    ['modelNotFound', 'CODEX_MODEL_NOT_FOUND', /Selected model is unavailable/],
+    ['badRequest', 'CODEX_REQUEST_REJECTED', /rejected the request/],
+    ['policyCapacityUnavailable', 'CODEX_UNAVAILABLE', /unavailable/],
+    ['flexUnavailable', 'CODEX_UNAVAILABLE', /unavailable/],
+    ['threadRollbackFailed', 'CODEX_THREAD_ROLLBACK', /rollback failed/],
+    ['inferenceHookDenied', 'CODEX_HOOK_DENIED', /inference hook denied/],
+    ['cyberPolicy', 'CODEX_POLICY_VIOLATION', /policy violation/],
+    ['bioPolicy', 'CODEX_POLICY_VIOLATION', /policy violation/],
+    ['misalignmentPolicyViolation', 'CODEX_POLICY_VIOLATION', /policy violation/],
+    [{ activeTurnNotSteerable: { turnKind: 'review' } }, 'CODEX_TURN_NOT_STEERABLE', /could not steer/],
+  ];
+  for (const [info, code, pattern] of cases) {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => mock.emit({
+          method: 'turn/completed',
+          params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'failed', items: [], error: { codexErrorInfo: info } } },
+        }));
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    const adapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
+    await assert.rejects(collect(adapter.stream(baseOptions())), err => {
+      assert.equal(err.code, code);
+      assert.match(err.message, pattern);
+      assert.deepEqual(err.failure, { message: err.message, code });
+      return true;
+    });
+  }
+});
+
+test('interrupted turn and thread/closed map to dedicated codes', async () => {
+  const interruptedMock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => interruptedMock.emit({
+        method: 'turn/completed',
+        params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'interrupted', items: [] } },
+      }));
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const interruptedAdapter = createAdapter(FakeLlmAdapter, { async open() { return interruptedMock.client; } });
+  await assert.rejects(collect(interruptedAdapter.stream(baseOptions())), err => {
+    assert.equal(err.code, 'CODEX_TURN_INTERRUPTED');
+    assert.match(err.message, /interrupted the turn/);
+    assert.deepEqual(err.failure, { message: err.message, code: 'CODEX_TURN_INTERRUPTED' });
+    return true;
+  });
+
+  const closedMock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => closedMock.emit({ method: 'thread/closed', params: { threadId: 'thr_1' } }));
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const closedAdapter = createAdapter(FakeLlmAdapter, { async open() { return closedMock.client; } });
+  await assert.rejects(collect(closedAdapter.stream(baseOptions())), err => {
+    assert.equal(err.code, 'CODEX_THREAD_CLOSED');
+    assert.match(err.message, /closed the thread/);
+    assert.deepEqual(err.failure, { message: err.message, code: 'CODEX_THREAD_CLOSED' });
+    return true;
+  });
+});
+
+test('stream close and empty completion carry STREAM_CLOSED and EMPTY_RESPONSE codes', async () => {
+  const closedMock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => closedMock.closeWith(new Error('Codex subprocess exited')));
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const closedAdapter = createAdapter(FakeLlmAdapter, { async open() { return closedMock.client; } });
+  await assert.rejects(collect(closedAdapter.stream(baseOptions())), err => {
+    assert.equal(err.code, 'STREAM_CLOSED');
+    assert.match(err.message, /exited before completing the turn/);
+    return true;
+  });
+
+  const emptyMock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => emptyMock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } }));
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const emptyAdapter = createAdapter(FakeLlmAdapter, { async open() { return emptyMock.client; } });
+  await assert.rejects(collect(emptyAdapter.stream(baseOptions())), err => {
+    assert.equal(err.code, 'EMPTY_RESPONSE');
+    assert.match(err.message, /completed without an answer/);
+    return true;
+  });
+});
+
+test('protocol failures report the triggering detail', async () => {
+  const adapter = createAdapter(FakeLlmAdapter, { async open() { return mockClient({ turn: {} }).client; } });
+  await assert.rejects(collect(adapter.stream(baseOptions())), err => {
+    assert.equal(err.code, 'CODEX_PROTOCOL_MISMATCH');
+    assert.match(err.message, /Unexpected Codex turn data \(turn\/start without a turn id\)/);
+    assert.deepEqual(err.failure, { message: err.message, code: 'CODEX_PROTOCOL_MISMATCH' });
     return true;
   });
 });

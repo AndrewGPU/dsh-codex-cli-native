@@ -112,6 +112,9 @@ test('createOpen rejects missing/non-directory home, invalid config, cleans up c
     assert.ok(!spec.argv.includes('--disable'));
     assert.ok(!spec.argv.includes('model_provider="openai"'));
     assert.ok(spec.argv.includes('features.apps=false'));
+    for (const flag of ['features.sleep_tool=false', 'features.goals=false', 'tools.experimental_request_user_input.enabled=false']) {
+      assert.ok(spec.argv.includes(flag), flag);
+    }
     assert.ok(!spec.argv.some(arg => arg.startsWith('model_verbosity=')));
     assert.equal(spec.env.NODE_USE_ENV_PROXY, undefined);
     assert.deepEqual(client.config, { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: null });

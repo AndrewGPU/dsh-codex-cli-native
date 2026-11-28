@@ -35,9 +35,10 @@ function authSummary(account, config) {
 
 async function status(open, signal, refreshModels) {
   const client = await open(signal);
+  let shouldRefresh = false;
   try {
     const account = await readAccount(client);
-    refreshModels?.();
+    shouldRefresh = true;
     const summary = authSummary(account, client.config);
     if (!summary) {
       return { kind: 'success', text: '当前 CODEX_HOME 尚未检测到可用登录或第三方配置。请在终端完成 codex login 或配置 config.toml / API Key 后重试。' };
@@ -62,7 +63,10 @@ async function status(open, signal, refreshModels) {
       }
     }
     return { kind: 'success', text: lines.join('\n') };
-  } finally { await client.close(); }
+  } finally {
+    await client.close();
+    if (shouldRefresh && !signal?.aborted) refreshModels?.();
+  }
 }
 
 export function apply(ctx, config = {}) {

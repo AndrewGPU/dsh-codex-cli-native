@@ -8,8 +8,10 @@ const DISABLE_FEATURES = [
   'apps', 'plugins', 'shell_tool', 'unified_exec', 'code_mode', 'hooks',
   'browser_use', 'computer_use', 'image_generation', 'view_image',
   'multi_agent', 'multi_agent_v2', 'memories', 'workspace_dependencies',
-  'skill_mcp_dependency_install',
+  'skill_mcp_dependency_install', 'sleep_tool', 'goals',
 ];
+// Tools exposed outside feature flags; each must be a key the CLI itself accepts.
+const DISABLE_TOOLS = ['tools.experimental_request_user_input.enabled=false'];
 const NATIVE_ENV = /^(HOME|USER|LOGNAME|PATH|SHELL|LANG|LC_\w+|TMPDIR|TEMP|TMP|SYSTEMROOT|WINDIR|USERPROFILE|APPDATA|LOCALAPPDATA|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS)$/i;
 
 export function nativeEnvironment(codexHome, ambient = process.env) {
@@ -105,7 +107,8 @@ export function createOpen(subprocess, config, lifetime) {
       '-c', 'web_search="disabled"',
       '-c', 'analytics.enabled=false',
       ...(outputVerbosity !== 'default' ? ['-c', `model_verbosity="${outputVerbosity}"`] : []),
-      ...DISABLE_FEATURES.flatMap(feature => ['-c', `features.${feature}=false`])];
+      ...DISABLE_FEATURES.flatMap(feature => ['-c', `features.${feature}=false`]),
+      ...DISABLE_TOOLS.flatMap(setting => ['-c', setting])];
     const capabilities = options?.experimentalApi === true ? { experimentalApi: true } : null;
     let client;
     let spawnedHandle;

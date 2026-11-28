@@ -9,6 +9,7 @@ const text = value => typeof value === 'string' && value.length > 0;
 const retryPolicy = Object.freeze({ mode: 'normal', maxRetries: 0, retryableCodes: Object.freeze(['TRANSPORT']), initialDelayMs: 500, maxDelayMs: 500, jitterRatio: 0 });
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 const CATALOG_TTL_MS = 60_000;
+const DEGRADED_CACHE_TTL_MS = 5_000;
 const MAX_PARKED = 8;
 const PARK_TTL_MS = 15 * 60_000;
 const VALID_REASONING_SUMMARIES = new Set(['auto', 'concise', 'detailed', 'none']);
@@ -79,13 +80,15 @@ async function readModels(client, config, fallbackModels) {
       const page = await client.request('model/list', { ...(cursor ? { cursor } : {}), limit: 100, includeHidden: true });
       if (!Array.isArray(page?.data)) throw new Error('Codex returned an invalid model list.');
       for (const row of page.data) {
-        if (!text(row?.model) || models.has(row.model) || !Array.isArray(row.inputModalities) || !row.inputModalities.includes('text')) continue;
+        if (!text(row?.model) || models.has(row.model)) continue;
+        const modalities = row.inputModalities === undefined ? ['text', 'image'] : row.inputModalities;
+        if (!Array.isArray(modalities) || !modalities.includes('text')) continue;
         const efforts = new Map();
         for (const option of Array.isArray(row.supportedReasoningEfforts) ? row.supportedReasoningEfforts : []) {
           const id = option?.reasoningEffort;
           if (text(id)) efforts.set(id, { id, name: id, ...(text(option.description) ? { description: option.description } : {}) });
         }
-        const inputModalities = row.inputModalities.includes('image') ? ['text', 'image'] : ['text'];
+        const inputModalities = modalities.includes('image') ? ['text', 'image'] : ['text'];
         const model = { provider: PROVIDER, id: row.model, name: text(row.displayName) ? row.displayName : row.model, inputModalities };
         if (row.hidden === true) model.hidden = true;
         if (text(row.description)) model.description = row.description;
@@ -102,6 +105,14 @@ async function readModels(client, config, fallbackModels) {
       if (cursor != null && (!text(cursor) || cursors.has(cursor) || cursors.size >= 64)) throw new Error('Codex returned invalid model pagination.');
       cursors.add(cursor);
     } while (cursor != null);
+    if (isCustomProvider(config) && ![...models.values()].some(m => m.hidden !== true)) {
+      degraded = true;
+      if (fallbackModels instanceof Map) {
+        for (const [id, entry] of fallbackModels) {
+          if (!models.has(id)) models.set(id, entry);
+        }
+      }
+    }
   } catch (error) {
     if (isCustomProvider(config)) {
       degraded = true;
@@ -294,20 +305,37 @@ function buildDynamicTools(tools) {
   return result;
 }
 
-const badAction = () => new Error('Codex attempted a native action outside text chat. The turn was stopped; no DSH tool was invoked.');
-const badProtocol = () => new Error('Unexpected Codex turn data. Check CLI compatibility before trying again.');
-const allowedItems = new Set(['userMessage', 'agentMessage', 'reasoning']);
+// Codex reports deterministic, side-effect-free progress (plan updates and automatic
+// context compaction) through the same channel as real native actions. Those are
+// informational: tolerate them so a long or plan-driven turn is not aborted, while
+// still stopping any item that would run a tool or touch files outside DSH.
+const informationalItems = ['plan', 'contextCompaction'];
+const badAction = detail => codedError(
+  detail
+    ? `Codex attempted a native action outside text chat (${detail}). The turn was stopped; no DSH tool was invoked.`
+    : 'Codex attempted a native action outside text chat. The turn was stopped; no DSH tool was invoked.',
+  'CODEX_NATIVE_ACTION',
+);
+const badProtocol = detail => codedError(
+  detail
+    ? `Unexpected Codex turn data (${String(detail).slice(0, 64)}). Check CLI compatibility before trying again.`
+    : 'Unexpected Codex turn data. Check CLI compatibility before trying again.',
+  'CODEX_PROTOCOL_MISMATCH',
+);
+const allowedItems = new Set(['userMessage', 'agentMessage', 'reasoning', ...informationalItems]);
+const itemLabel = item => text(item?.type) ? `item type "${item.type}"` : 'an untyped item';
 function checkAction(method, p, allowDynamicTools = false) {
   const itemAllowed = type => allowedItems.has(type) || (allowDynamicTools && type === 'dynamicToolCall');
   if (method === 'item/started' || method === 'item/completed') {
-    if (!itemAllowed(p?.item?.type)) throw badAction();
+    if (!itemAllowed(p?.item?.type)) throw badAction(`${method} for ${itemLabel(p?.item)}`);
   } else if (method === 'turn/completed' || method === 'turn/started') {
-    if (!Array.isArray(p?.turn?.items)) throw badProtocol();
-    if (p.turn.items.some(item => !itemAllowed(item?.type))) throw badAction();
+    if (!Array.isArray(p?.turn?.items)) throw badProtocol(`${method} without a turn item list`);
+    const rejected = p.turn.items.find(item => !itemAllowed(item?.type));
+    if (rejected) throw badAction(`${method} for ${itemLabel(rejected)}`);
   } else if (method === 'model/rerouted') {
-    throw new Error('Codex changed the requested model; the turn was stopped.');
-  } else if (/^(?:hook\/|turn\/(?:diff|plan)\/|autoApprovalReview\/|item\/(?!agentMessage\/delta$|reasoning\/))/.test(method)) {
-    throw badAction();
+    throw codedError('Codex changed the requested model; the turn was stopped.', 'CODEX_MODEL_REROUTED');
+  } else if (/^(?:hook\/|turn\/diff\/|autoApprovalReview\/|item\/(?!agentMessage\/delta$|reasoning\/|plan\/delta$))/.test(method)) {
+    throw badAction(`notification "${method}"`);
   }
 }
 
@@ -338,7 +366,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
   }
   function enqueue(event) {
     const size = eventByteSize(event);
-    if (pending.length >= 2048 || bytes + size > 16 * 1024 * 1024) return fail(new Error('Codex stream buffer exceeded its limit.'));
+    if (pending.length >= 2048 || bytes + size > 16 * 1024 * 1024) return fail(codedError('Codex stream buffer exceeded its limit.', 'CODEX_STREAM_LIMIT'));
     pending.push([event, size]);
     bytes += size;
     onActivity?.();
@@ -349,7 +377,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     const { method, params } = event;
     if (method === 'account/updated' && params?.authMode == null && (!expectedProvider || expectedProvider === 'openai')) return fail(new Error(loginMessage));
     if (params?.threadId !== threadId) return;
-    if (method === 'thread/closed') return fail(new Error('Codex closed the thread before completion.'));
+    if (method === 'thread/closed') return fail(codedError('Codex closed the thread before completion.', 'CODEX_THREAD_CLOSED'));
     if (hasTurn(event) == null) { guard(event); return; }
     if (turnId && hasTurn(event) !== turnId) return;
     if (turnId) guard(event);
@@ -367,7 +395,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
         || (turnId ? params.turnId !== turnId : !text(params.turnId))
         || !text(params.callId) || !text(params.tool) || !allowedToolNames.has(params.tool)
       ) {
-        const err = badAction();
+        const err = badAction('dynamic tool call outside the declared DSH tool set');
         fail(err);
         throw err;
       }
@@ -377,7 +405,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
           ? params.arguments
           : JSON.stringify(params.arguments ?? {});
       } catch {
-        const err = badProtocol();
+        const err = badProtocol(`dynamic tool call arguments for "${params.tool}"`);
         fail(err);
         throw err;
       }
@@ -391,7 +419,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     if (disposed) return;
     closedError = err;
     closed = true;
-    if (isInteractiveDenial(err)) fail(badAction());
+    if (isInteractiveDenial(err)) fail(badAction('unsupported interactive action request'));
     else notify();
     onCloseCallback?.();
   };
@@ -401,7 +429,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
       turnId = id;
       for (const [e] of pending) {
         if (hasTurn(e) === id) guard(e);
-        else if (e.method === '__dsh/toolCall') { fail(badAction()); break; }
+        else if (e.method === '__dsh/toolCall') { fail(badAction('tool call for an unrelated turn')); break; }
       }
     },
     attachStep({ controller, signal, onActivity: activityCb }) {
@@ -445,7 +473,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
           continue;
         }
         if (closed) {
-          throw isInteractiveDenial(closedError) ? badAction() : new Error('Codex exited before completing the turn. Check your CLI sign-in and quota.');
+          throw isInteractiveDenial(closedError) ? badAction('unsupported interactive action request') : codedError('Codex exited before completing the turn. Check your CLI sign-in and quota.', 'STREAM_CLOSED');
         }
         if (deadline !== undefined) {
           const remaining = deadline - Date.now();
@@ -497,10 +525,23 @@ function stepUsage(params) {
 }
 
 function turnError(error) {
-  switch (error?.codexErrorInfo) {
+  const info = error?.codexErrorInfo;
+  const kind = typeof info === 'string' ? info : info && typeof info === 'object' ? Object.keys(info)[0] : undefined;
+  switch (kind) {
     case 'usageLimitExceeded': case 'rateLimitExceeded': case 'sessionBudgetExceeded': return codedError('Codex usage or rate limit reached. Check your ChatGPT quota before trying again.', 'RATE_LIMIT');
     case 'unauthorized': return codedError(loginMessage, 'AUTH');
     case 'contextWindowExceeded': return codedError('Codex context window exceeded. Shorten the conversation before trying again.', 'CONTEXT_WINDOW_EXCEEDED');
+    case 'serverOverloaded': case 'internalServerError': return codedError('Codex server is overloaded or hit an internal error. Try again in a moment.', 'SERVER');
+    case 'httpConnectionFailed': case 'responseStreamDisconnected': return codedError('Codex lost its connection to the server during the turn. Check your network and try again.', 'TRANSPORT');
+    case 'tooManyDenials': case 'sandboxError': return codedError('Codex native action was denied by the sandbox or approval limits. The turn was stopped; no DSH tool was invoked.', 'CODEX_NATIVE_ACTION');
+    case 'responseStreamConnectionFailed': case 'responseTooManyFailedAttempts': return codedError('Codex lost its connection to the server during the turn. Check your network and try again.', 'TRANSPORT');
+    case 'modelNotFound': return codedError('Selected model is unavailable. Refresh the native model list.', 'CODEX_MODEL_NOT_FOUND');
+    case 'badRequest': return codedError('Codex rejected the request. Check your input and try again.', 'CODEX_REQUEST_REJECTED');
+    case 'policyCapacityUnavailable': case 'flexUnavailable': return codedError('Codex is unavailable. Try again later.', 'CODEX_UNAVAILABLE');
+    case 'threadRollbackFailed': return codedError('Codex thread rollback failed. Start a new turn.', 'CODEX_THREAD_ROLLBACK');
+    case 'inferenceHookDenied': return codedError('Codex inference hook denied the turn.', 'CODEX_HOOK_DENIED');
+    case 'cyberPolicy': case 'bioPolicy': case 'misalignmentPolicyViolation': return codedError('Codex policy violation. The turn was stopped.', 'CODEX_POLICY_VIOLATION');
+    case 'activeTurnNotSteerable': return codedError('Codex could not steer the current turn. Start a new turn.', 'CODEX_TURN_NOT_STEERABLE');
     default: return new Error('Codex did not complete the turn. Check your CLI sign-in, quota, and selected model.');
   }
 }
@@ -509,22 +550,23 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, priorBlocks
   let tokens, chars = 0;
   const blocks = new Map();
   function* append(id, kind, value, snapshot) {
-    if (!text(id) || typeof value !== 'string') throw badProtocol();
+    const itemKind = kind === 'text' ? 'agentMessage' : 'reasoning';
+    if (!text(id) || typeof value !== 'string') throw badProtocol(`item type "${itemKind}"`);
     const old = blocks.get(id);
     if (snapshot && priorBlocks.has(id)) {
       const priorValue = priorBlocks.get(id);
       if (!value.startsWith(priorValue)) {
-        if (old) throw badProtocol();
+        if (old) throw badProtocol(`item type "${itemKind}"`);
         return;
       }
       value = value.slice(priorValue.length);
       if (!old && !value) return;
     }
-    if (old && (old.kind !== kind || (snapshot && !value.startsWith(old.value)))) throw badProtocol();
+    if (old && (old.kind !== kind || (snapshot && !value.startsWith(old.value)))) throw badProtocol(`item type "${itemKind}"`);
     const delta = snapshot && old ? value.slice(old.value.length) : value;
     if (!delta) return;
     chars += delta.length;
-    if (chars > 8 * 1024 * 1024 || (!old && blocks.size >= 2048)) throw new Error('Codex response exceeded its text limit.');
+    if (chars > 8 * 1024 * 1024 || (!old && blocks.size >= 2048)) throw codedError('Codex response exceeded its text limit.', 'CODEX_STREAM_LIMIT');
     const block = old ?? { kind, value: '', index: blocks.size };
     if (!old) { blocks.set(id, block); yield { type: 'block-start', index: block.index, blockType: kind }; }
     block.value += delta;
@@ -585,10 +627,10 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, priorBlocks
     if (method === 'item/completed') yield* item(p?.item);
     if (method === 'thread/tokenUsage/updated') tokens = stepUsage(p) ?? tokens;
     if (method !== 'turn/completed') continue;
-    if (p?.turn?.status === 'interrupted') throw new Error('Codex interrupted the turn before completion.');
+    if (p?.turn?.status === 'interrupted') throw codedError('Codex interrupted the turn before completion.', 'CODEX_TURN_INTERRUPTED');
     if (p?.turn?.status !== 'completed' || p.turn.error != null) throw turnError(p?.turn?.error);
     for (const it of Array.isArray(p.turn.items) ? p.turn.items : []) yield* item(it);
-    if (![...blocks.values()].some(b => b.kind === 'text' && b.phase !== 'commentary' && b.value.trim())) throw new Error('Codex completed without an answer. Check the model and CLI quota.');
+    if (![...blocks.values()].some(b => b.kind === 'text' && b.phase !== 'commentary' && b.value.trim())) throw codedError('Codex completed without an answer. Check the model and CLI quota.', 'EMPTY_RESPONSE');
     for (const { index, kind, value } of blocks.values()) yield { type: 'block-end', index, block: { type: kind, text: value } };
     if (tokens) yield { type: 'usage', usage: tokens };
     return { kind: 'stop' };
@@ -715,7 +757,7 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
 }
 
 export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettleMs = 40, toolBatchMaxMs = 300 }) {
-  let cache, shared, sharedKey; // Only successful metadata, never authority to generate.
+  let cache, lastGood, shared, sharedKey; // Only successful metadata, never authority to generate.
   let catalogEpoch = 0;
   let disposed = false;
   const parked = new Map();
@@ -771,13 +813,22 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
     try {
       const account = await readAccount(client);
       if (!isAccountReady(account, client.config)) {
-        if (epoch === catalogEpoch) cache = undefined;
+        if (epoch === catalogEpoch) {
+          cache = undefined;
+          if (lastGood?.key === key) lastGood = undefined;
+        }
         return null;
       }
-      const priorModels = cache && cache.key === key ? cache.models : undefined;
+      const priorModels = lastGood && lastGood.key === key ? lastGood.models : undefined;
       const result = await readModels(client, client.config, priorModels);
-      if (epoch === catalogEpoch && currentKey() === key && (!result.degraded || !priorModels)) {
-        cache = { key, models: result.models, config: result.config, until: Date.now() + CATALOG_TTL_MS };
+      if (epoch === catalogEpoch && currentKey() === key) {
+        if (!result.degraded) {
+          lastGood = { key, models: result.models, config: result.config };
+          cache = { key, models: result.models, config: result.config, until: Date.now() + CATALOG_TTL_MS };
+        } else if (priorModels) {
+          // Preserve last healthy catalog across bursty listModels/resolveModelInfo reads without locking out retries for 60s.
+          cache = { key, models: result.models, config: result.config, until: Date.now() + DEGRADED_CACHE_TTL_MS };
+        }
       }
       return { models: result.models, config: result.config, fromCache: false };
     } finally { await client.close(); }
@@ -863,7 +914,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
       let idleTimer;
       const resetIdle = () => {
         clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => controller.abort(new Error('Codex turn timed out. Check CLI status and quota.')), prefs.idleTimeoutMs);
+        idleTimer = setTimeout(() => controller.abort(codedError('Codex turn timed out. Check CLI status and quota.', 'CODEX_IDLE_TIMEOUT')), prefs.idleTimeoutMs);
         idleTimer.unref?.();
       };
       const clearIdle = () => { clearTimeout(idleTimer); idleTimer = undefined; };
@@ -925,7 +976,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
           const account = await readAccount(client);
           if (!isAccountReady(account, client.config)) { cache = undefined; throw new Error(loginMessage); }
           // Verify the exact model and optional effort on the authenticated generation client.
-          const priorModels = cache && cache.key === fingerprint.cacheKey ? cache.models : undefined;
+          const priorModels = lastGood && lastGood.key === fingerprint.cacheKey ? lastGood.models : undefined;
           const { models } = await readModels(client, client.config, priorModels);
           const advertised = models.get(model);
           const info = advertised ?? (isCustomProvider(client.config) ? fallbackModel(model, client.config) : null);
@@ -955,7 +1006,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
             ...(reasoningEffort !== undefined ? { effort: reasoningEffort } : {}),
             ...(prefs.reasoningSummary !== 'auto' ? { summary: prefs.reasoningSummary } : {}),
           }))?.turn;
-          if (!text(turn?.id)) throw badProtocol();
+          if (!text(turn?.id)) throw badProtocol('turn/start without a turn id');
           checkAction('turn/started', { turn }, allowDynamicTools);
           if (turn.status === 'failed' || turn.status === 'interrupted') throw turnError(turn.error);
           mail.bind(turn.id);
@@ -991,7 +1042,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
       } catch (error) {
         if (options.signal?.aborted) throw new Error('Codex turn cancelled.');
         if (controller.signal.aborted) throw controller.signal.reason;
-        if (typeof error?.message === 'string' && error.message.includes('unsupported interactive action')) throw badAction();
+        if (typeof error?.message === 'string' && error.message.includes('unsupported interactive action')) throw badAction('unsupported interactive action request');
         if (error?.inputErrorCode === 'input_too_large') {
           throw codedError('Codex input exceeded CLI length limit. Compact or shorten the conversation before trying again.', 'CONTEXT_WINDOW_EXCEEDED');
         }
