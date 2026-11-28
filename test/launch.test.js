@@ -142,6 +142,21 @@ test('createOpen rejects missing/non-directory home, invalid config, cleans up c
   }
 });
 
+test('close removes the scratch cwd even after Codex writes files into it', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-scratch-'));
+  try {
+    const sub = mockSubprocess({ config: { model_provider: 'openai', web_search: 'disabled' } });
+    const client = await createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal)();
+    const cwd = sub.specs[0].cwd;
+    await writeFile(join(cwd, 'artifact.txt'), 'written by app-server');
+    assert.ok((await stat(join(cwd, 'artifact.txt'))).isFile());
+    await client.close();
+    await assert.rejects(stat(cwd), err => err.code === 'ENOENT');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('resolveCodex supports explicit executable, macOS fallback, and stops on abort', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-codex-res-'));
   try {

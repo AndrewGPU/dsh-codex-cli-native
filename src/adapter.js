@@ -137,7 +137,7 @@ async function readModels(client, config, fallbackModels, codexHome = '') {
         const model = { provider: PROVIDER, id: row.model, name: text(row.displayName) ? row.displayName : row.model, inputModalities };
         if (row.hidden === true) model.hidden = true;
         if (text(row.description)) model.description = row.description;
-        const cw = validContextWindow(row.contextWindow ?? row.context_window ?? config?.modelContextWindow);
+        const cw = validContextWindow(row.contextWindow ?? row.context_window ?? (row.model === config?.model ? config?.modelContextWindow : undefined));
         if (cw) model.context = { contextWindow: cw };
         if (efforts.size) model.reasoning = { efforts: [...efforts.values()], ...(efforts.has(row.defaultReasoningEffort) ? { defaultEffort: row.defaultReasoningEffort } : {}) };
         const tierList = Array.isArray(row.serviceTiers) ? row.serviceTiers : [];
@@ -158,7 +158,7 @@ async function readModels(client, config, fallbackModels, codexHome = '') {
       await mergeCachedModels(models, fallbackModels, codexHome);
     }
   } catch (error) {
-    if (isCustomProvider(config)) {
+    if (isCustomProvider(config) && error?.code === 'CODEX_REQUEST_REJECTED') {
       degraded = true;
       models.clear();
       await mergeCachedModels(models, fallbackModels, codexHome);
@@ -200,8 +200,7 @@ function isValidImageUrl(url) {
 }
 
 function isValidImageResponse(req) {
-  return text(req?.mediaType)
-    && (ArrayBuffer.isView(req.data) || req.data instanceof ArrayBuffer || typeof req.data === 'string');
+  return text(req?.mediaType) && req.data instanceof Uint8Array && req.data.byteLength > 0;
 }
 
 function fileMarkerText(block) {
@@ -571,6 +570,15 @@ function stepUsage(params) {
   return usage(params?.tokenUsage?.last) ?? usage(params?.tokenUsage?.total);
 }
 
+function sanitizeTurnErrorDetail(value) {
+  if (typeof value !== 'string') return '';
+  return value
+    .replace(/\u001B\[[0-9;]*[A-Za-z]/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/[\p{C}]/gu, '')
+    .trim();
+}
+
 function turnError(error) {
   const info = error?.codexErrorInfo;
   const kind = typeof info === 'string' ? info : info && typeof info === 'object' ? Object.keys(info)[0] : undefined;
@@ -589,7 +597,13 @@ function turnError(error) {
     case 'inferenceHookDenied': return codedError('Codex inference hook denied the turn.', 'CODEX_HOOK_DENIED');
     case 'cyberPolicy': case 'bioPolicy': case 'misalignmentPolicyViolation': return codedError('Codex policy violation. The turn was stopped.', 'CODEX_POLICY_VIOLATION');
     case 'activeTurnNotSteerable': return codedError('Codex could not steer the current turn. Start a new turn.', 'CODEX_TURN_NOT_STEERABLE');
-    default: return codedError('Codex did not complete the turn. Check your CLI sign-in, quota, and selected model.', 'CODEX_TURN_FAILED');
+    default: {
+      const parts = [sanitizeTurnErrorDetail(error?.message), sanitizeTurnErrorDetail(error?.additionalDetails)].filter(Boolean);
+      const detail = parts.join(' ').slice(0, 200);
+      return codedError(detail
+        ? `Codex did not complete the turn. Check your CLI sign-in, quota, and selected model: ${detail}`
+        : 'Codex did not complete the turn. Check your CLI sign-in, quota, and selected model.', 'CODEX_TURN_FAILED');
+    }
   }
 }
 
@@ -1039,7 +1053,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
             sandbox: 'read-only',
             approvalPolicy: 'never',
             developerInstructions,
-            ...(prefs.speedMode === 'fast' ? { serviceTier: info.fastTier || 'priority' } : {}),
+            ...(prefs.speedMode === 'fast' && info.fastTier ? { serviceTier: info.fastTier } : {}),
             ...(allowDynamicTools ? { dynamicTools } : {}),
           });
           const threadId = checkThread(r, model, expectedProvider);

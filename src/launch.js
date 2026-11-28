@@ -1,4 +1,4 @@
-import { mkdtemp, rmdir, stat } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { codedError, connectCodex } from './rpc.js';
@@ -112,7 +112,7 @@ export function createOpen(subprocess, config, lifetime) {
     const capabilities = options?.experimentalApi === true ? { experimentalApi: true } : null;
     let client;
     let spawnedHandle;
-    const discardCwd = () => rmdir(cwd).catch(() => {}); // Empty plugin-owned scratch only.
+    const discardCwd = () => rm(cwd, { recursive: true, force: true }).catch(() => {}); // Plugin-owned scratch may hold CLI files.
     const onStartupAbort = persistent && requestSignal
       ? () => {
           if (client) void client.close();

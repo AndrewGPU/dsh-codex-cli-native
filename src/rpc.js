@@ -159,7 +159,8 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
     clearTimeout(entry.timer);
     if (msg.error != null) {
       const code = Number.isSafeInteger(msg.error?.code) ? ` (${msg.error.code})` : '';
-      const err = codedError(`Codex RPC failed${code}`, 'CODEX_REQUEST_REJECTED');
+      const detail = typeof msg.error?.message === 'string' ? sanitizeStderr(msg.error.message) : '';
+      const err = codedError(`Codex RPC failed${code}${detail ? `: ${detail}` : ''}`, 'CODEX_REQUEST_REJECTED');
       if (Number.isSafeInteger(msg.error?.code)) err.rpcCode = msg.error.code;
       if (msg.error?.data?.input_error_code === 'input_too_large') err.inputErrorCode = 'input_too_large';
       entry.reject(err);

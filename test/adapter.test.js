@@ -225,7 +225,13 @@ test('listModels paginates, preserves image modality, strips reasoning/fastTier/
       return mockClient({
         account: null,
         config: { modelProvider: 'sub2api', model: 'gpt-5.4-custom', modelContextWindow: 400000 },
-        onRequest(method) { if (method === 'model/list') throw new Error('unsupported'); },
+        onRequest(method) {
+          if (method === 'model/list') {
+            const err = new Error('unsupported');
+            err.code = 'CODEX_REQUEST_REJECTED';
+            throw err;
+          }
+        },
       }).client;
     },
   });
@@ -235,6 +241,68 @@ test('listModels paginates, preserves image modality, strips reasoning/fastTier/
   const resolvedCustom = await sub2apiAdapter.resolveModel(PROVIDER, 'gpt-5.4-custom');
   assert.deepEqual(resolvedCustom.context, { contextWindow: 400000 });
   assert.deepEqual(resolvedCustom.inputModalities, ['text', 'image']);
+});
+
+test('configured model contextWindow only applies to the configured model', async () => {
+  const pages = [
+    {
+      data: [
+        { model: 'other-model', displayName: 'Other', inputModalities: ['text'] },
+        { model: 'config-model', displayName: 'Configured', inputModalities: ['text'] },
+      ],
+      nextCursor: null,
+    },
+  ];
+  const adapter = createAdapter(FakeLlmAdapter, {
+    async open() {
+      return mockClient({
+        config: { modelProvider: 'openai', model: 'config-model', modelContextWindow: 400000 },
+        pages: [...pages],
+      }).client;
+    },
+  });
+  const list = await adapter.listModels();
+  assert.equal(list.some(m => m.id === 'other-model'), true);
+  assert.equal(list.some(m => m.id === 'config-model'), true);
+  const other = await adapter.resolveModel(PROVIDER, 'other-model');
+  const configured = await adapter.resolveModel(PROVIDER, 'config-model');
+  assert.equal('context' in other, false);
+  assert.deepEqual(configured.context, { contextWindow: 400000 });
+});
+
+test('custom provider only degrades on CODEX_REQUEST_REJECTED and rethrows other errors', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-cache-'));
+  try {
+    await writeFile(join(dir, 'models_cache.json'), JSON.stringify({
+      models: [{ slug: 'cached-m', display_name: 'Cached', input_modalities: ['text'] }],
+    }));
+    const makeAdapter = code => {
+      const open = async () => mockClient({
+        account: null,
+        config: { modelProvider: 'sub2api', model: 'custom-m', modelContextWindow: 100000 },
+        async onRequest(method) {
+          if (method === 'model/list') {
+            const err = new Error('model list failed');
+            err.code = code;
+            throw err;
+          }
+        },
+      }).client;
+      open.codexHome = () => dir;
+      return createAdapter(FakeLlmAdapter, { open });
+    };
+
+    await assert.rejects(makeAdapter('CODEX_PROTOCOL_MISMATCH').listModels(), err => {
+      assert.equal(err.code, 'CODEX_PROTOCOL_MISMATCH');
+      return true;
+    });
+
+    const degraded = await makeAdapter('CODEX_REQUEST_REJECTED').listModels();
+    const ids = degraded.map(m => m.id).sort();
+    assert.deepEqual(ids, ['cached-m', 'custom-m']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('resolveModel returns reasoning, context, and modalities and rejects unconfigured default openai or unlisted models', async () => {
@@ -425,6 +493,44 @@ test('stream serializes image attachments (readImageRequest, imageHostPath fallb
   })));
   const localInput = localMock.requests.find(r => r.method === 'turn/start').params.input;
   assert.deepEqual(localInput[1], { type: 'localImage', path: '/var/att/img2.png' });
+});
+
+test('readImageRequest must return Uint8Array data', async () => {
+  const makeAdapter = data => createAdapter(FakeLlmAdapter, {
+    open: async () => mockClient().client,
+    getAttachments: () => ({ async readImageRequest() { return { mediaType: 'image/png', data }; } }),
+  });
+  for (const data of ['not a buffer', new DataView(new Uint8Array([1, 2, 3]).buffer)]) {
+    const adapter = makeAdapter(data);
+    await assert.rejects(collect(adapter.stream(baseOptions({
+      messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'bad' } }] }],
+    }))), err => {
+      assert.equal(err.code, 'CODEX_REQUEST_REJECTED');
+      assert.match(err.message, /Image attachment could not be loaded/);
+      return true;
+    });
+  }
+  const bufferMock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          bufferMock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'buffer ok' } });
+          bufferMock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const bufferAdapter = createAdapter(FakeLlmAdapter, {
+    open: async () => bufferMock.client,
+    getAttachments: () => ({ async readImageRequest() { return { mediaType: 'image/png', data: Buffer.from([1, 2, 3]) }; } }),
+  });
+  await collect(bufferAdapter.stream(baseOptions({
+    messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'buf' } }] }],
+  })));
+  const imageInput = bufferMock.requests.find(r => r.method === 'turn/start').params.input[1];
+  assert.equal(imageInput.type, 'image');
+  assert.match(imageInput.url, /^data:image\/png;base64,/);
 });
 
 test('stream rejects invalid thread/start confirmations', async () => {
@@ -1284,6 +1390,26 @@ test('stream serializes history roles cleanly and handles protocol/account/pagin
   assert.equal(fastMock.requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
 });
 
+test('fast speedMode omits serviceTier when the model has no fastTier', async () => {
+  const noTierMock = mockClient({
+    async onRequest(method) {
+      if (method === 'model/list') return { data: [{ model: 'gpt-5-codex', displayName: 'GPT-5 Codex', inputModalities: ['text'] }], nextCursor: null };
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          noTierMock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          noTierMock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const noTierOpen = async () => noTierMock.client;
+  noTierOpen.speedMode = () => 'fast';
+  const noTierAdapter = createAdapter(FakeLlmAdapter, { open: noTierOpen });
+  await collect(noTierAdapter.stream(baseOptions()));
+  assert.equal('serviceTier' in noTierMock.requests.find(r => r.method === 'thread/start').params, false);
+});
+
 test('priorBlocks item updated in item/completed and repeated in turn/completed.items neither crashes nor duplicates text', async () => {
   const mock = mockClient({
     async onRequest(method) {
@@ -1744,7 +1870,9 @@ test('hidden models stay resolvable, custom provider allows unlisted models with
         async onRequest(method) {
           if (method === 'model/list') {
             if (callNum === 1) return { data: [{ model: 'gpt-6.2-sol', inputModalities: ['text', 'image'], supportedReasoningEfforts: [{ reasoningEffort: 'max' }] }], nextCursor: null };
-            throw new Error('transient sub2api /models error');
+            const err = new Error('transient sub2api /models error');
+            err.code = 'CODEX_REQUEST_REJECTED';
+            throw err;
           }
           if (method === 'turn/start') {
             queueMicrotask(() => {
@@ -2074,7 +2202,9 @@ test('invalidateCatalog preserves lastGood models on degraded/empty custom-provi
             };
           }
           if (mode === 'empty') return { data: [], nextCursor: null };
-          throw new Error('transient gateway error');
+          const err = new Error('transient gateway error');
+          err.code = 'CODEX_REQUEST_REJECTED';
+          throw err;
         },
       }).client;
     },
@@ -2103,7 +2233,11 @@ test('invalidateCatalog preserves lastGood models on degraded/empty custom-provi
         config: { modelProvider: 'OpenAI', model: 'gpt-6-astra' },
         onRequest(method) {
           if (method !== 'model/list') return;
-          if (coldCall === 1) throw new Error('cold transient error');
+          if (coldCall === 1) {
+            const err = new Error('cold transient error');
+            err.code = 'CODEX_REQUEST_REJECTED';
+            throw err;
+          }
           return {
             data: [
               { model: 'gpt-6.2-sol', inputModalities: ['text', 'image'] },
@@ -2200,6 +2334,36 @@ test('unmapped codexErrorInfo falls back to CODEX_TURN_FAILED', async () => {
     assert.match(err.message, /did not complete the turn/);
     return true;
   });
+});
+
+test('default turnError appends sanitized CLI message and additionalDetails', async () => {
+  const cases = [
+    { message: '\x1B[31mError:\x1B[0m Something went wrong\twith control\n chars', additionalDetails: 'more info', expected: /Error: Something went wrong with control chars more info/ },
+    { message: 'x'.repeat(300), expected: /^x{200}$/ },
+  ];
+  for (const { message, additionalDetails, expected } of cases) {
+    const mock = mockClient({
+      async onRequest(reqMethod) {
+        if (reqMethod !== 'turn/start') return;
+        queueMicrotask(() => mock.emit({
+          method: 'turn/completed',
+          params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'failed', items: [], error: { message, additionalDetails, codexErrorInfo: 'someBrandNewCode' } } },
+        }));
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    const adapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
+    await assert.rejects(collect(adapter.stream(baseOptions())), err => {
+      assert.equal(err.code, 'CODEX_TURN_FAILED');
+      assert.match(err.message, /did not complete the turn/);
+      assert.equal(err.message.includes('\x1B'), false);
+      assert.equal(err.message.length <= 300, true);
+      if (additionalDetails) assert.match(err.message, /more info/);
+      const detail = err.message.slice(err.message.indexOf(': ') + 2);
+      assert.match(detail, expected);
+      return true;
+    });
+  }
 });
 
 test('interrupted turn and thread/closed map to dedicated codes', async () => {

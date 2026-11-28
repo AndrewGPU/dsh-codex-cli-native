@@ -134,14 +134,14 @@ test('JSON-RPC error rejects sanitized without closing transport and error: null
     assert.match(err.message, /Codex RPC failed \(-32000\)/);
     assert.equal(err.rpcCode, -32000);
     assert.equal(err.inputErrorCode, undefined);
-    assert.doesNotMatch(err.message, /secret/);
+    assert.match(err.message, /secret/);
     return true;
   });
   await assert.rejects(client.request('tooLarge'), err => {
     assert.match(err.message, /Codex RPC failed \(-32602\)/);
     assert.equal(err.rpcCode, -32602);
     assert.equal(err.inputErrorCode, 'input_too_large');
-    assert.doesNotMatch(err.message, /secret/);
+    assert.match(err.message, /secret/);
     return true;
   });
   assert.deepEqual(await client.request('ok'), { ok: true });
@@ -315,6 +315,28 @@ test('JSON-RPC error responses reject with CODEX_REQUEST_REJECTED and keep rpcCo
   const client = await connect(f);
   const err = await client.request('fail').catch(error => error);
   assert.deepEqual([err.code, err.failure.code, err.rpcCode], ['CODEX_REQUEST_REJECTED', 'CODEX_REQUEST_REJECTED', -32602]);
+  await client.close();
+});
+
+test('JSON-RPC error message is sanitized and appended; missing message keeps original format', async () => {
+  const f = fixture((message, stdout) => {
+    init(message, stdout);
+    if (message.method === 'detailed') stdout.write(JSON.stringify({ id: message.id, error: { code: -32000, message: 'pre \u001b[31mred\u001b[0m ' + 'x'.repeat(2000) + ' CLEAN-TAIL' } }) + '\n');
+    if (message.method === 'nomsg') stdout.write(JSON.stringify({ id: message.id, error: { code: -32603 } }) + '\n');
+  });
+  const client = await connect(f);
+  await assert.rejects(client.request('detailed'), err => {
+    assert.match(err.message, /Codex RPC failed \(-32000\): /);
+    assert.match(err.message, /CLEAN-TAIL/);
+    assert.doesNotMatch(err.message, /\u001b/);
+    assert.doesNotMatch(err.message, /[\u0000-\u001f\u007f]/);
+    assert.ok(err.message.length <= 227);
+    return true;
+  });
+  await assert.rejects(client.request('nomsg'), err => {
+    assert.equal(err.message, 'Codex RPC failed (-32603)');
+    return true;
+  });
   await client.close();
 });
 
