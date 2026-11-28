@@ -43,17 +43,19 @@ DSH 界面里的失败提示会带上稳定的 `code`，便于区分「Codex 越
 | code | 含义 | 是否可重试 |
 | --- | --- | --- |
 | `CODEX_NATIVE_ACTION` | Codex 试图执行文本聊天之外的越界动作（diff、hook、审批、sandbox 等），本轮已中止 | 否，需重启对话 |
-| `CODEX_PROTOCOL_MISMATCH` | app-server 返回了插件未识别的数据结构，或 config/read 结果不符合独立聊天设置（通常是 CLI 版本不兼容） | 否，检查 CLI 版本 |
+| `CODEX_PROTOCOL_MISMATCH` | app-server 返回了插件未识别的数据结构，或 config/read、thread 等返回值与请求不符（通常是 CLI 版本不兼容） | 否，检查 CLI 版本 |
 | `CODEX_MODEL_REROUTED` | Codex 服务端中途改派了模型 | 否 |
 | `SERVER` | Codex 服务端过载或内部错误 | 否 |
 | `TRANSPORT` | 与 app-server 的连接中断或本地传输异常（含请求/通知上限） | 是 |
 | `STREAM_CLOSED` | Codex 进程在完成前退出 | 否 |
 | `EMPTY_RESPONSE` | 本轮结束但没有产生回答文本 | 否 |
 | `CODEX_TURN_FAILED` | Codex 返回未识别的回合失败原因 | 否 |
+| `CODEX_MODEL_NOT_FOUND` | 选择的模型或推理档位在本机 Codex CLI 上不可用 | 否，刷新模型列表后重选 |
+| `CODEX_TURN_INTERRUPTED` | 本轮被取消或中断 | 否 |
 | `CODEX_CLI_NOT_FOUND` | 本机找不到 Codex CLI 可执行文件 | 否，检查 executable 设置 |
 | `CODEX_CONFIG_INVALID` | codexHome 等插件配置非法或目录不存在 | 否，修正配置后重试 |
 | `TIMEOUT` | Codex 在约定时间内没有响应 | 是 |
-| `CODEX_REQUEST_REJECTED` | Codex 拒绝了本次请求（请求参数非法或服务端拒绝） | 否，按消息修正后重试 |
+| `CODEX_REQUEST_REJECTED` | 请求参数/附件不可用（DSH 侧输入不合法或附件读取失败）或 Codex 服务端拒绝 | 否，按消息修正后重试 |
 | `RATE_LIMIT` / `AUTH` / `CONTEXT_WINDOW_EXCEEDED` | 额度、鉴权、上下文窗口问题 | 否 |
 
 ## 测试

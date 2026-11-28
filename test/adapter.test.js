@@ -318,6 +318,30 @@ test('stream ignores unsupported sampling params, passes through projected attac
   await assert.rejects(collect(unauthAdapter.stream(baseOptions())), /Sign in or configure credentials/);
 });
 
+test('stream fails with AUTH when the account is not ready at turn start', async () => {
+  const adapter = createAdapter(FakeLlmAdapter, {
+    async open() { return mockClient({ account: null }).client; },
+  });
+  await assert.rejects(collect(adapter.stream(baseOptions())), err => {
+    assert.match(err.message, /Sign in or configure credentials/);
+    assert.equal(err.code, 'AUTH');
+    assert.equal(err.failure.code, 'AUTH');
+    return true;
+  });
+});
+
+test('stream rejects an invalid DSH conversation with CODEX_REQUEST_REJECTED', async () => {
+  const adapter = createAdapter(FakeLlmAdapter, {
+    async open() { return mockClient().client; },
+  });
+  await assert.rejects(collect(adapter.stream(baseOptions({ messages: undefined }))), err => {
+    assert.equal(err.message, 'Unsupported DSH conversation format.');
+    assert.equal(err.code, 'CODEX_REQUEST_REJECTED');
+    assert.equal(err.failure.code, 'CODEX_REQUEST_REJECTED');
+    return true;
+  });
+});
+
 test('stream serializes image attachments (readImageRequest, imageHostPath fallback, offloaded, image-only) and file markers', async () => {
   const imageRequests = [];
   const mock = mockClient({

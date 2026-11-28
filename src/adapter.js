@@ -123,7 +123,7 @@ async function readModels(client, config, fallbackModels, codexHome = '') {
   try {
     do {
       const page = await client.request('model/list', { ...(cursor ? { cursor } : {}), limit: 100, includeHidden: true });
-      if (!Array.isArray(page?.data)) throw new Error('Codex returned an invalid model list.');
+      if (!Array.isArray(page?.data)) throw codedError('Codex returned an invalid model list.', 'CODEX_PROTOCOL_MISMATCH');
       for (const row of page.data) {
         if (!text(row?.model) || models.has(row.model)) continue;
         const modalities = row.inputModalities === undefined ? ['text', 'image'] : row.inputModalities;
@@ -147,7 +147,7 @@ async function readModels(client, config, fallbackModels, codexHome = '') {
         models.set(row.model, model);
       }
       cursor = page.nextCursor;
-      if (cursor != null && (!text(cursor) || cursors.has(cursor) || cursors.size >= 64)) throw new Error('Codex returned invalid model pagination.');
+      if (cursor != null && (!text(cursor) || cursors.has(cursor) || cursors.size >= 64)) throw codedError('Codex returned invalid model pagination.', 'CODEX_PROTOCOL_MISMATCH');
       cursors.add(cursor);
     } while (cursor != null);
     const visibleModels = [...models.values()].filter(m => m.hidden !== true).length;
@@ -229,7 +229,7 @@ async function toCodexImageInput(block, { attachments, imageDetail, maxBytes, si
   } else if (isValidImageUrl(block.url)) {
     return { type: 'image', url: block.url, ...(detail ? { detail } : {}) };
   }
-  throw new Error('Image attachment could not be loaded for Codex CLI.');
+  throw codedError('Image attachment could not be loaded for Codex CLI.', 'CODEX_REQUEST_REJECTED');
 }
 
 const MAX_TURN_INPUT_CHARS = 900_000;
@@ -264,27 +264,27 @@ function splitOversizedHistory(history, historyJson) {
 }
 
 async function serialize({ messages, system }, { attachments, imageDetail, hasTools, signal } = {}) {
-  if (!Array.isArray(messages)) throw new Error('Unsupported DSH conversation format.');
+  if (!Array.isArray(messages)) throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
   const maxBytes = perImageMaxBytes(countNonOffloadedImages(messages));
   const systemText = system ? [system] : [], history = [], imageInputs = [];
   for (const message of messages) {
     const { role, content, toolCallId, isError } = message ?? {};
     if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(role) || !Array.isArray(content)) {
-      throw new Error('Unsupported DSH conversation format.');
+      throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
     }
     const parts = [];
     for (const block of content) {
       switch (block?.type) {
         case 'text':
-          if (typeof block.text !== 'string') throw new Error('Invalid DSH text block.');
+          if (typeof block.text !== 'string') throw codedError('Invalid DSH text block.', 'CODEX_REQUEST_REJECTED');
           parts.push(block.text);
           break;
         case 'file':
-          if (role === 'system') throw new Error('Unsupported DSH conversation format.');
+          if (role === 'system') throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
           parts.push(fileMarkerText(block));
           break;
         case 'image':
-          if (role === 'system') throw new Error('Unsupported DSH conversation format.');
+          if (role === 'system') throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
           if (block.offloaded === true) {
             const hostPath = block.attachment ? attachments?.imageHostPath?.(block.attachment) : undefined;
             parts.push(hostPath ? `[Image "${block.attachment?.name || 'image'}" offloaded; read-only copy at "${hostPath}"]` : '[image offloaded]');
@@ -297,12 +297,12 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
           break;
         case 'tool-call':
           if (role !== 'assistant' || ![block.name, block.id, block.arguments].every(v => typeof v === 'string')) {
-            throw new Error('Invalid historical tool call.');
+            throw codedError('Invalid historical tool call.', 'CODEX_REQUEST_REJECTED');
           }
           parts.push({ historicalToolCall: block.name, id: block.id, arguments: block.arguments });
           break;
         case 'tool-addition': case 'tool-removal': case 'reasoning': break; // No tool definitions or private replay state.
-        default: throw new Error('Unsupported DSH content block.');
+        default: throw codedError('Unsupported DSH content block.', 'CODEX_REQUEST_REJECTED');
       }
     }
     if (!parts.length) {
@@ -312,7 +312,7 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
     if (role === 'system') systemText.push(parts.join('\n'));
     else history.push({ role, content: parts, ...(role === 'tool' ? { toolCallId, isError: isError === true } : {}) });
   }
-  if (!history.length) throw new Error('Add a message before sending to Codex.');
+  if (!history.length) throw codedError('Add a message before sending to Codex.', 'CODEX_REQUEST_REJECTED');
   const baseInstructions = hasTools ? instructionsWithTools : instructionsTextOnly;
   const historyJson = JSON.stringify(history);
   if (historyJson.length <= MAX_TURN_INPUT_CHARS) {
@@ -553,7 +553,7 @@ function checkThread(r, model, expectedProvider) {
   if (!text(r?.thread?.id) || r.thread.ephemeral !== true || r.model !== model
     || (text(expectedProvider) && r.modelProvider !== expectedProvider)
     || r.approvalPolicy !== 'never' || r.sandbox?.type !== 'readOnly' || r.sandbox.networkAccess !== false) {
-    throw new Error('Codex did not confirm the requested model, provider, or isolated read-only thread. No turn was started.');
+    throw codedError('Codex did not confirm the requested model, provider, or isolated read-only thread. No turn was started.', 'CODEX_PROTOCOL_MISMATCH');
   }
   return r.thread.id;
 }
@@ -783,7 +783,7 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
         } else if (block.attachment && typeof attachments?.readImageRequest === 'function') {
           try {
             const req = await attachments.readImageRequest(block.attachment, { width: 2048, height: 2048, maxBytes }, signal);
-            if (!isValidImageResponse(req)) throw new Error('Invalid image attachment response.');
+            if (!isValidImageResponse(req)) throw codedError('Invalid image attachment response.', 'CODEX_REQUEST_REJECTED');
             const imageUrl = `data:${req.mediaType};base64,${Buffer.from(req.data).toString('base64')}`;
             contentItems.push({ type: 'inputImage', imageUrl });
           } catch (err) {
@@ -920,23 +920,23 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
     }
     async resolveModel(provider, model, signal) {
       let entry = await catalog(signal);
-      if (!entry) throw new Error(loginMessage);
+      if (!entry) throw codedError(loginMessage, 'AUTH');
       if (!entry.models.has(model) && entry.fromCache) {
         entry = await catalog(signal, { force: true });
-        if (!entry) throw new Error(loginMessage);
+        if (!entry) throw codedError(loginMessage, 'AUTH');
       }
       let found = entry.models.get(model);
       if (!found) {
         if (isCustomProvider(entry.config)) found = fallbackModel(model, entry.config);
-        else throw new Error(`Model not advertised by this Codex CLI (${model}). Refresh models and select an available one.`);
+        else throw codedError(`Model not advertised by this Codex CLI (${model}). Refresh models and select an available one.`, 'CODEX_MODEL_NOT_FOUND');
       }
       const { fastTier, hidden, ...resolved } = found;
       return structuredClone(resolved);
     }
     async *stream(options) {
       const { model, reasoningEffort } = options;
-      if (options.provider !== PROVIDER || !text(model)) throw new Error('Select an exact Codex CLI Native model.');
-      if (!Array.isArray(options.messages)) throw new Error('Unsupported DSH conversation format.');
+      if (options.provider !== PROVIDER || !text(model)) throw codedError('Select an exact Codex CLI Native model.', 'CODEX_REQUEST_REJECTED');
+      if (!Array.isArray(options.messages)) throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
       const prefs = readPreferences(open);
       const dynamicTools = buildDynamicTools(options.tools);
       const allowDynamicTools = dynamicTools.length > 0;
@@ -1021,15 +1021,15 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
             ? await open(signal, { experimentalApi: true, persistent: Boolean(sessionId) })
             : await open(signal);
           const account = await readAccount(client);
-          if (!isAccountReady(account, client.config)) { cache = undefined; throw new Error(loginMessage); }
+          if (!isAccountReady(account, client.config)) { cache = undefined; throw codedError(loginMessage, 'AUTH'); }
           // Verify the exact model and optional effort on the authenticated generation client.
           const priorModels = lastGood && lastGood.key === fingerprint.cacheKey ? lastGood.models : undefined;
           const { models } = await readModels(client, client.config, priorModels, open.codexHome?.() ?? '');
           const advertised = models.get(model);
           const info = advertised ?? (isCustomProvider(client.config) ? fallbackModel(model, client.config) : null);
-          if (!info) throw new Error(`Selected model is unavailable (${model}). Refresh the native model list.`);
+          if (!info) throw codedError(`Selected model is unavailable (${model}). Refresh the native model list.`, 'CODEX_MODEL_NOT_FOUND');
           if (advertised && reasoningEffort !== undefined && !advertised.reasoning?.efforts.some(e => e.id === reasoningEffort)) {
-            throw new Error('Selected reasoning effort is unavailable. Refresh the native model list.');
+            throw codedError('Selected reasoning effort is unavailable. Refresh the native model list.', 'CODEX_MODEL_NOT_FOUND');
           }
           signal.throwIfAborted();
           const expectedProvider = client.config?.modelProvider ?? null;
@@ -1087,7 +1087,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
           return;
         }
       } catch (error) {
-        if (options.signal?.aborted) throw new Error('Codex turn cancelled.');
+        if (options.signal?.aborted) throw codedError('Codex turn cancelled.', 'CODEX_TURN_INTERRUPTED');
         if (controller.signal.aborted) throw controller.signal.reason;
         if (typeof error?.message === 'string' && error.message.includes('unsupported interactive action')) throw badAction('unsupported interactive action request');
         if (error?.inputErrorCode === 'input_too_large') {
