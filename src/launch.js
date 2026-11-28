@@ -1,7 +1,7 @@
 import { mkdtemp, rmdir, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { connectCodex } from './rpc.js';
+import { codedError, connectCodex } from './rpc.js';
 
 const APP_CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
 const DISABLE_FEATURES = [
@@ -33,7 +33,7 @@ async function resolveCodex(subprocess, executable, signal) {
     return await subprocess.resolveExecutable(executable || 'codex', undefined, signal);
   } catch {
     signal.throwIfAborted();
-    throw new Error('未找到本机 Codex CLI。请安装官方 CLI，或在插件设置中指定 executable 的绝对路径。');
+    throw codedError('未找到本机 Codex CLI。请安装官方 CLI，或在插件设置中指定 executable 的绝对路径。', 'CODEX_CLI_NOT_FOUND');
   }
 }
 
@@ -63,7 +63,7 @@ function readIdleTimeoutMs(value) {
 function checkNativeConfig(result) {
   const config = result?.config;
   if (!config || config.web_search !== 'disabled') {
-    throw new Error('Codex 未采用独立文字聊天设置。请检查 Codex 版本或配置。');
+    throw codedError('Codex 未采用独立文字聊天设置。请检查 Codex 版本或配置。', 'CODEX_PROTOCOL_MISMATCH');
   }
   return {
     modelProvider: typeof config.model_provider === 'string' && config.model_provider ? config.model_provider : null,
@@ -78,7 +78,7 @@ export function createOpen(subprocess, config, lifetime) {
   const resolveSettings = () => {
     const executable = readSetting(config?.executable);
     const codexHome = readSetting(config?.codexHome) || join(homedir(), '.codex');
-    if (!isAbsolute(codexHome)) throw new Error('codexHome 必须是绝对路径（不展开 ~）。');
+    if (!isAbsolute(codexHome)) throw codedError('codexHome 必须是绝对路径（不展开 ~）。', 'CODEX_CONFIG_INVALID');
     return { executable, codexHome };
   };
   const readPreferences = () => ({
@@ -99,7 +99,7 @@ export function createOpen(subprocess, config, lifetime) {
     const home = await stat(codexHome).catch(() => null);
     signal.throwIfAborted();
     if (!home?.isDirectory()) {
-      throw new Error('Codex 登录/配置目录不存在或不可用。请检查 codexHome 路径后再试。');
+      throw codedError('Codex 登录/配置目录不存在或不可用。请检查 codexHome 路径后再试。', 'CODEX_CONFIG_INVALID');
     }
     const cwd = await mkdtemp(join(tmpdir(), 'dsh-codex-cli-'));
     const { outputVerbosity } = readPreferences();

@@ -515,7 +515,12 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
           continue;
         }
         if (closed) {
-          throw isInteractiveDenial(closedError) ? badAction('unsupported interactive action request') : codedError('Codex exited before completing the turn. Check your CLI sign-in and quota.', 'STREAM_CLOSED');
+          const closedCode = typeof closedError?.code === 'string' && closedError.code ? closedError.code : 'STREAM_CLOSED';
+          const detail = typeof closedError?.stderrTail === 'string' && closedError.stderrTail ? ` (${closedError.stderrTail})` : '';
+          const body = closedCode !== 'STREAM_CLOSED' && typeof closedError?.message === 'string' && closedError.message
+            ? closedError.message
+            : 'Codex exited before completing the turn. Check your CLI sign-in and quota.';
+          throw isInteractiveDenial(closedError) ? badAction('unsupported interactive action request') : codedError(`${body}${detail}`, closedCode);
         }
         if (deadline !== undefined) {
           const remaining = deadline - Date.now();

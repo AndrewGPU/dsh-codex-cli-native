@@ -3,6 +3,24 @@ const MAX_LINE = 24 * 1024 * 1024;
 const MAX_PENDING = 256;
 const MAX_QUEUED_NOTIFICATIONS = 1024;
 const DEFAULT_TIMEOUT = 30000;
+const STDERR_TAIL_CHARS = 200;
+
+// Stable failure shape the DSH host keeps instead of collapsing to UNKNOWN.
+export function codedError(message, code) {
+  return Object.assign(new Error(message), { code, failure: Object.freeze({ message, code }) });
+}
+
+// Diagnostics only: bounded, control-stripped stderr tail stashed on the error.
+function sanitizeStderr(text) {
+  return String(text ?? '')
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?/g, ' ')
+    .replace(/\u001b[PX^_][^\u001b]*(?:\u001b\\)?/g, ' ')
+    .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, ' ')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(-STDERR_TAIL_CHARS);
+}
 
 export async function connectCodex({ subprocess, argv, cwd, env, signal, capabilities = null, onToolCall = null }) {
   signal?.throwIfAborted();
@@ -12,7 +30,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
       stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' } });
   } catch {
     signal?.throwIfAborted();
-    throw new Error('Codex subprocess failed to start');
+    throw codedError('Codex subprocess failed to start', 'TRANSPORT');
   }
 
   let resolveClosed;
@@ -27,13 +45,25 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
   let draining = false;
   let toolCallHandler = typeof onToolCall === 'function' ? onToolCall : null;
   const decoder = new TextDecoder('utf-8', { fatal: true });
+  const stderrDecoder = new TextDecoder('utf-8', { fatal: false });
+  let stderrTail = '';
+  let closedError;
 
-  function stop(message) {
+  function refreshStderrTail() {
+    if (!stopped || !closedError) return;
+    const detail = sanitizeStderr(stderrTail);
+    if (detail) closedError.stderrTail = detail;
+  }
+
+  function stop(message, code) {
     if (stopped) return;
     stopped = true;
     toolCallHandler = null;
     buffer = '';
-    const error = new Error(message);
+    const detail = sanitizeStderr(stderrTail);
+    const error = codedError(message, code ?? 'TRANSPORT');
+    if (detail) error.stderrTail = detail;
+    closedError = error;
     for (const entry of pending.values()) {
       clearTimeout(entry.timer);
       entry.reject(error);
@@ -46,28 +76,28 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
     try { child.terminate(); } catch { /* provider already stopped */ }
     resolveClosed(error);
   }
-  function onAbort() { stop('Codex transport cancelled'); }
+  function onAbort() { stop('Codex transport cancelled', 'TRANSPORT'); }
   function write(message) {
-    if (stopped) throw new Error('Codex transport is closed');
+    if (stopped) throw codedError('Codex transport is closed', 'STREAM_CLOSED');
     let data;
-    try { data = JSON.stringify(message) + '\n'; } catch { throw new Error('Invalid Codex request'); }
+    try { data = JSON.stringify(message) + '\n'; } catch { throw codedError('Invalid Codex request', 'CODEX_REQUEST_REJECTED'); }
     if (Buffer.byteLength(data) > MAX_LINE || (child.stdin.writableLength || 0) + Buffer.byteLength(data) > MAX_LINE) {
-      stop('Codex transport write limit exceeded');
-      throw new Error('Codex transport write limit exceeded');
+      stop('Codex transport write limit exceeded', 'TRANSPORT');
+      throw codedError('Codex transport write limit exceeded', 'TRANSPORT');
     }
     try { child.stdin.write(data); } catch {
-      stop('Codex transport write failed');
-      throw new Error('Codex transport write failed');
+      stop('Codex transport write failed', 'TRANSPORT');
+      throw codedError('Codex transport write failed', 'TRANSPORT');
     }
   }
   function request(method, params = {}, optionalTimeoutMs = DEFAULT_TIMEOUT) {
-    if (stopped) return Promise.reject(new Error('Codex transport is closed'));
+    if (stopped) return Promise.reject(codedError('Codex transport is closed', 'STREAM_CLOSED'));
     if (typeof method !== 'string' || !method || !Number.isFinite(optionalTimeoutMs) || optionalTimeoutMs <= 0)
-      return Promise.reject(new Error('Invalid Codex request'));
-    if (pending.size >= MAX_PENDING) return Promise.reject(new Error('Codex request limit exceeded'));
+      return Promise.reject(codedError('Invalid Codex request', 'CODEX_REQUEST_REJECTED'));
+    if (pending.size >= MAX_PENDING) return Promise.reject(codedError('Codex request limit exceeded', 'TRANSPORT'));
     const id = nextId++;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => stop('Codex request timed out'), optionalTimeoutMs);
+      const timer = setTimeout(() => stop('Codex request timed out', 'TIMEOUT'), optionalTimeoutMs);
       pending.set(id, { resolve, reject, timer });
       try { write({ method, id, params }); } catch (error) {
         const entry = pending.get(id);
@@ -77,23 +107,23 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
   }
   function processLine(line) {
     let msg;
-    try { msg = JSON.parse(line); } catch { stop('Invalid Codex protocol'); return; }
-    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) { stop('Invalid Codex protocol'); return; }
+    try { msg = JSON.parse(line); } catch { stop('Invalid Codex protocol', 'CODEX_PROTOCOL_MISMATCH'); return; }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) { stop('Invalid Codex protocol', 'CODEX_PROTOCOL_MISMATCH'); return; }
     if (typeof msg.method === 'string') {
       if (Object.hasOwn(msg, 'id')) {
-        if (typeof msg.id !== 'string' && typeof msg.id !== 'number') { stop('Invalid Codex protocol'); return; }
+        if (typeof msg.id !== 'string' && typeof msg.id !== 'number') { stop('Invalid Codex protocol', 'CODEX_PROTOCOL_MISMATCH'); return; }
         if (msg.method === 'item/tool/call' && toolCallHandler) {
           let replied = false;
           const reply = result => {
             if (replied || stopped) return false;
             if (result === undefined) {
-              stop('Invalid Codex request');
-              throw new Error('Invalid Codex request');
+              stop('Invalid Codex request', 'CODEX_REQUEST_REJECTED');
+              throw codedError('Invalid Codex request', 'CODEX_REQUEST_REJECTED');
             }
             try {
               write({ id: msg.id, result });
             } catch (error) {
-              if (!stopped) stop(error?.message || 'Codex transport write failed');
+              if (!stopped) stop(error?.message || 'Codex transport write failed', 'TRANSPORT');
               throw error;
             }
             replied = true;
@@ -106,22 +136,22 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
             if (!replied && !stopped) {
               try { write({ id: msg.id, error: { code: -32601, message: 'Request denied' } }); } catch { /* already closed */ }
             }
-            stop('Codex requested an unsupported interactive action');
+            stop('Codex requested an unsupported interactive action', 'CODEX_NATIVE_ACTION');
             return;
           }
         }
         try { write({ id: msg.id, error: { code: -32601, message: 'Request denied' } }); } catch { /* already closed */ }
-        stop('Codex requested an unsupported interactive action');
+        stop('Codex requested an unsupported interactive action', 'CODEX_NATIVE_ACTION');
         return;
       }
       const notification = { method: msg.method, params: msg.params };
-      if (queued.length >= MAX_QUEUED_NOTIFICATIONS) { stop('Codex notification limit exceeded'); return; }
+      if (queued.length >= MAX_QUEUED_NOTIFICATIONS) { stop('Codex notification limit exceeded', 'TRANSPORT'); return; }
       queued.push(notification);
       drainNotifications();
       return;
     }
     if (!Object.hasOwn(msg, 'id') || (!Object.hasOwn(msg, 'result') && msg.error == null)) {
-      stop('Invalid Codex protocol'); return;
+      stop('Invalid Codex protocol', 'CODEX_PROTOCOL_MISMATCH'); return;
     }
     const entry = pending.get(msg.id);
     if (!entry) return;
@@ -129,7 +159,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
     clearTimeout(entry.timer);
     if (msg.error != null) {
       const code = Number.isSafeInteger(msg.error?.code) ? ` (${msg.error.code})` : '';
-      const err = new Error(`Codex RPC failed${code}`);
+      const err = codedError(`Codex RPC failed${code}`, 'CODEX_REQUEST_REJECTED');
       if (Number.isSafeInteger(msg.error?.code)) err.rpcCode = msg.error.code;
       if (msg.error?.data?.input_error_code === 'input_too_large') err.inputErrorCode = 'input_too_large';
       entry.reject(err);
@@ -143,11 +173,11 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
       while (!stopped && (end = buffer.indexOf('\n')) !== -1) {
         const line = buffer.slice(0, end);
         buffer = buffer.slice(end + 1);
-        if (Buffer.byteLength(line) > MAX_LINE) { stop('Codex protocol line limit exceeded'); return; }
+        if (Buffer.byteLength(line) > MAX_LINE) { stop('Codex protocol line limit exceeded', 'CODEX_PROTOCOL_MISMATCH'); return; }
         processLine(line);
       }
-      if (Buffer.byteLength(buffer) > MAX_LINE) stop('Codex protocol line limit exceeded');
-    } catch { stop('Invalid Codex protocol encoding'); }
+      if (Buffer.byteLength(buffer) > MAX_LINE) stop('Codex protocol line limit exceeded', 'CODEX_PROTOCOL_MISMATCH');
+    } catch { stop('Invalid Codex protocol encoding', 'CODEX_PROTOCOL_MISMATCH'); }
   }
   function drainNotifications() {
     if (draining) return;
@@ -175,7 +205,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
   }
   function close() {
     if (!closePromise) {
-      stop('Codex transport closed');
+      stop('Codex transport closed', 'STREAM_CLOSED');
       closePromise = Promise.race([
         Promise.resolve(child?.done).catch(() => {}),
         new Promise(resolve => { const timer = setTimeout(resolve, 2000); timer.unref?.(); }),
@@ -184,33 +214,40 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
     return closePromise;
   }
 
-  if (child?.done) Promise.resolve(child.done).then(() => stop('Codex subprocess exited'), () => stop('Codex subprocess failed'));
+  if (child?.done) Promise.resolve(child.done).then(() => stop('Codex subprocess exited', 'STREAM_CLOSED'), () => stop('Codex subprocess failed', 'STREAM_CLOSED'));
   if (!child?.stdin || !child?.stdout || !child?.stderr || !child?.done) {
     await close();
-    throw new Error('Codex subprocess streams unavailable');
+    throw codedError('Codex subprocess streams unavailable', 'TRANSPORT');
   }
-  child.stdin.on('error', () => stop('Codex transport write failed'));
-  child.stdout.on('error', () => stop('Codex transport read failed'));
-  child.stderr.on('error', () => stop('Codex transport read failed'));
-  child.stderr.resume(); // Drain without retaining or exposing external text.
+  child.stdin.on('error', () => stop('Codex transport write failed', 'TRANSPORT'));
+  child.stdout.on('error', () => stop('Codex transport read failed', 'TRANSPORT'));
+  child.stderr.on('error', () => stop('Codex transport read failed', 'TRANSPORT'));
+  child.stderr.on('data', chunk => {
+    stderrTail = (stderrTail + stderrDecoder.decode(chunk, { stream: true })).slice(-STDERR_TAIL_CHARS * 4);
+    refreshStderrTail();
+  });
+  child.stderr.on('end', () => {
+    stderrTail = (stderrTail + stderrDecoder.decode()).slice(-STDERR_TAIL_CHARS * 4);
+    refreshStderrTail();
+  });
   child.stdout.on('data', onData);
   child.stdout.on('end', () => {
     if (stopped) return;
     try {
       buffer += decoder.decode();
-      if (buffer.length) { stop('Invalid Codex protocol'); return; }
-    } catch { stop('Invalid Codex protocol encoding'); return; }
-    stop('Codex transport ended');
+      if (buffer.length) { stop('Invalid Codex protocol', 'CODEX_PROTOCOL_MISMATCH'); return; }
+    } catch { stop('Invalid Codex protocol encoding', 'CODEX_PROTOCOL_MISMATCH'); return; }
+    stop('Codex transport ended', 'STREAM_CLOSED');
   });
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) onAbort();
   try {
     await request('initialize', { clientInfo: { name: 'dsh_codex_cli_native', title: 'DSH Codex CLI Native', version: '0.1.0' }, capabilities });
     write({ method: 'initialized' });
-  } catch {
+  } catch (error) {
     await close();
     signal?.throwIfAborted();
-    throw new Error('Codex initialization failed');
+    throw error?.code ? error : codedError('Codex initialization failed', 'CODEX_PROTOCOL_MISMATCH');
   }
   return { request, subscribe, setToolCallHandler, closed, close };
 }

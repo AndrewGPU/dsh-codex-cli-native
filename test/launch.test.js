@@ -62,14 +62,16 @@ test('Codex gets only the selected auth home, not DSH credential or endpoint ove
   }
   assert.ok(!Object.hasOwn(overrides, 'HOME'));
   assert.ok(!Object.hasOwn(overrides, 'PATH'));
-  assert.throws(() => createOpen({}, { codexHome: '~/.codex' }, new AbortController().signal), /绝对路径/);
+  assert.throws(() => createOpen({}, { codexHome: '~/.codex' }, new AbortController().signal), err => err.code === 'CODEX_CONFIG_INVALID' && err.failure?.code === 'CODEX_CONFIG_INVALID' && /绝对路径/.test(err.message));
 });
 
 test('createOpen rejects missing/non-directory home, invalid config, cleans up cwd, and propagates aborts', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-codex-cfg-'));
   try {
     const missing = createOpen(mockSubprocess({}), { executable: '/bin/codex', codexHome: join(root, 'missing') }, new AbortController().signal);
-    await assert.rejects(missing(), /目录不存在/);
+    const missingErr = await missing().catch(err => err);
+    assert.match(missingErr.message, /目录不存在/);
+    assert.equal(missingErr.code, 'CODEX_CONFIG_INVALID');
 
     const fileHome = join(root, 'not-a-dir');
     await writeFile(fileHome, 'x');
@@ -83,7 +85,7 @@ test('createOpen rejects missing/non-directory home, invalid config, cleans up c
     for (const [cfg, pattern] of cases) {
       const sub = mockSubprocess(cfg);
       const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
-      await assert.rejects(open(), pattern);
+      await assert.rejects(open(), err => pattern.test(err.message) && err.code === 'CODEX_PROTOCOL_MISMATCH' && err.failure?.code === 'CODEX_PROTOCOL_MISMATCH');
       await assert.rejects(stat(sub.specs[0].cwd));
     }
 
@@ -183,6 +185,14 @@ test('resolveCodex supports explicit executable, macOS fallback, and stops on ab
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('missing Codex CLI reports a stable CODEX_CLI_NOT_FOUND code', async () => {
+  const sub = { async resolveExecutable() { throw new Error('missing'); } };
+  const open = createOpen(sub, { codexHome: '/tmp' }, new AbortController().signal);
+  const err = await open().catch(error => error);
+  assert.equal(err.code, 'CODEX_CLI_NOT_FOUND');
+  assert.equal(err.failure.code, 'CODEX_CLI_NOT_FOUND');
 });
 
 // Opt in only for an installed official binary. No existing Codex state or GPT turn is used.

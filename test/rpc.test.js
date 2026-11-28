@@ -99,7 +99,11 @@ test('initialize failure awaits child exit before rejecting, and aborts are not 
       };
     },
   };
-  await assert.rejects(connect({ subprocess: slowSub }), /initialization failed/);
+  await assert.rejects(connect({ subprocess: slowSub }), err => {
+    assert.match(err.message, /Codex RPC failed/);
+    assert.equal(err.code, 'CODEX_REQUEST_REJECTED');
+    return true;
+  });
   assert.equal(exited, true);
   assert.equal(stdinEnded, true);
 
@@ -301,4 +305,58 @@ test('reply() fails closed on undefined, non-serializable, and oversized results
     assert.match((await client.closed).message, pattern);
     assert.equal(f.sent.find(m => m.id === id), undefined);
   }
+});
+
+test('JSON-RPC error responses reject with CODEX_REQUEST_REJECTED and keep rpcCode', async () => {
+  const f = fixture((message, stdout) => {
+    init(message, stdout);
+    if (message.method === 'fail') stdout.write(JSON.stringify({ id: message.id, error: { code: -32602 } }) + '\n');
+  });
+  const client = await connect(f);
+  const err = await client.request('fail').catch(error => error);
+  assert.deepEqual([err.code, err.failure.code, err.rpcCode], ['CODEX_REQUEST_REJECTED', 'CODEX_REQUEST_REJECTED', -32602]);
+  await client.close();
+});
+
+test('child exit closes with STREAM_CLOSED and a bounded sanitized stderr tail', async () => {
+  const f = fixture(init); const client = await connect(f);
+  const pending = client.request('wait');
+  f.handle.terminate();
+  await assert.rejects(pending, /Codex subprocess exited/);
+  const closedError = await client.closed;
+  assert.deepEqual([closedError.code, closedError.failure.code], ['STREAM_CLOSED', 'STREAM_CLOSED']);
+
+  const g = fixture(init); const noisy = await connect(g);
+  g.stderr.write('\u001b[31mboom\u001b[0m\n' + 'x'.repeat(2000) + '\u0007\n');
+  g.handle.terminate();
+  const { stderrTail } = await noisy.closed;
+  assert.ok(stderrTail.length > 0 && stderrTail.length <= 200);
+  assert.doesNotMatch(stderrTail, /\u001b|\n/);
+});
+
+test('stderr escapes are stripped, the tail stays bounded, and late stderr refreshes the closed error', async () => {
+  const f = fixture(init); const client = await connect(f);
+  const pending = client.request('wait');
+  f.stderr.write('\u001b]0;secret title\u0007error: bad sign-in\n');
+  f.handle.terminate();
+  await assert.rejects(pending, /Codex subprocess exited/);
+  const closedError = await client.closed;
+  assert.doesNotMatch(closedError.stderrTail, /\u0007|\u001b|secret title/);
+  assert.match(closedError.stderrTail, /bad sign-in/);
+
+  const g = fixture(init); const noisy = await connect(g);
+  g.stderr.write('y'.repeat(10 * 1024) + 'last line\n');
+  g.stderr.end();
+  g.handle.terminate();
+  const { stderrTail } = await noisy.closed;
+  assert.ok(stderrTail.length <= 200);
+  assert.match(stderrTail, /last line/);
+
+  const h = fixture(init); const late = await connect(h);
+  h.handle.terminate();
+  const lateError = await late.closed;
+  h.stderr.write('error: after close\n');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(lateError.stderrTail, /after close/);
+  assert.ok(lateError.stderrTail.length <= 200);
 });

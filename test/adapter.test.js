@@ -2229,6 +2229,19 @@ test('stream close and empty completion carry STREAM_CLOSED and EMPTY_RESPONSE c
     return true;
   });
 
+  const tailMock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => tailMock.closeWith(Object.assign(new Error('Codex subprocess exited'), { stderrTail: 'error: not signed in' })));
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const tailAdapter = createAdapter(FakeLlmAdapter, { async open() { return tailMock.client; } });
+  await assert.rejects(collect(tailAdapter.stream(baseOptions())), {
+    code: 'STREAM_CLOSED',
+    message: 'Codex exited before completing the turn. Check your CLI sign-in and quota. (error: not signed in)',
+  });
+
   const emptyMock = mockClient({
     async onRequest(method) {
       if (method !== 'turn/start') return;
@@ -2240,6 +2253,23 @@ test('stream close and empty completion carry STREAM_CLOSED and EMPTY_RESPONSE c
   await assert.rejects(collect(emptyAdapter.stream(baseOptions())), err => {
     assert.equal(err.code, 'EMPTY_RESPONSE');
     assert.match(err.message, /completed without an answer/);
+    return true;
+  });
+});
+
+test('closed error with a non-STREAM_CLOSED code keeps its code and message', async () => {
+  const timeoutMock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => timeoutMock.closeWith(Object.assign(new Error('Codex request timed out'), { code: 'TIMEOUT' })));
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { async open() { return timeoutMock.client; } });
+  await assert.rejects(collect(adapter.stream(baseOptions())), err => {
+    assert.equal(err.code, 'TIMEOUT');
+    assert.match(err.message, /Codex request timed out/);
+    assert.deepEqual(err.failure, { message: err.message, code: 'TIMEOUT' });
     return true;
   });
 });
