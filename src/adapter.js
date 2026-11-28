@@ -10,6 +10,8 @@ const plans = new Set('free go plus pro prolite promax team self_serve_business_
 const text = value => typeof value === 'string' && value.length > 0;
 const retryPolicy = Object.freeze({ mode: 'normal', maxRetries: 0, retryableCodes: Object.freeze(['TRANSPORT']), initialDelayMs: 500, maxDelayMs: 500, jitterRatio: 0 });
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
+// Upper bound of the configured wait for a step's usage notification (see toolUsageWaitMs).
+const MAX_TOOL_USAGE_WAIT_MS = 1_500;
 const CATALOG_TTL_MS = 60_000;
 const DEGRADED_CACHE_TTL_MS = 60_000;
 const MAX_PARKED = 8;
@@ -447,6 +449,9 @@ function eventByteSize(event) {
 function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, allowedToolNames = new Set() } = {}) {
   const pending = [];
   let turnId, bytes = 0, wake, failure, closed = false, closedError, disposed = false;
+  // Cumulative codex usage already accounted for on this thread, carried across steps
+  // so a step missing its per-step breakdown can be recovered from the total's move.
+  let settledCounts;
   let stepController, stepSignal, onActivity, onCloseCallback;
   const notify = () => { wake?.(); wake = undefined; };
   const fail = error => {
@@ -558,6 +563,8 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
         }
       }
     },
+    settledUsage() { return settledCounts; },
+    commitSettledUsage(next) { if (next) settledCounts = next; },
     async next(timeoutMs) {
       const deadline = timeoutMs !== undefined ? Date.now() + Math.max(0, timeoutMs) : undefined;
       for (;;) {
@@ -612,17 +619,59 @@ function checkThread(r, model, expectedProvider) {
   return r.thread.id;
 }
 
-function usage(counts) {
+function breakdown(counts) {
   if (!counts) return;
   const { inputTokens, outputTokens, totalTokens, cachedInputTokens, cacheWriteInputTokens, reasoningOutputTokens } = counts;
   const cacheWrite = cacheWriteInputTokens ?? 0;
-  // Only publish a self-consistent total. Do not guess how a future provider accounts for nonzero cache-write tokens.
+  // Only accept a self-consistent total. Do not guess how a future provider accounts for nonzero cache-write tokens.
   if (![inputTokens, outputTokens, totalTokens, cachedInputTokens, reasoningOutputTokens].every(v => Number.isSafeInteger(v) && v >= 0) || cacheWrite !== 0 || cachedInputTokens > inputTokens || reasoningOutputTokens > outputTokens || totalTokens !== inputTokens + outputTokens) return;
-  return { inputTokens: inputTokens - cachedInputTokens, outputTokens, totalTokens, cacheReadTokens: cachedInputTokens, cacheWriteTokens: cacheWrite, reasoningTokens: reasoningOutputTokens };
+  return { inputTokens, outputTokens, totalTokens, cachedInputTokens, cacheWriteTokens: cacheWrite, reasoningOutputTokens };
 }
 
-function stepUsage(params) {
-  return usage(params?.tokenUsage?.last) ?? usage(params?.tokenUsage?.total);
+function normalized(b) {
+  return {
+    inputTokens: b.inputTokens - b.cachedInputTokens,
+    outputTokens: b.outputTokens,
+    totalTokens: b.totalTokens,
+    cacheReadTokens: b.cachedInputTokens,
+    cacheWriteTokens: b.cacheWriteTokens,
+    reasoningTokens: b.reasoningOutputTokens,
+  };
+}
+
+// An all-zero breakdown means Codex has not counted anything yet, not that the step
+// used no tokens: publishing it would hand the monitoring side an empty sample and
+// hide that this step's measurement never arrived. Fail closed instead.
+function usage(counts) {
+  const b = breakdown(counts);
+  if (!b || b.totalTokens <= 0) return;
+  return normalized(b);
+}
+
+// Codex sends a per-step `last` breakdown plus a cumulative `total` for the turn. When
+// `last` is missing or all-zero the step's numbers can still be recovered from the move
+// in `total`: the difference from the previously settled cumulative is that step's own
+// usage. Returns what to publish plus the cumulative state to carry into the next step.
+function stepUsage(params, settled) {
+  const last = usage(params?.tokenUsage?.last);
+  const total = breakdown(params?.tokenUsage?.total);
+  const carried = total && total.totalTokens > (settled?.totalTokens ?? 0) ? total : settled;
+  if (last) return { usage: last, settled: carried };
+  if (!carried || carried.totalTokens <= (settled?.totalTokens ?? 0)) return { usage: undefined, settled: carried };
+  const previous = settled ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, reasoningOutputTokens: 0 };
+  const delta = {
+    inputTokens: carried.inputTokens - previous.inputTokens,
+    outputTokens: carried.outputTokens - previous.outputTokens,
+    totalTokens: carried.totalTokens - previous.totalTokens,
+    cachedInputTokens: carried.cachedInputTokens - previous.cachedInputTokens,
+    cacheWriteTokens: 0,
+    reasoningOutputTokens: carried.reasoningOutputTokens - previous.reasoningOutputTokens,
+  };
+  // A cumulative counter that went backwards means the thread restarted its count;
+  // report nothing rather than a bogus difference.
+  if (Object.values(delta).some(v => v < 0)) return { usage: undefined, settled: carried };
+  const b = breakdown(delta);
+  return { usage: b ? normalized(b) : undefined, settled: carried };
 }
 
 function sanitizeTurnErrorDetail(value) {
@@ -662,8 +711,13 @@ function turnError(error) {
   }
 }
 
-async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, priorBlocks = new Map() } = {}) {
+async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs = 0, priorBlocks = new Map() } = {}) {
   let tokens, chars = 0;
+  const takeUsage = params => {
+    const result = stepUsage(params, mail.settledUsage());
+    mail.commitSettledUsage(result.settled);
+    if (result.usage) tokens = result.usage;
+  };
   const blocks = new Map();
   function* append(id, kind, value, snapshot) {
     const itemKind = kind === 'text' ? 'agentMessage' : 'reasoning';
@@ -701,10 +755,12 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, priorBlocks
     const { method, params: p } = event;
     if (method === '__dsh/toolCall') {
       const pendingCalls = [p];
-      const maxDeadline = Date.now() + batchMaxMs;
-      let settleDeadline = Date.now() + batchSettleMs;
+      const startedAt = Date.now();
+      const batchDeadline = startedAt + batchMaxMs;
+      let settleDeadline = startedAt + batchSettleMs;
+      let stoppedOnEvent = false;
       while (batchSettleMs > 0 && batchMaxMs > 0) {
-        const deadline = tokens ? Math.min(settleDeadline, maxDeadline) : maxDeadline;
+        const deadline = tokens ? Math.min(settleDeadline, batchDeadline) : batchDeadline;
         const waitMs = deadline - Date.now();
         if (waitMs <= 0) break;
         const nextEv = await mail.next(waitMs);
@@ -715,10 +771,27 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, priorBlocks
           continue;
         }
         if (nextEv.method === 'thread/tokenUsage/updated') {
-          tokens = stepUsage(nextEv.params) ?? tokens;
+          takeUsage(nextEv.params);
           continue;
         }
         if ((nextEv.method === 'item/started' || nextEv.method === 'item/completed') && nextEv.params?.item?.type === 'dynamicToolCall') {
+          continue;
+        }
+        mail.pushBack(nextEv);
+        stoppedOnEvent = true;
+        break;
+      }
+      // A step's usage can land after the tool-call batch window. Waiting only the batch
+      // budget would drop that notification and record the step without tokens, so wait
+      // out the configured usage budget first; the worst case delays tool calls by it.
+      const usageDeadline = startedAt + Math.max(usageWaitMs, batchMaxMs);
+      while (!tokens && !stoppedOnEvent) {
+        const waitMs = usageDeadline - Date.now();
+        if (waitMs <= 0) break;
+        const nextEv = await mail.next(waitMs);
+        if (!nextEv) break;
+        if (nextEv.method === 'thread/tokenUsage/updated') {
+          takeUsage(nextEv.params);
           continue;
         }
         mail.pushBack(nextEv);
@@ -741,7 +814,7 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, priorBlocks
     if (method === 'error' && p?.willRetry !== true) throw turnError(p?.error);
     if (method === 'item/agentMessage/delta') yield* append(p?.itemId, 'text', p?.delta, false);
     if (method === 'item/completed') yield* item(p?.item);
-    if (method === 'thread/tokenUsage/updated') tokens = stepUsage(p) ?? tokens;
+    if (method === 'thread/tokenUsage/updated') takeUsage(p);
     if (method !== 'turn/completed') continue;
     if (p?.turn?.status === 'interrupted') throw codedError('Codex interrupted the turn before completion.', 'CODEX_TURN_INTERRUPTED');
     if (p?.turn?.status !== 'completed' || p.turn.error != null) throw turnError(p?.turn?.error);
@@ -764,7 +837,13 @@ function readPreferences(open) {
   const idleTimeoutMs = Number.isFinite(prefs?.idleTimeoutMs) && prefs.idleTimeoutMs > 0
     ? prefs.idleTimeoutMs
     : DEFAULT_IDLE_TIMEOUT_MS;
-  return { speedMode, outputVerbosity, reasoningSummary, imageDetail, idleTimeoutMs };
+  // 0 (the default when nothing supplies a preference) keeps the plain batch window;
+  // the launcher supplies the configured 300–1500 ms budget that lets a slow usage
+  // notification still be attributed to the step that produced it.
+  const toolUsageWaitMs = Number.isFinite(prefs?.toolUsageWaitMs) && prefs.toolUsageWaitMs > 0
+    ? Math.min(MAX_TOOL_USAGE_WAIT_MS, Math.round(prefs.toolUsageWaitMs))
+    : 0;
+  return { speedMode, outputVerbosity, reasoningSummary, imageDetail, idleTimeoutMs, toolUsageWaitMs };
 }
 
 function sha256(value) {
@@ -877,7 +956,7 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
   return responses;
 }
 
-export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettleMs = 40, toolBatchMaxMs = 300 }) {
+export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettleMs = 40, toolBatchMaxMs = 300, toolUsageWaitMs = 0 }) {
   let cache, lastGood, shared, sharedKey; // Only successful metadata, never authority to generate.
   let catalogEpoch = 0;
   let disposed = false;
@@ -1222,7 +1301,10 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
           mail.bind(turn.id);
         }
 
-        gen = output(mail, { batchSettleMs: toolBatchSettleMs, batchMaxMs: toolBatchMaxMs, priorBlocks });
+        // The configured usage budget is measured from the tool call itself, so the
+        // worst case tool-call delay stays at that budget instead of adding to it.
+        const usageWaitMs = Math.max(toolUsageWaitMs, prefs.toolUsageWaitMs);
+        gen = output(mail, { batchSettleMs: toolBatchSettleMs, batchMaxMs: toolBatchMaxMs, usageWaitMs, priorBlocks });
         let outcome;
         for (;;) {
           const next = await gen.next();

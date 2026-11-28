@@ -60,6 +60,20 @@ function readIdleTimeoutMs(value) {
   return Math.round(sec) * 1000;
 }
 
+const DEFAULT_TOOL_USAGE_WAIT_MS = 1500;
+const MIN_TOOL_USAGE_WAIT_MS = 300;
+const MAX_TOOL_USAGE_WAIT_MS = 1500;
+
+// Clamp instead of rejecting: an out-of-range value must still leave a usable route.
+function readToolUsageWaitMs(value) {
+  const raw = readRawSetting(value);
+  const num = typeof raw === 'number'
+    ? raw
+    : (typeof raw === 'string' && raw.trim() ? Number(raw.trim()) : NaN);
+  if (!Number.isFinite(num)) return DEFAULT_TOOL_USAGE_WAIT_MS;
+  return Math.min(MAX_TOOL_USAGE_WAIT_MS, Math.max(MIN_TOOL_USAGE_WAIT_MS, Math.round(num)));
+}
+
 function checkNativeConfig(result) {
   const config = result?.config;
   if (!config || config.web_search !== 'disabled') {
@@ -87,6 +101,7 @@ export function createOpen(subprocess, config, lifetime) {
     reasoningSummary: readEnumSetting(config?.reasoningSummary, ['auto', 'concise', 'detailed', 'none'], 'auto'),
     imageDetail: readEnumSetting(config?.imageDetail, ['auto', 'low', 'high', 'original'], 'auto'),
     idleTimeoutMs: readIdleTimeoutMs(config?.idleTimeoutSec),
+    toolUsageWaitMs: readToolUsageWaitMs(config?.toolUsageWaitMs),
   });
   // Validate eagerly when a static non-volatile codexHome is passed at startup.
   if (typeof config?.codexHome?.get !== 'function') resolveSettings();

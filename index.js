@@ -13,6 +13,7 @@ export const Config = Schema.object({
   reasoningSummary: Schema.union([Schema.const('auto'), Schema.const('concise'), Schema.const('detailed'), Schema.const('none')]).default('auto').volatile().description('推理摘要：auto（自动）、concise（精简）、detailed（详细）或 none（无）。'),
   imageDetail: Schema.union([Schema.const('auto'), Schema.const('low'), Schema.const('high'), Schema.const('original')]).default('auto').volatile().description('图片细节等级：auto（自动）、low（低）、high（高）或 original（原图）。'),
   idleTimeoutSec: Schema.number().min(30).max(3600).step(1).default(600).volatile().description('空闲超时时间（秒，30–3600，默认 600）。'),
+  toolUsageWaitMs: Schema.number().min(300).max(1500).step(1).default(1500).volatile().description('工具调用步骤等待 Codex 用量回执的最长时间（毫秒，300–1500，默认 1500）。用量通知可能晚于工具调用返回，等待越久步骤归属越准；最坏情况下工具调用会延迟该时长。'),
 });
 
 function windowText(label, value) {

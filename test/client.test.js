@@ -202,7 +202,7 @@ test('module metadata and ctx.apply registrations', () => {
   assert.equal(el.props.t, t);
 });
 
-test('ConfigPage validates, saves all 7 fields, and resets to defaults', async () => {
+test('ConfigPage validates, saves all 8 fields, and resets to defaults', async () => {
   const harness = createReactHarness();
   const mutations = [];
   let snapshot = {
@@ -215,6 +215,7 @@ test('ConfigPage validates, saves all 7 fields, and resets to defaults', async (
       reasoningSummary: 'auto',
       imageDetail: 'auto',
       idleTimeoutSec: 600,
+      toolUsageWaitMs: 1500,
     },
     revision: 7,
     writable: true,
@@ -250,10 +251,13 @@ test('ConfigPage validates, saves all 7 fields, and resets to defaults', async (
   const getResetBtn = () => getBtn('reset');
   const getStatuses = () => harness.findAll(n => n.type === 'p' && n.props.role === 'status');
 
-  // idleTimeoutSec uses text + numeric inputMode so partial edits are preserved without scroll-wheel mutation.
+  // Numeric settings use text + numeric inputMode so partial edits are preserved without scroll-wheel mutation.
   assert.equal(getInputs()[2].props.type, 'text');
   assert.equal(getInputs()[2].props.inputMode, 'numeric');
   assert.equal(getInputs()[2].props.autoComplete, 'off');
+  assert.equal(getInputs()[3].props.type, 'text');
+  assert.equal(getInputs()[3].props.inputMode, 'numeric');
+  assert.equal(getInputs()[3].props.autoComplete, 'off');
 
   // Invalid ~ and relative codexHome values are rejected client-side without calling mutate.
   getInputs()[1].props.onChange({ target: { value: '  ~/.codex-alt  ' } });
@@ -274,6 +278,14 @@ test('ConfigPage validates, saves all 7 fields, and resets to defaults', async (
     assert.equal(mutations.length, 0, `expected ${JSON.stringify(bad)} to be rejected`);
     assert.equal(getStatuses().at(-1).props.children[0], 'invalidIdleTimeout');
   }
+  // Restore a valid idle timeout so the usage-wait validation is the one being exercised.
+  getInputs()[2].props.onChange({ target: { value: '600' } });
+  for (const bad of ['299', '1501', '12.5', 'abc', '']) {
+    getInputs()[3].props.onChange({ target: { value: bad } });
+    await getSaveBtn().props.onClick();
+    assert.equal(mutations.length, 0, `expected ${JSON.stringify(bad)} usage wait to be rejected`);
+    assert.equal(getStatuses().at(-1).props.children[0], 'invalidToolUsageWait');
+  }
 
   // Valid trimmed paths + all 4 new fields + speedMode call form.mutate with set ops and expected revision.
   getInputs()[0].props.onChange({ target: { value: '  /opt/homebrew/bin/codex  ' } });
@@ -283,6 +295,7 @@ test('ConfigPage validates, saves all 7 fields, and resets to defaults', async (
   getBtn('reasoningSummaryDetailed').props.onClick();
   getBtn('imageDetailOriginal').props.onClick();
   getInputs()[2].props.onChange({ target: { value: '300' } });
+  getInputs()[3].props.onChange({ target: { value: '900' } });
   await getSaveBtn().props.onClick();
 
   assert.equal(mutations.length, 1);
@@ -295,6 +308,7 @@ test('ConfigPage validates, saves all 7 fields, and resets to defaults', async (
       { op: 'set', path: ['reasoningSummary'], value: 'detailed' },
       { op: 'set', path: ['imageDetail'], value: 'original' },
       { op: 'set', path: ['idleTimeoutSec'], value: 300 },
+      { op: 'set', path: ['toolUsageWaitMs'], value: 900 },
     ],
     revision: 7,
   });
@@ -303,8 +317,9 @@ test('ConfigPage validates, saves all 7 fields, and resets to defaults', async (
   assert.equal(getBtn('reasoningSummaryDetailed').props['aria-pressed'], true);
   assert.equal(getBtn('imageDetailOriginal').props['aria-pressed'], true);
   assert.equal(getInputs()[2].props.value, '300');
+  assert.equal(getInputs()[3].props.value, '900');
 
-  // Reset calls form.mutate with unset ops for all 7 fields and resets local state to defaults.
+  // Reset calls form.mutate with unset ops for all 8 fields and resets local state to defaults.
   await getResetBtn().props.onClick();
   assert.equal(mutations.length, 2);
   assert.deepEqual(mutations[1], {
@@ -316,12 +331,14 @@ test('ConfigPage validates, saves all 7 fields, and resets to defaults', async (
       { op: 'unset', path: ['reasoningSummary'] },
       { op: 'unset', path: ['imageDetail'] },
       { op: 'unset', path: ['idleTimeoutSec'] },
+      { op: 'unset', path: ['toolUsageWaitMs'] },
     ],
     revision: 8,
   });
   assert.equal(getInputs()[0].props.value, '');
   assert.equal(getInputs()[1].props.value, '');
   assert.equal(getInputs()[2].props.value, '600');
+  assert.equal(getInputs()[3].props.value, '1500');
   assert.equal(getBtn('speedStandard').props['aria-pressed'], true);
   assert.equal(getBtn('verbosityDefault').props['aria-pressed'], true);
   assert.equal(getBtn('reasoningSummaryAuto').props['aria-pressed'], true);

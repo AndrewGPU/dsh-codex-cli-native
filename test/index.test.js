@@ -115,6 +115,7 @@ test('plugin exports metadata and validates volatile Config schema', () => {
   assert.equal(def.reasoningSummary.get(), 'auto');
   assert.equal(def.imageDetail.get(), 'auto');
   assert.equal(def.idleTimeoutSec.get(), 600);
+  assert.equal(def.toolUsageWaitMs.get(), 1500);
 
   const filled = Config({
     executable: '/bin/codex',
@@ -124,6 +125,7 @@ test('plugin exports metadata and validates volatile Config schema', () => {
     reasoningSummary: 'detailed',
     imageDetail: 'original',
     idleTimeoutSec: 120,
+    toolUsageWaitMs: 900,
   });
   assert.equal(filled.executable.get(), '/bin/codex');
   assert.equal(filled.codexHome.get(), '/tmp/codex');
@@ -132,6 +134,7 @@ test('plugin exports metadata and validates volatile Config schema', () => {
   assert.equal(filled.reasoningSummary.get(), 'detailed');
   assert.equal(filled.imageDetail.get(), 'original');
   assert.equal(filled.idleTimeoutSec.get(), 120);
+  assert.equal(filled.toolUsageWaitMs.get(), 900);
 
   const cleared = Config({ executable: '', codexHome: '' });
   assert.equal(cleared.executable.get(), '');
@@ -144,6 +147,9 @@ test('plugin exports metadata and validates volatile Config schema', () => {
   assert.throws(() => Config({ idleTimeoutSec: 10 }));
   assert.throws(() => Config({ idleTimeoutSec: 4000 }));
   assert.throws(() => Config({ idleTimeoutSec: 60.5 }));
+  assert.throws(() => Config({ toolUsageWaitMs: 200 }));
+  assert.throws(() => Config({ toolUsageWaitMs: 1600 }));
+  assert.throws(() => Config({ toolUsageWaitMs: 900.5 }));
 });
 
 test('apply registers adapter with getAttachments, calls adapter.dispose() on cleanup, and handles command failure', async () => {

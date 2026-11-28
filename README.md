@@ -19,6 +19,7 @@
    - `reasoningSummary`：推理摘要模式（`auto` / `concise` / `detailed` / `none`）。
    - `imageDetail`：图片细节度（`auto` / `low` / `high` / `original`）。
    - `idleTimeoutSec`：空闲超时秒数（`30`–`3600` 整数，默认 `600`）。
+   - `toolUsageWaitMs`：工具调用步骤等待 Codex 用量回执的毫秒数（`300`–`1500` 整数，默认 `1500`，可下调回 `300`）。Codex 的用量通知可能晚于工具调用返回；等待越久越能把用量归属到正确的步骤，但最坏情况下工具调用会延迟该时长（默认 1.5 秒）。
 3. 在对话中输入 `/codex-cli-status` 检查鉴权/Provider/额度并刷新模型列表，然后在模型选择器中选择 **Codex CLI Native**。
 
 ## 安全边界

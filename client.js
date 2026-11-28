@@ -43,8 +43,11 @@ window.__ModuleLoader__.load({
         imageDetailHint: 'Controls vision detail level for image attachments.',
         idleTimeoutLabel: 'Idle timeout (seconds)',
         idleTimeoutHint: 'Whole number between 30 and 3600 seconds (default: 600).',
+        toolUsageWaitLabel: 'Usage wait per tool step (ms)',
+        toolUsageWaitHint: 'Whole number between 300 and 1500 milliseconds (default: 1500). Codex can report a step\'s usage after the tool call returns; waiting longer attributes more steps correctly, but the worst case delays a tool call by that long.',
         invalidCodexHome: 'CODEX_HOME must be an absolute path (for example /Users/yourname/.codex or C:\\Users\\yourname\\.codex) and must not start with ~.',
         invalidIdleTimeout: 'Idle timeout must be a whole number between 30 and 3600 seconds.',
+        invalidToolUsageWait: 'Usage wait must be a whole number between 300 and 1500 milliseconds.',
         save: 'Save',
         saving: 'Saving…',
         reset: 'Reset to defaults',
@@ -90,8 +93,11 @@ window.__ModuleLoader__.load({
         imageDetailHint: '控制发送图片附件时的视觉解析细节度。',
         idleTimeoutLabel: '空闲超时（秒）',
         idleTimeoutHint: '30 到 3600 之间的整数秒数（默认：600）。',
+        toolUsageWaitLabel: '工具步骤用量等待（毫秒）',
+        toolUsageWaitHint: '300 到 1500 之间的整数毫秒（默认：1500）。Codex 的用量通知可能晚于工具调用返回；等待越久步骤归属越准，但最坏情况下工具调用会延迟该时长。',
         invalidCodexHome: 'CODEX_HOME 必须是绝对路径（例如 /Users/yourname/.codex 或 C:\\Users\\yourname\\.codex），且不能以 ~ 开头。',
         invalidIdleTimeout: '空闲超时必须是 30 到 3600 之间的整数（秒）。',
+        invalidToolUsageWait: '工具步骤用量等待必须是 300 到 1500 之间的整数（毫秒）。',
         save: '保存',
         saving: '正在保存…',
         reset: '恢复默认',
@@ -136,6 +142,9 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
     const DEFAULT_IDLE_TIMEOUT = 600;
     const MIN_IDLE_TIMEOUT = 30;
     const MAX_IDLE_TIMEOUT = 3600;
+    const DEFAULT_TOOL_USAGE_WAIT = 1500;
+    const MIN_TOOL_USAGE_WAIT = 300;
+    const MAX_TOOL_USAGE_WAIT = 1500;
     const SPEED_OPTIONS = [
       ['standard', 'speedStandard'],
       ['fast', 'speedFast'],
@@ -197,6 +206,20 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       return num;
     }
 
+    function toolUsageWaitValue(value) {
+      return typeof value === 'number' && Number.isInteger(value) && value >= MIN_TOOL_USAGE_WAIT && value <= MAX_TOOL_USAGE_WAIT
+        ? value
+        : DEFAULT_TOOL_USAGE_WAIT;
+    }
+
+    function parseToolUsageWait(raw) {
+      const trimmed = typeof raw === 'string' ? raw.trim() : String(raw ?? '').trim();
+      if (!/^\d+$/.test(trimmed)) return null;
+      const num = Number(trimmed);
+      if (!Number.isSafeInteger(num) || num < MIN_TOOL_USAGE_WAIT || num > MAX_TOOL_USAGE_WAIT) return null;
+      return num;
+    }
+
     function isAbsolutePath(value) {
       return value.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(value);
     }
@@ -222,6 +245,7 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       const [reasoningSummary, setReasoningSummary] = React.useState(() => reasoningSummaryValue(snap.value?.reasoningSummary));
       const [imageDetail, setImageDetail] = React.useState(() => imageDetailValue(snap.value?.imageDetail));
       const [idleTimeoutSec, setIdleTimeoutSec] = React.useState(() => String(idleTimeoutValue(snap.value?.idleTimeoutSec)));
+      const [toolUsageWaitMs, setToolUsageWaitMs] = React.useState(() => String(toolUsageWaitValue(snap.value?.toolUsageWaitMs)));
       const [dirty, setDirty] = React.useState(false);
       const [saving, setSaving] = React.useState(false);
       const [feedback, setFeedback] = React.useState(null);
@@ -255,6 +279,7 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       const savedReasoningSummary = isReady ? reasoningSummaryValue(snap.value?.reasoningSummary) : 'auto';
       const savedImageDetail = isReady ? imageDetailValue(snap.value?.imageDetail) : 'auto';
       const savedIdleTimeoutSec = isReady ? idleTimeoutValue(snap.value?.idleTimeoutSec) : DEFAULT_IDLE_TIMEOUT;
+      const savedToolUsageWaitMs = isReady ? toolUsageWaitValue(snap.value?.toolUsageWaitMs) : DEFAULT_TOOL_USAGE_WAIT;
 
       React.useEffect(() => {
         if (!isReady || dirty) return;
@@ -266,6 +291,7 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         setReasoningSummary(savedReasoningSummary);
         setImageDetail(savedImageDetail);
         setIdleTimeoutSec(String(savedIdleTimeoutSec));
+        setToolUsageWaitMs(String(savedToolUsageWaitMs));
       }, [
         isReady,
         dirty,
@@ -277,12 +303,15 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         savedReasoningSummary,
         savedImageDetail,
         savedIdleTimeoutSec,
+        savedToolUsageWaitMs,
       ]);
 
       const nextExecutable = executable.trim();
       const nextCodexHome = codexHome.trim();
       const nextIdleTimeoutStr = idleTimeoutSec.trim();
       const parsedIdleTimeout = parseIdleTimeout(idleTimeoutSec);
+      const nextToolUsageWaitStr = toolUsageWaitMs.trim();
+      const parsedToolUsageWait = parseToolUsageWait(toolUsageWaitMs);
       const unchanged = nextExecutable === savedExecutable
         && nextCodexHome === savedCodexHome
         && speedMode === savedSpeedMode
@@ -290,7 +319,9 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         && reasoningSummary === savedReasoningSummary
         && imageDetail === savedImageDetail
         && parsedIdleTimeout !== null
-        && parsedIdleTimeout === savedIdleTimeoutSec;
+        && parsedIdleTimeout === savedIdleTimeoutSec
+        && parsedToolUsageWait !== null
+        && parsedToolUsageWait === savedToolUsageWaitMs;
       const allDefault = nextExecutable === ''
         && nextCodexHome === ''
         && savedExecutable === ''
@@ -304,7 +335,9 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         && imageDetail === 'auto'
         && savedImageDetail === 'auto'
         && nextIdleTimeoutStr === String(DEFAULT_IDLE_TIMEOUT)
-        && savedIdleTimeoutSec === DEFAULT_IDLE_TIMEOUT;
+        && savedIdleTimeoutSec === DEFAULT_IDLE_TIMEOUT
+        && nextToolUsageWaitStr === String(DEFAULT_TOOL_USAGE_WAIT)
+        && savedToolUsageWaitMs === DEFAULT_TOOL_USAGE_WAIT;
       const inputsDisabled = !isWritable || saving;
       const saveDisabled = !isWritable || saving || unchanged;
       const resetDisabled = !isWritable || saving || allDefault;
@@ -326,6 +359,7 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             setReasoningSummary(nextValues.reasoningSummary);
             setImageDetail(nextValues.imageDetail);
             setIdleTimeoutSec(nextValues.idleTimeoutSec);
+            setToolUsageWaitMs(nextValues.toolUsageWaitMs);
             setDirty(false);
             setFeedback({ kind: 'success', text: t(successKey) });
           } else {
@@ -350,6 +384,10 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
           setFeedback({ kind: 'error', text: t('invalidIdleTimeout') });
           return;
         }
+        if (parsedToolUsageWait === null) {
+          setFeedback({ kind: 'error', text: t('invalidToolUsageWait') });
+          return;
+        }
         await runMutation(
           [
             { op: 'set', path: ['executable'], value: nextExecutable },
@@ -359,6 +397,7 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             { op: 'set', path: ['reasoningSummary'], value: reasoningSummary },
             { op: 'set', path: ['imageDetail'], value: imageDetail },
             { op: 'set', path: ['idleTimeoutSec'], value: parsedIdleTimeout },
+            { op: 'set', path: ['toolUsageWaitMs'], value: parsedToolUsageWait },
           ],
           {
             executable: nextExecutable,
@@ -368,6 +407,7 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             reasoningSummary,
             imageDetail,
             idleTimeoutSec: String(parsedIdleTimeout),
+            toolUsageWaitMs: String(parsedToolUsageWait),
           },
           'saveSuccess',
         );
@@ -384,6 +424,7 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             { op: 'unset', path: ['reasoningSummary'] },
             { op: 'unset', path: ['imageDetail'] },
             { op: 'unset', path: ['idleTimeoutSec'] },
+            { op: 'unset', path: ['toolUsageWaitMs'] },
           ],
           {
             executable: '',
@@ -393,6 +434,7 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             reasoningSummary: 'auto',
             imageDetail: 'auto',
             idleTimeoutSec: String(DEFAULT_IDLE_TIMEOUT),
+            toolUsageWaitMs: String(DEFAULT_TOOL_USAGE_WAIT),
           },
           'resetSuccess',
         );
@@ -481,6 +523,24 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             }),
           ),
           h('p', { className: 'hint' }, t('idleTimeoutHint')),
+        ),
+        h('div', { className: 'field' },
+          h('label', null, t('toolUsageWaitLabel'),
+            h('input', {
+              type: 'text',
+              inputMode: 'numeric',
+              autoComplete: 'off',
+              value: toolUsageWaitMs,
+              disabled: inputsDisabled,
+              'aria-label': t('toolUsageWaitLabel'),
+              onChange: event => {
+                setToolUsageWaitMs(event.target.value);
+                setDirty(true);
+                setFeedback(null);
+              },
+            }),
+          ),
+          h('p', { className: 'hint' }, t('toolUsageWaitHint')),
         ),
         h('div', { className: 'actions' },
           h('button', {

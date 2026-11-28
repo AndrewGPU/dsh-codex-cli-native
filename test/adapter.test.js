@@ -2861,3 +2861,236 @@ test('an oversized single message fails fast instead of overflowing the RPC line
   }))), { code: 'CONTEXT_WINDOW_EXCEEDED' });
   assert.equal(openCalls, 0); // rejected before spawning the CLI
 });
+
+test('usage that arrives after the tool batch window is still attributed to the step', async () => {
+  // Regression: the batch window is 300 ms, so a notification at 700 ms used to be dropped
+  // and the step recorded without tokens. The configured usage budget must keep waiting.
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock.emitToolCall({
+            id: 'req_late',
+            params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_late', tool: 'read_file', arguments: { path: 'late.txt' } },
+          });
+          setTimeout(() => {
+            mock.emit({
+              method: 'thread/tokenUsage/updated',
+              params: {
+                threadId: 'thr_1',
+                turnId: 'turn_1',
+                tokenUsage: {
+                  last: { inputTokens: 120, cachedInputTokens: 20, outputTokens: 35, reasoningOutputTokens: 10, totalTokens: 155 },
+                  total: { inputTokens: 120, cachedInputTokens: 20, outputTokens: 35, reasoningOutputTokens: 10, totalTokens: 155 },
+                },
+              },
+            });
+          }, 700);
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+    onToolReply({ totalReplies }) {
+      if (totalReplies === 1) {
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm_late', delta: 'Done.' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+      }
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    // Production wiring: the launcher supplies the wait through open.preferences().
+    open: Object.assign(async () => mock.client, { preferences: () => ({ toolUsageWaitMs: 1500 }) }),
+    toolBatchSettleMs: 40,
+    toolBatchMaxMs: 300,
+  });
+  const tools = [toolSchema('read_file')];
+  const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'late_usage_sess', tools })));
+  assert.deepEqual(step1.at(-2), {
+    type: 'usage',
+    usage: { inputTokens: 100, outputTokens: 35, totalTokens: 155, cacheReadTokens: 20, cacheWriteTokens: 0, reasoningTokens: 10 },
+  });
+  assert.deepEqual(step1.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
+
+  const step2 = await collect(adapter.stream(baseOptions({
+    sessionId: 'late_usage_sess',
+    tools,
+    messages: [
+      ...baseOptions().messages,
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call_late', name: 'read_file', arguments: '{"path":"late.txt"}' }] },
+      { role: 'tool', toolCallId: 'call_late', content: [{ type: 'text', text: 'late' }] },
+    ],
+  })));
+  assert.equal(step2.some(chunk => chunk.type === 'usage'), false);
+  assert.deepEqual(step2.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  assert.equal(mock.closeCalls, 1);
+});
+
+test('an all-zero usage notification publishes no usage instead of an empty sample', async () => {
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock.emitToolCall({
+            id: 'req_zero',
+            params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_zero', tool: 'read_file', arguments: { path: 'zero.txt' } },
+          });
+          setTimeout(() => {
+            mock.emit({
+              method: 'thread/tokenUsage/updated',
+              params: {
+                threadId: 'thr_1',
+                turnId: 'turn_1',
+                tokenUsage: {
+                  last: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 },
+                  total: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 },
+                },
+              },
+            });
+          }, 10);
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+    onToolReply({ totalReplies }) {
+      if (totalReplies === 1) {
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm_zero', delta: 'Done.' } });
+          mock.emit({
+            method: 'thread/tokenUsage/updated',
+            params: {
+              threadId: 'thr_1',
+              turnId: 'turn_1',
+              tokenUsage: {
+                last: { inputTokens: 120, cachedInputTokens: 20, outputTokens: 35, reasoningOutputTokens: 10, totalTokens: 155 },
+                total: { inputTokens: 120, cachedInputTokens: 20, outputTokens: 35, reasoningOutputTokens: 10, totalTokens: 155 },
+              },
+            },
+          });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+      }
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open: async () => mock.client,
+    toolBatchSettleMs: 40,
+    toolBatchMaxMs: 300,
+    toolUsageWaitMs: 300,
+  });
+  const tools = [toolSchema('read_file')];
+  const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'zero_usage_sess', tools })));
+  assert.equal(step1.some(chunk => chunk.type === 'usage'), false);
+  assert.deepEqual(step1.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
+
+  const step2 = await collect(adapter.stream(baseOptions({
+    sessionId: 'zero_usage_sess',
+    tools,
+    messages: [
+      ...baseOptions().messages,
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call_zero', name: 'read_file', arguments: '{"path":"zero.txt"}' }] },
+      { role: 'tool', toolCallId: 'call_zero', content: [{ type: 'text', text: 'zero' }] },
+    ],
+  })));
+  assert.deepEqual(step2.at(-2), {
+    type: 'usage',
+    usage: { inputTokens: 100, outputTokens: 35, totalTokens: 155, cacheReadTokens: 20, cacheWriteTokens: 0, reasoningTokens: 10 },
+  });
+  assert.deepEqual(step2.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  assert.equal(mock.closeCalls, 1);
+});
+
+test('a step without a per-step breakdown falls back to the cumulative total delta', async () => {
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock.emitToolCall({
+            id: 'req_delta1',
+            params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_delta1', tool: 'read_file', arguments: { path: 'd1.txt' } },
+          });
+          setTimeout(() => {
+            mock.emit({
+              method: 'thread/tokenUsage/updated',
+              params: {
+                threadId: 'thr_1',
+                turnId: 'turn_1',
+                tokenUsage: { total: { inputTokens: 600, cachedInputTokens: 100, outputTokens: 40, reasoningOutputTokens: 0, totalTokens: 640 } },
+              },
+            });
+          }, 10);
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+    onToolReply({ totalReplies }) {
+      if (totalReplies === 1) {
+        queueMicrotask(() => {
+          mock.emitToolCall({
+            id: 'req_delta2',
+            params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_delta2', tool: 'read_file', arguments: { path: 'd2.txt' } },
+          });
+          setTimeout(() => {
+            mock.emit({
+              method: 'thread/tokenUsage/updated',
+              params: {
+                threadId: 'thr_1',
+                turnId: 'turn_1',
+                tokenUsage: { total: { inputTokens: 700, cachedInputTokens: 120, outputTokens: 100, reasoningOutputTokens: 0, totalTokens: 800 } },
+              },
+            });
+          }, 10);
+        });
+      } else if (totalReplies === 2) {
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm_delta', delta: 'Done.' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+      }
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open: async () => mock.client,
+    toolBatchSettleMs: 40,
+    toolBatchMaxMs: 300,
+    toolUsageWaitMs: 300,
+  });
+  const tools = [toolSchema('read_file')];
+  const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'delta_usage_sess', tools })));
+  assert.deepEqual(step1.at(-2), {
+    type: 'usage',
+    usage: { inputTokens: 500, outputTokens: 40, totalTokens: 640, cacheReadTokens: 100, cacheWriteTokens: 0, reasoningTokens: 0 },
+  });
+  assert.deepEqual(step1.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
+
+  const step2 = await collect(adapter.stream(baseOptions({
+    sessionId: 'delta_usage_sess',
+    tools,
+    messages: [
+      ...baseOptions().messages,
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call_delta1', name: 'read_file', arguments: '{"path":"d1.txt"}' }] },
+      { role: 'tool', toolCallId: 'call_delta1', content: [{ type: 'text', text: 'd1' }] },
+    ],
+  })));
+  assert.deepEqual(step2.at(-2), {
+    type: 'usage',
+    usage: { inputTokens: 80, outputTokens: 60, totalTokens: 160, cacheReadTokens: 20, cacheWriteTokens: 0, reasoningTokens: 0 },
+  });
+  assert.deepEqual(step2.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
+
+  const step3 = await collect(adapter.stream(baseOptions({
+    sessionId: 'delta_usage_sess',
+    tools,
+    messages: [
+      ...baseOptions().messages,
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call_delta1', name: 'read_file', arguments: '{"path":"d1.txt"}' }] },
+      { role: 'tool', toolCallId: 'call_delta1', content: [{ type: 'text', text: 'd1' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call_delta2', name: 'read_file', arguments: '{"path":"d2.txt"}' }] },
+      { role: 'tool', toolCallId: 'call_delta2', content: [{ type: 'text', text: 'd2' }] },
+    ],
+  })));
+  assert.equal(step3.some(chunk => chunk.type === 'usage'), false);
+  assert.deepEqual(step3.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  assert.equal(mock.closeCalls, 1);
+});

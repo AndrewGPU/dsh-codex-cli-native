@@ -257,6 +257,7 @@ test('preferences, model_verbosity, modelContextWindow, experimentalApi, and per
       reasoningSummary: 'auto',
       imageDetail: 'auto',
       idleTimeoutSec: 600,
+      toolUsageWaitMs: 1200,
     };
     const sub = mockSubprocess({
       config: { model_provider: 'openai', model: 'gpt-5.4', web_search: 'disabled', model_context_window: 272000 },
@@ -270,6 +271,7 @@ test('preferences, model_verbosity, modelContextWindow, experimentalApi, and per
       reasoningSummary: { get: () => prefs.reasoningSummary },
       imageDetail: { get: () => prefs.imageDetail },
       idleTimeoutSec: { get: () => prefs.idleTimeoutSec },
+      toolUsageWaitMs: { get: () => prefs.toolUsageWaitMs },
     }, lifetime.signal);
 
     assert.deepEqual(open.preferences(), {
@@ -278,6 +280,7 @@ test('preferences, model_verbosity, modelContextWindow, experimentalApi, and per
       reasoningSummary: 'auto',
       imageDetail: 'auto',
       idleTimeoutMs: 600000,
+      toolUsageWaitMs: 1200,
     });
 
     prefs = {
@@ -286,6 +289,7 @@ test('preferences, model_verbosity, modelContextWindow, experimentalApi, and per
       reasoningSummary: 'concise',
       imageDetail: 'original',
       idleTimeoutSec: 120.4,
+      toolUsageWaitMs: 300,
     };
     assert.deepEqual(open.preferences(), {
       speedMode: 'fast',
@@ -293,6 +297,7 @@ test('preferences, model_verbosity, modelContextWindow, experimentalApi, and per
       reasoningSummary: 'concise',
       imageDetail: 'original',
       idleTimeoutMs: 120000,
+      toolUsageWaitMs: 300,
     });
     assert.equal(open.speedMode(), 'fast');
 
@@ -301,6 +306,15 @@ test('preferences, model_verbosity, modelContextWindow, experimentalApi, and per
     prefs.outputVerbosity = 'invalid';
     assert.equal(open.preferences().idleTimeoutMs, 600000);
     assert.equal(open.preferences().outputVerbosity, 'default');
+    // The usage wait clamps into 300-1500 ms and defaults to 1500 ms when absent.
+    prefs.toolUsageWaitMs = 100;
+    assert.equal(open.preferences().toolUsageWaitMs, 300);
+    prefs.toolUsageWaitMs = 9000;
+    assert.equal(open.preferences().toolUsageWaitMs, 1500);
+    delete prefs.toolUsageWaitMs;
+    assert.equal(open.preferences().toolUsageWaitMs, 1500);
+    prefs.toolUsageWaitMs = 400.6;
+    assert.equal(open.preferences().toolUsageWaitMs, 401);
 
     prefs.outputVerbosity = 'high';
     const req1 = new AbortController();
