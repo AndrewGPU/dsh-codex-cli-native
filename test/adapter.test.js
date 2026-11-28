@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { createAdapter, PROVIDER, readAccount } from '../src/adapter.js';
 
@@ -2224,4 +2227,91 @@ test('protocol failures report the triggering detail', async () => {
     assert.deepEqual(err.failure, { message: err.message, code: 'CODEX_PROTOCOL_MISMATCH' });
     return true;
   });
+});
+
+test('readCodexModelsCache parses the CLI catalog cache', async () => {
+  const { readCodexModelsCache } = await import('../src/adapter.js');
+  const dir = await mkdtemp(join(tmpdir(), 'codex-cache-'));
+  try {
+    await writeFile(join(dir, 'models_cache.json'), JSON.stringify({
+      models: [
+        {
+          slug: 'gpt-6.2-sol',
+          display_name: 'GPT-6.2 Sol',
+          description: 'Strong',
+          input_modalities: ['text', 'image'],
+          context_window: 400000,
+          supported_reasoning_levels: [{ effort: 'low', description: 'Fast' }, { effort: 'high', description: 'Deep' }],
+          default_reasoning_level: 'high',
+          visibility: 'list',
+        },
+        { slug: 'gpt-6-fat', display_name: 'FAT', input_modalities: ['text'], visibility: 'hidden' },
+      ],
+    }));
+    const models = await readCodexModelsCache(dir);
+    assert.equal(models.size, 2);
+    assert.deepEqual(models.get('gpt-6.2-sol'), {
+      provider: PROVIDER,
+      id: 'gpt-6.2-sol',
+      name: 'GPT-6.2 Sol',
+      description: 'Strong',
+      inputModalities: ['text', 'image'],
+      context: { contextWindow: 400000 },
+      reasoning: {
+        efforts: [
+          { id: 'low', name: 'low', description: 'Fast' },
+          { id: 'high', name: 'high', description: 'Deep' },
+        ],
+        defaultEffort: 'high',
+      },
+    });
+    assert.equal(models.get('gpt-6-fat').hidden, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('custom provider falling back to the CLI model cache lists every model', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-cache-'));
+  try {
+    await writeFile(join(dir, 'models_cache.json'), JSON.stringify({
+      models: [{ slug: 'gpt-6.2-sol', display_name: 'GPT-6.2 Sol', input_modalities: ['text', 'image'] }],
+    }));
+    const mock = mockClient({
+      config: { modelProvider: 'OpenAI', model: 'gpt-6-astra' },
+      async onRequest(method) {
+        if (method !== 'model/list') return;
+        return { data: [{ model: 'gpt-6-astra', displayName: 'GPT-6 Astra', inputModalities: ['text'] }], nextCursor: null };
+      },
+    });
+    const open = async () => mock.client;
+    open.codexHome = () => dir;
+    const adapter = createAdapter(FakeLlmAdapter, { open });
+    const ids = (await adapter.listModels()).map(m => m.id).sort();
+    assert.deepEqual(ids, ['gpt-6-astra', 'gpt-6.2-sol']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('builtin provider keeps the live catalog without the CLI cache', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-cache-'));
+  try {
+    await writeFile(join(dir, 'models_cache.json'), JSON.stringify({
+      models: [{ slug: 'gpt-6.2-sol', display_name: 'GPT-6.2 Sol', input_modalities: ['text', 'image'] }],
+    }));
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'model/list') return;
+        return { data: [{ model: 'gpt-5-codex', displayName: 'GPT-5 Codex', inputModalities: ['text'] }], nextCursor: null };
+      },
+    });
+    const open = async () => mock.client;
+    open.codexHome = () => dir;
+    const adapter = createAdapter(FakeLlmAdapter, { open });
+    const ids = (await adapter.listModels()).map(m => m.id);
+    assert.deepEqual(ids, ['gpt-5-codex']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

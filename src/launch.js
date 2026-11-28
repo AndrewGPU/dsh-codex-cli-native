@@ -162,5 +162,6 @@ export function createOpen(subprocess, config, lifetime) {
   };
   open.preferences = readPreferences;
   open.speedMode = () => readPreferences().speedMode;
+  open.codexHome = () => resolveSettings().codexHome;
   return open;
 }

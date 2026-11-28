@@ -1,6 +1,8 @@
 // Stable Codex app-server v2 (plus opt-in experimentalApi for DSH dynamicTools).
 // The host owns launching and isolating the CLI.
 import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 
 export const PROVIDER = 'codex-cli-native';
 const loginMessage = 'Sign in or configure credentials in your local official Codex CLI (ChatGPT subscription, API key, or custom model_provider), then refresh models.';
@@ -9,7 +11,7 @@ const text = value => typeof value === 'string' && value.length > 0;
 const retryPolicy = Object.freeze({ mode: 'normal', maxRetries: 0, retryableCodes: Object.freeze(['TRANSPORT']), initialDelayMs: 500, maxDelayMs: 500, jitterRatio: 0 });
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 const CATALOG_TTL_MS = 60_000;
-const DEGRADED_CACHE_TTL_MS = 5_000;
+const DEGRADED_CACHE_TTL_MS = 60_000;
 const MAX_PARKED = 8;
 const PARK_TTL_MS = 15 * 60_000;
 const VALID_REASONING_SUMMARIES = new Set(['auto', 'concise', 'detailed', 'none']);
@@ -69,8 +71,51 @@ function raceAbort(promise, signal) {
   });
 }
 
+// The Codex CLI keeps a model catalog cache on disk; reuse it when the live catalog is unavailable.
+export async function readCodexModelsCache(codexHome) {
+  if (!text(codexHome)) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(await readFile(join(codexHome, 'models_cache.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed?.models)) return null;
+  const models = new Map();
+  for (const row of parsed.models) {
+    const id = text(row?.slug) ? row.slug : null;
+    if (!id || models.has(id)) continue;
+    const modalities = Array.isArray(row.input_modalities) ? row.input_modalities : ['text', 'image'];
+    if (!modalities.includes('text')) continue;
+    const model = { provider: PROVIDER, id, name: text(row.display_name) ? row.display_name : id, inputModalities: modalities.includes('image') ? ['text', 'image'] : ['text'] };
+    if (row.visibility === 'hidden') model.hidden = true;
+    if (text(row.description)) model.description = row.description;
+    const cw = validContextWindow(row.context_window ?? row.max_context_window);
+    if (cw) model.context = { contextWindow: cw };
+    const efforts = new Map();
+    for (const level of Array.isArray(row.supported_reasoning_levels) ? row.supported_reasoning_levels : []) {
+      const effort = text(level?.effort) ? level.effort : null;
+      if (effort) efforts.set(effort, { id: effort, name: effort, ...(text(level.description) ? { description: level.description } : {}) });
+    }
+    if (efforts.size) {
+      const defaultEffort = text(row.default_reasoning_level) && efforts.has(row.default_reasoning_level) ? row.default_reasoning_level : null;
+      model.reasoning = { efforts: [...efforts.values()], ...(defaultEffort ? { defaultEffort } : {}) };
+    }
+    models.set(id, model);
+  }
+  return models.size ? models : null;
+}
+
+async function mergeCachedModels(models, fallbackModels, codexHome) {
+  if (fallbackModels instanceof Map) {
+    for (const [id, entry] of fallbackModels) if (!models.has(id)) models.set(id, entry);
+  }
+  const cached = await readCodexModelsCache(codexHome);
+  if (cached) for (const [id, entry] of cached) if (!models.has(id)) models.set(id, entry);
+}
+
 // model is the slug passed to thread/start; id is a catalog entry identifier.
-async function readModels(client, config, fallbackModels) {
+async function readModels(client, config, fallbackModels, codexHome = '') {
   const models = new Map(), cursors = new Set();
   const configuredModel = text(config?.model) ? config.model : null;
   let degraded = false;
@@ -105,21 +150,18 @@ async function readModels(client, config, fallbackModels) {
       if (cursor != null && (!text(cursor) || cursors.has(cursor) || cursors.size >= 64)) throw new Error('Codex returned invalid model pagination.');
       cursors.add(cursor);
     } while (cursor != null);
-    if (isCustomProvider(config) && ![...models.values()].some(m => m.hidden !== true)) {
+    const visibleModels = [...models.values()].filter(m => m.hidden !== true).length;
+    // A custom provider that only echoed the configured model is the CLI's degraded signature, not a real catalog.
+    const onlyConfigured = models.size === 1 && configuredModel !== null && models.has(configuredModel);
+    if (isCustomProvider(config) && (visibleModels === 0 || onlyConfigured)) {
       degraded = true;
-      if (fallbackModels instanceof Map) {
-        for (const [id, entry] of fallbackModels) {
-          if (!models.has(id)) models.set(id, entry);
-        }
-      }
+      await mergeCachedModels(models, fallbackModels, codexHome);
     }
   } catch (error) {
     if (isCustomProvider(config)) {
       degraded = true;
       models.clear();
-      if (fallbackModels instanceof Map) {
-        for (const [id, entry] of fallbackModels) models.set(id, entry);
-      }
+      await mergeCachedModels(models, fallbackModels, codexHome);
     } else {
       throw error;
     }
@@ -820,7 +862,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
         return null;
       }
       const priorModels = lastGood && lastGood.key === key ? lastGood.models : undefined;
-      const result = await readModels(client, client.config, priorModels);
+      const result = await readModels(client, client.config, priorModels, open.codexHome?.() ?? '');
       if (epoch === catalogEpoch && currentKey() === key) {
         if (!result.degraded) {
           lastGood = { key, models: result.models, config: result.config };
@@ -977,7 +1019,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, toolBatchSettl
           if (!isAccountReady(account, client.config)) { cache = undefined; throw new Error(loginMessage); }
           // Verify the exact model and optional effort on the authenticated generation client.
           const priorModels = lastGood && lastGood.key === fingerprint.cacheKey ? lastGood.models : undefined;
-          const { models } = await readModels(client, client.config, priorModels);
+          const { models } = await readModels(client, client.config, priorModels, open.codexHome?.() ?? '');
           const advertised = models.get(model);
           const info = advertised ?? (isCustomProvider(client.config) ? fallbackModel(model, client.config) : null);
           if (!info) throw new Error(`Selected model is unavailable (${model}). Refresh the native model list.`);
