@@ -9,10 +9,18 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_MCP_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_RELAY_BODY_BYTES = 32 * 1024 * 1024;
 const BILI_DISCOVERY_TTL_MS = 5_000;
+const BILI_UNREACHABLE_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOENT']);
 const MCP_PROTOCOL_FALLBACK = '2025-03-26';
 const DEFER_TOOL_NAME = 'defer_execute_tool';
+const MAX_SCHEMA_DEPTH = 32;
+const SCHEMA_MAP_KEYS = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
+const LITERAL_SCHEMA_KEYS = new Set(['enum', 'const', 'default', 'examples']);
+
+const relayHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+const relayHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16 });
 
 const DEFERRED_ERROR_CODES = new Set([
   'TOOL_DEFERRED',
@@ -153,17 +161,51 @@ function shortenMcpToolName(sanitized, dshName) {
   return `${sanitized.slice(0, MAX_MCP_TOOL_STEM_LENGTH)}_${hash}`;
 }
 
+function sanitizeSchemaNode(node, seen, depth) {
+  if (!node || typeof node !== 'object') return node;
+  if (seen.has(node) || depth >= MAX_SCHEMA_DEPTH) return {};
+  seen.add(node);
+  try {
+    if (Array.isArray(node)) {
+      return node.map(item => sanitizeSchemaNode(item, seen, depth + 1));
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(node)) {
+      if (k === '$schema' || k === 'title') continue; // strip redundant metadata keys at every level
+      if (SCHEMA_MAP_KEYS.has(k) && v && typeof v === 'object' && !Array.isArray(v)) {
+        const mapped = {};
+        for (const [propKey, propVal] of Object.entries(v)) {
+          mapped[propKey] = sanitizeSchemaNode(propVal, seen, depth + 1);
+        }
+        out[k] = mapped;
+      } else if (LITERAL_SCHEMA_KEYS.has(k)) {
+        out[k] = v;
+      } else {
+        out[k] = sanitizeSchemaNode(v, seen, depth + 1);
+      }
+    }
+    if (out.type === 'array' && (out.items === undefined || out.items === null)) {
+      out.items = {};
+    }
+    return out;
+  } finally {
+    seen.delete(node);
+  }
+}
+
 function buildInputSchema(params) {
   if (!params || typeof params !== 'object' || Array.isArray(params)) {
     return { type: 'object', properties: {} };
   }
-  const schema = { ...params };
-  delete schema.$schema; // redundant header; drops per-turn token overhead for every tool
+  const sanitized = sanitizeSchemaNode(params, new Set(), 0);
+  if ((Array.isArray(sanitized.oneOf) || Array.isArray(sanitized.anyOf)) && typeof sanitized.type !== 'string') {
+    return sanitized;
+  }
   return {
-    ...schema,
-    type: typeof schema.type === 'string' ? schema.type : 'object',
-    properties: schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)
-      ? schema.properties
+    ...sanitized,
+    type: typeof sanitized.type === 'string' ? sanitized.type : 'object',
+    properties: sanitized.properties && typeof sanitized.properties === 'object' && !Array.isArray(sanitized.properties)
+      ? sanitized.properties
       : {},
   };
 }
@@ -345,8 +387,19 @@ function extractResultText(result) {
 
 const DATA_URL_IMAGE_PATTERN = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s;
 
-function formatMcpContent(result) {
+async function formatMcpContent(result, { attachments, signal, additionalContexts } = {}) {
   const items = [];
+  let imageBytes = 0;
+  const pushImage = (data, mimeType) => {
+    if (!data) return;
+    if (imageBytes + data.length > MAX_MCP_INLINE_IMAGE_BYTES) {
+      items.push({ type: 'text', text: '[image omitted: inline size budget exceeded]' });
+      return;
+    }
+    imageBytes += data.length;
+    items.push({ type: 'image', data, mimeType });
+  };
+
   if (Array.isArray(result?.content)) {
     for (const block of result.content) {
       if (!block || typeof block !== 'object') continue;
@@ -363,12 +416,55 @@ function formatMcpContent(result) {
             mimeType = match[1];
           }
         }
-        if (data) items.push({ type: 'image', data, mimeType });
+        if (data) {
+          pushImage(data, mimeType);
+        } else if (!block.url && block.attachment) {
+          if (block.offloaded === true || typeof attachments?.readImageRequest !== 'function') {
+            items.push({ type: 'text', text: '[image unavailable]' });
+          } else if (imageBytes >= MAX_MCP_INLINE_IMAGE_BYTES) {
+            items.push({ type: 'text', text: '[image omitted: inline size budget exceeded]' });
+          } else {
+            try {
+              const req = await attachments.readImageRequest(
+                block.attachment,
+                { width: 2048, height: 2048, maxBytes: 1_048_576 },
+                signal,
+              );
+              const resolvedData = req?.data ? Buffer.from(req.data).toString('base64') : '';
+              const resolvedMime = text(req?.mediaType) ? req.mediaType : mimeType;
+              if (resolvedData) pushImage(resolvedData, resolvedMime);
+              else items.push({ type: 'text', text: '[image unavailable]' });
+            } catch (err) {
+              if (signal?.aborted) throw err;
+              items.push({ type: 'text', text: '[image unavailable]' });
+            }
+          }
+        }
       }
     }
   }
   if (!items.length) {
     items.push({ type: 'text', text: extractResultText(result) });
+  }
+  if (Array.isArray(additionalContexts)) {
+    for (const ctxBlock of additionalContexts) {
+      if (ctxBlock == null) continue;
+      let extraText = '';
+      if (typeof ctxBlock === 'string') {
+        extraText = ctxBlock;
+      } else if (Array.isArray(ctxBlock.content)) {
+        const parts = [];
+        for (const block of ctxBlock.content) {
+          if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text);
+        }
+        extraText = parts.join('\n');
+      } else {
+        extraText = extractResultText(ctxBlock);
+      }
+      if (typeof extraText === 'string' && extraText.trim().length > 0) {
+        items.push({ type: 'text', text: extraText });
+      }
+    }
   }
   return items;
 }
@@ -414,17 +510,19 @@ function copyForwardHeaders(incomingHeaders, extraHeaders = {}) {
 function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
   return new Promise((resolve, reject) => {
     const url = new URL(targetUrl);
-    const mod = url.protocol === 'https:' ? https : http;
+    const isHttps = url.protocol === 'https:';
+    const mod = isHttps ? https : http;
     const reqHeaders = { ...headers, host: url.host };
     if (body && body.length > 0) reqHeaders['content-length'] = String(body.length);
     else delete reqHeaders['content-length'];
     const req = mod.request({
       protocol: url.protocol,
       hostname: url.hostname,
-      port: url.port || (url.protocol === 'https:' ? 443 : 80),
+      port: url.port || (isHttps ? 443 : 80),
       method,
       path: `${url.pathname}${url.search}`,
       headers: reqHeaders,
+      agent: isHttps ? relayHttpsAgent : relayHttpAgent,
     });
     const onAbort = () => req.destroy(new Error('Client aborted relay request'));
     if (signal) {
@@ -456,6 +554,7 @@ function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
  */
 export function createBridge({
   getTools = () => undefined,
+  getAttachments = () => undefined,
   resolveAgent = () => undefined,
   discoverBiliOrigin,
   onToolActivity,
@@ -496,24 +595,26 @@ export function createBridge({
   function resolveLiveSchemas(route) {
     const toolsSvc = getTools?.();
     const agent = route.step?.agent ?? (route.sessionId ? resolveAgent?.(route.sessionId) : undefined);
-    if (toolsSvc && typeof toolsSvc.schemas === 'function') {
+    if (route.step?.toolSet && toolsSvc && typeof toolsSvc.schemas === 'function') {
       try {
-        const live = toolsSvc.schemas(agent);
-        if (Array.isArray(live) && live.length > 0) {
-          // If step provided an explicit schema list, union in any newly activated tools from live schemas.
-          if (Array.isArray(route.schemas) && route.schemas.length > 0) {
-            const byName = new Map();
-            for (const s of route.schemas) if (text(s?.name)) byName.set(s.name, s);
-            for (const s of live) if (text(s?.name)) byName.set(s.name, s);
-            return [...byName.values()];
-          }
-          return live;
-        }
+        const scoped = toolsSvc.schemas(agent, route.step.toolSet);
+        if (Array.isArray(scoped)) return scoped;
       } catch {
         // Fall back to step/options schemas.
       }
     }
-    return Array.isArray(route.schemas) ? route.schemas : [];
+    if (Array.isArray(route.schemas) && route.schemas.length > 0) {
+      return route.schemas;
+    }
+    if (toolsSvc && typeof toolsSvc.schemas === 'function') {
+      try {
+        const live = toolsSvc.schemas(agent);
+        if (Array.isArray(live) && live.length > 0) return live;
+      } catch {
+        // Fall back to empty list.
+      }
+    }
+    return [];
   }
 
   function refreshRouteTools(route, { pushIfChanged = false } = {}) {
@@ -571,6 +672,7 @@ export function createBridge({
     stats.mcpCalls++;
     route.step?.onActivity?.();
     onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'start' });
+    route.step?.onToolStart?.();
 
     const invokeOnce = async (toolName, toolArgs) => {
       const callId = `codex-mcp-${randomUUID()}`;
@@ -578,7 +680,10 @@ export function createBridge({
       const run = () => toolsSvc.execute(execInput);
       try {
         const raw = await (typeof step?.runInInitiator === 'function' ? step.runInInitiator(run) : run());
-        return { settled: extractSettledResult(raw, callId) };
+        return {
+          settled: extractSettledResult(raw, callId),
+          additionalContexts: Array.isArray(raw?.additionalContexts) ? raw.additionalContexts : [],
+        };
       } catch (err) {
         return { err };
       }
@@ -611,11 +716,18 @@ export function createBridge({
         return { content: [{ type: 'text', text: message || 'Tool execution failed.' }], isError: true };
       }
       const isError = attempt.settled?.isError === true;
-      return { content: formatMcpContent(attempt.settled), ...(isError ? { isError: true } : {}) };
+      const content = await formatMcpContent(attempt.settled, {
+        attachments: getAttachments?.(),
+        signal,
+        additionalContexts: attempt.additionalContexts,
+      });
+      return { content, ...(isError ? { isError: true } : {}) };
     } catch (err) {
       onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'end' });
       const message = err instanceof Error ? err.message : String(err);
       return { content: [{ type: 'text', text: message || 'Tool execution failed.' }], isError: true };
+    } finally {
+      route.step?.onToolEnd?.();
     }
   }
 
@@ -670,7 +782,15 @@ export function createBridge({
       });
       res.write(': connected\n\n');
       route.sseClients.add(res);
-      req.on('close', () => route.sseClients.delete(res));
+      const cleanup = () => {
+        route.sseClients.delete(res);
+        req.off('close', cleanup);
+        res.off('close', cleanup);
+        res.off('error', cleanup);
+      };
+      req.once('close', cleanup);
+      res.once('close', cleanup);
+      res.once('error', cleanup);
       return;
     }
     if (req.method === 'DELETE') {
@@ -789,7 +909,7 @@ export function createBridge({
           stats.biliRequests++;
           stats.lastBiliStatus = upstreamRes.statusCode ?? null;
         } catch (err) {
-          if (abortController.signal.aborted) throw err;
+          if (abortController.signal.aborted || !BILI_UNREACHABLE_CODES.has(err?.code)) throw err;
           // bili-proxy unreachable (restarting or stopped): degrade cleanly to direct upstream.
           invalidateBiliCache();
           stats.biliFallbacks++;
@@ -827,7 +947,7 @@ export function createBridge({
       res.writeHead(upstreamRes.statusCode || 502, respHeaders);
       res.flushHeaders?.();
       upstreamRes.on('error', () => {
-        if (!res.writableEnded) res.end();
+        if (!res.destroyed) res.destroy();
       });
       upstreamRes.pipe(res);
       await new Promise(resolve => {
@@ -859,7 +979,7 @@ export function createBridge({
             writeJson(res, 403, { error: 'forbidden origin' });
             return;
           }
-          if (req.headers.host && !isLoopbackHost(hostnameFromHostHeader(req.headers.host))) {
+          if (!req.headers.host || !isLoopbackHost(hostnameFromHostHeader(req.headers.host))) {
             writeJson(res, 403, { error: 'forbidden host' });
             return;
           }
@@ -978,6 +1098,14 @@ export function createBridge({
     refreshRouteTools(route, { pushIfChanged: true });
   }
 
+  function notifyAllToolsChanged() {
+    for (const route of routes.values()) {
+      if (route.step != null) {
+        refreshRouteTools(route, { pushIfChanged: true });
+      }
+    }
+  }
+
   function status(override = '') {
     return {
       listening: port > 0 && !closed,
@@ -1017,6 +1145,7 @@ export function createBridge({
     unbindStep,
     deleteRoute,
     notifyToolsChanged,
+    notifyAllToolsChanged,
     resolveBiliOrigin,
     status,
     close,

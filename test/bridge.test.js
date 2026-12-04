@@ -331,3 +331,181 @@ test('bridge bili-relay destroys the upstream response when the client cancels m
     await new Promise(r => biliServer.close(r));
   }
 });
+
+test('bridge scopes schemas via step.toolSet, normalizes nested/oneOf/array schemas, resolves image attachments & additionalContexts, fires onToolStart/onToolEnd, and broadcasts notifyAllToolsChanged', async () => {
+  const scopedTools = [
+    {
+      name: 'create_note',
+      description: 'Create note',
+      parameters: {
+        $schema: 'http://json-schema.org/draft-07/schema#',
+        title: 'CreateNoteParams',
+        type: 'object',
+        properties: {
+          title: { type: 'string', title: 'NoteTitle' },
+          tags: { type: 'array' },
+        },
+      },
+    },
+    {
+      name: 'union_tool',
+      description: 'Union schema',
+      parameters: {
+        $schema: 'http://json-schema.org/draft-07/schema#',
+        title: 'UnionParams',
+        oneOf: [
+          { type: 'object', title: 'A', properties: { a: { type: 'string', title: 'AField' } } },
+          { type: 'object', properties: { b: { type: 'number' } } },
+        ],
+      },
+    },
+  ];
+  const hiddenTools = [
+    ...scopedTools,
+    { name: 'gated_secret_tool', description: 'Should not leak', parameters: { type: 'object', properties: {} } },
+  ];
+  const schemaCalls = [];
+  const stepToolSet = { id: 'ts_scoped' };
+  let failImage = false;
+  const events = [];
+
+  const toolsService = {
+    schemas(agent, toolSet) {
+      schemaCalls.push({ agent, toolSet });
+      return toolSet === stepToolSet ? scopedTools : hiddenTools;
+    },
+    async execute(input) {
+      if (input.name === 'create_note') {
+        return {
+          results: [{
+            callId: input.callId,
+            result: {
+              content: [
+                { type: 'text', text: 'note created' },
+                { type: 'image', attachment: { attachmentId: 'att_img_1' } },
+                { type: 'image', attachment: { attachmentId: 'att_offloaded' }, offloaded: true },
+              ],
+            },
+          }],
+          additionalContexts: [
+            { type: 'text', text: 'extra context note' },
+            'plain context string',
+            { role: 'user', content: [{ type: 'image', url: 'https://example.test/skip.png' }] },
+            { role: 'user', content: [{ type: 'text', text: 'user msg context' }, { type: 'image', url: 'https://example.test/skip2.png' }] },
+          ],
+        };
+      }
+      throw new Error('boom');
+    },
+  };
+  const attachmentsService = {
+    async readImageRequest(ref, target) {
+      assert.deepEqual(target, { width: 2048, height: 2048, maxBytes: 1_048_576 });
+      if (failImage) throw new Error('storage down');
+      return { mediaType: 'image/webp', data: new Uint8Array([1, 2, 3]) };
+    },
+  };
+
+  const bridge = createBridge({
+    getTools: () => toolsService,
+    getAttachments: () => attachmentsService,
+  });
+  try {
+    const activeRoute = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    const idleRoute = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(activeRoute.token, {
+      sessionId: 'sess_scoped',
+      schemas: [{ name: 'fallback_only', description: 'Fallback', parameters: { type: 'object', properties: {} } }],
+      step: {
+        agent: { id: 'agent_scoped' },
+        toolSet: stepToolSet,
+        signal: new AbortController().signal,
+        onToolStart: () => events.push('start'),
+        onToolEnd: () => events.push('end'),
+      },
+    });
+    // Idle route has no step (step == null); notifyAllToolsChanged must skip it.
+    bridge.bindRoute(idleRoute.token, {
+      schemas: [{ name: 'idle_tool', description: 'Idle', parameters: { type: 'object', properties: {} } }],
+    });
+
+    const list1 = await httpPostJson(activeRoute.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    const names = list1.json.result.tools.map(t => t.name);
+    assert.deepEqual(names, ['create_note', 'union_tool']);
+    assert.ok(!names.includes('gated_secret_tool'), 'unscoped tools must not leak when step.toolSet is set');
+    assert.ok(schemaCalls.some(c => c.toolSet === stepToolSet));
+
+    const noteTool = list1.json.result.tools.find(t => t.name === 'create_note');
+    assert.deepEqual(noteTool.inputSchema, {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        tags: { type: 'array', items: {} },
+      },
+    });
+    const unionTool = list1.json.result.tools.find(t => t.name === 'union_tool');
+    assert.equal(unionTool.inputSchema.type, undefined);
+    assert.equal(unionTool.inputSchema.properties, undefined);
+    assert.equal(unionTool.inputSchema.title, undefined);
+    assert.deepEqual(unionTool.inputSchema.oneOf, [
+      { type: 'object', properties: { a: { type: 'string' } } },
+      { type: 'object', properties: { b: { type: 'number' } } },
+    ]);
+
+    // tools/call resolves image attachments, handles offloaded fallback, appends additionalContexts, and calls onToolStart/onToolEnd.
+    const callOk = await httpPostJson(activeRoute.mcpUrl, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'create_note', arguments: {} },
+    });
+    assert.deepEqual(callOk.json.result.content, [
+      { type: 'text', text: 'note created' },
+      { type: 'image', data: Buffer.from([1, 2, 3]).toString('base64'), mimeType: 'image/webp' },
+      { type: 'text', text: '[image unavailable]' },
+      { type: 'text', text: 'extra context note' },
+      { type: 'text', text: 'plain context string' },
+      { type: 'text', text: 'user msg context' },
+    ]);
+    assert.deepEqual(events, ['start', 'end']);
+
+    // onToolEnd still fires when tool throws, and failed attachment lookup falls back cleanly.
+    const callErr = await httpPostJson(activeRoute.mcpUrl, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'union_tool', arguments: {} },
+    });
+    assert.equal(callErr.json.result.isError, true);
+    assert.deepEqual(events, ['start', 'end', 'start', 'end']);
+
+    failImage = true;
+    const callImgFail = await httpPostJson(activeRoute.mcpUrl, {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'create_note', arguments: {} },
+    });
+    assert.equal(callImgFail.json.result.content[1].text, '[image unavailable]');
+
+    // notifyAllToolsChanged pushes list_changed to active SSE clients when scoped tools change.
+    const sseEvents = [];
+    const sseReq = http.get(activeRoute.mcpUrl);
+    await new Promise(resolve => {
+      sseReq.on('response', res => {
+        res.on('data', chunk => {
+          const text = chunk.toString('utf8');
+          if (text.includes('notifications/tools/list_changed')) sseEvents.push(text);
+        });
+        resolve();
+      });
+    });
+    scopedTools.push({ name: 'added_tool', description: 'Added', parameters: { type: 'object', properties: {} } });
+    bridge.notifyAllToolsChanged();
+    await new Promise(r => setTimeout(r, 30));
+    assert.ok(sseEvents.length >= 1, 'expected notifyAllToolsChanged to push list_changed');
+    sseReq.destroy();
+  } finally {
+    await bridge.close();
+  }
+});

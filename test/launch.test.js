@@ -114,12 +114,23 @@ test('createOpen rejects missing/non-directory home, invalid config, cleans up c
     assert.ok(!spec.argv.includes('--disable'));
     assert.ok(!spec.argv.includes('model_provider="openai"'));
     assert.ok(spec.argv.includes('features.apps=false'));
-    for (const flag of ['features.sleep_tool=false', 'features.goals=false', 'tools.experimental_request_user_input.enabled=false']) {
+    for (const flag of [
+      'features.sleep_tool=false', 'features.goals=false', 'features.plugin_sharing=false',
+      'features.remote_plugin=false', 'features.tool_suggest=false', 'features.skill_search=false',
+      'features.browser_use_external=false', 'features.browser_use_full_cdp_access=false',
+      'features.in_app_browser=false', 'tools.experimental_request_user_input.enabled=false',
+      'tools.update_plan.enabled=false', 'include_permissions_instructions=false',
+      'include_apps_instructions=false', 'include_collaboration_mode_instructions=false',
+      'include_environment_context=false', 'include_environment_context_time=false',
+      'project_doc_max_bytes=0', 'skills.include_instructions=false',
+      'cloud.skills.enabled=false', 'features.skip_host_skill_discovery=true',
+      'features.omit_skill_descriptions=true',
+    ]) {
       assert.ok(spec.argv.includes(flag), flag);
     }
     assert.ok(!spec.argv.some(arg => arg.startsWith('model_verbosity=')));
     assert.equal(spec.env.NODE_USE_ENV_PROXY, undefined);
-    assert.deepEqual(client.config, { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: null });
+    assert.deepEqual(client.config, { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: null, serviceTier: null });
     assert.ok((await stat(spec.cwd)).isDirectory());
     await client.close();
     await assert.rejects(stat(spec.cwd));
@@ -321,7 +332,7 @@ test('preferences, model_verbosity, modelContextWindow, experimentalApi, and per
     const client = await open(req1.signal, { experimentalApi: true, persistent: true });
     assert.ok(sub.specs[0].argv.includes('model_verbosity="high"'));
     assert.deepEqual(sub.sent[0].params.capabilities, { experimentalApi: true });
-    assert.deepEqual(client.config, { modelProvider: 'openai', model: 'gpt-5.4', modelContextWindow: 272000 });
+    assert.deepEqual(client.config, { modelProvider: 'openai', model: 'gpt-5.4', modelContextWindow: 272000, serviceTier: null });
 
     // Persistent client survives requestSignal abort after open() returns, and closes on lifetime abort.
     req1.abort();
@@ -438,6 +449,73 @@ test('parseCodexTomlSummary tolerates trailing comments on table headers and ins
     const fresh = await inspectCodexHome(root);
     assert.equal(fresh.upstream.baseUrl, 'https://b.example/v1');
     assert.deepEqual(fresh.mcpServers, ['notes']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('parseCodexTomlSummary, inspectCodexHome defaults, unconditional disableMcpServers, openai provider websockets, and serviceTier', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-p0-'));
+  try {
+    const toml = [
+      'mcp_servers.root_dotted.enabled = true',
+      'mcp_servers."quoted.inline" = { command = "node" }',
+      '[profiles.dev]',
+      'mcp_servers.prof_inline = { url = "http://127.0.0.1:9" }',
+      'mcp_servers."prof.dotted".enabled = true',
+      '[profiles.dev.mcp_servers.prof_table]',
+      'command = "npx"',
+      '[model_providers.openai]',
+      'base_url = "https://proxy.example/v1"',
+    ].join('\n');
+    const parsed = parseCodexTomlSummary(toml);
+    assert.equal(parsed.modelProvider, null);
+    assert.equal(parsed.providers.openai.baseUrl, 'https://proxy.example/v1');
+    assert.deepEqual(
+      parsed.mcpServers.sort(),
+      ['prof.dotted', 'prof_inline', 'prof_table', 'quoted.inline', 'root_dotted'],
+    );
+
+    // Unset model_provider still picks up [model_providers.openai] base_url.
+    await writeFile(join(root, 'config.toml'), toml);
+    const withOpenaiSection = await inspectCodexHome(root);
+    assert.deepEqual(withOpenaiSection.upstream, {
+      kind: 'provider',
+      provider: 'openai',
+      baseUrl: 'https://proxy.example/v1',
+    });
+
+    // Built-in openai provider with biliRelayUrl does NOT emit supports_websockets=false;
+    // disableMcpServers still runs without mcpBridgeUrl (skipping dsh_tools).
+    const sub = mockSubprocess({
+      config: { model_provider: 'openai', model: 'gpt-5.4', web_search: 'disabled', service_tier: 'fast' },
+    });
+    const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const client = await open(undefined, {
+      biliRelayUrl: 'http://127.0.0.1:54321/bili-relay/tok',
+      upstream: withOpenaiSection.upstream,
+      disableMcpServers: ['root_dotted', 'dsh_tools'],
+    });
+    const argv = sub.specs[0].argv;
+    assert.ok(argv.includes('mcp_servers.root_dotted.enabled=false'));
+    assert.ok(!argv.includes('mcp_servers.dsh_tools.enabled=false'));
+    assert.ok(argv.includes('model_providers.openai.base_url="http://127.0.0.1:54321/bili-relay/tok"'));
+    assert.ok(!argv.includes('model_providers.openai.supports_websockets=false'));
+    assert.equal(client.config.serviceTier, 'fast');
+    await client.close();
+
+    // ChatGPT OAuth default uses https://chatgpt.com/backend-api (without /codex).
+    const oauthRoot = await mkdtemp(join(tmpdir(), 'dsh-codex-oauth-'));
+    try {
+      const oauthInfo = await inspectCodexHome(oauthRoot);
+      assert.deepEqual(oauthInfo.upstream, {
+        kind: 'chatgpt',
+        provider: null,
+        baseUrl: 'https://chatgpt.com/backend-api',
+      });
+    } finally {
+      await rm(oauthRoot, { recursive: true, force: true });
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

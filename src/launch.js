@@ -5,13 +5,18 @@ import { codedError, connectCodex } from './rpc.js';
 
 const APP_CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
 const DISABLE_FEATURES = [
-  'apps', 'plugins', 'shell_tool', 'unified_exec', 'code_mode', 'hooks',
-  'browser_use', 'computer_use', 'image_generation', 'view_image',
+  'apps', 'plugins', 'plugin_sharing', 'remote_plugin', 'shell_tool', 'unified_exec', 'code_mode', 'hooks',
+  'tool_suggest', 'skill_search',
+  'browser_use', 'browser_use_external', 'browser_use_full_cdp_access', 'in_app_browser',
+  'computer_use', 'image_generation', 'view_image',
   'multi_agent', 'multi_agent_v2', 'memories', 'workspace_dependencies',
   'skill_mcp_dependency_install', 'sleep_tool', 'goals',
 ];
 // Tools exposed outside feature flags; each must be a key the CLI itself accepts.
-const DISABLE_TOOLS = ['tools.experimental_request_user_input.enabled=false'];
+const DISABLE_TOOLS = [
+  'tools.experimental_request_user_input.enabled=false',
+  'tools.update_plan.enabled=false',
+];
 const NATIVE_ENV = /^(HOME|USER|LOGNAME|PATH|SHELL|LANG|LC_\w+|TMPDIR|TEMP|TMP|SYSTEMROOT|WINDIR|USERPROFILE|APPDATA|LOCALAPPDATA|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS)$/i;
 
 export function nativeEnvironment(codexHome, ambient = process.env) {
@@ -105,13 +110,30 @@ export function parseCodexTomlSummary(content) {
         }
       } else if (table.startsWith('mcp_servers.')) {
         const rest = table.slice('mcp_servers.'.length).trim();
-        const segMatch = /^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))/.exec(rest);
+        const segMatch = /^(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))/.exec(rest);
         if (segMatch) {
-          const name = segMatch[1] ?? segMatch[2] ?? segMatch[3];
+          const name = segMatch[1] !== undefined ? unquoteTomlString(`"${segMatch[1]}"`) : (segMatch[2] ?? segMatch[3]);
           if (name) mcpSet.add(name);
+        }
+      } else {
+        const profMcpMatch = /^profiles\s*\.\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)\s*\.\s*mcp_servers\s*\.\s*(.+)$/.exec(table);
+        if (profMcpMatch) {
+          const segMatch = /^(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))/.exec(profMcpMatch[1].trim());
+          if (segMatch) {
+            const name = segMatch[1] !== undefined ? unquoteTomlString(`"${segMatch[1]}"`) : (segMatch[2] ?? segMatch[3]);
+            if (name) mcpSet.add(name);
+          }
         }
       }
       continue;
+    }
+    if (table === '' || table.startsWith('profiles.')) {
+      const mcpKeyMatch = /^(?:profiles\s*\.\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)\s*\.\s*)?mcp_servers\s*\.\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))\s*(?:\.|=)/.exec(line);
+      if (mcpKeyMatch) {
+        const name = mcpKeyMatch[1] !== undefined ? unquoteTomlString(`"${mcpKeyMatch[1]}"`) : (mcpKeyMatch[2] ?? mcpKeyMatch[3]);
+        if (name) mcpSet.add(name);
+        continue;
+      }
     }
     const kvMatch = /^([A-Za-z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/.exec(line);
     if (!kvMatch) continue;
@@ -171,11 +193,12 @@ export async function inspectCodexHome(codexHome) {
     hasApiKey = typeof auth?.OPENAI_API_KEY === 'string' && auth.OPENAI_API_KEY.trim().length > 0;
   } catch { /* absent or keyring */ }
   let upstream = null;
-  if (summary.modelProvider && summary.providers[summary.modelProvider]?.baseUrl) {
+  const configuredProvider = summary.modelProvider || (summary.providers.openai?.baseUrl ? 'openai' : null);
+  if (configuredProvider && summary.providers[configuredProvider]?.baseUrl) {
     upstream = {
       kind: 'provider',
-      provider: summary.modelProvider,
-      baseUrl: summary.providers[summary.modelProvider].baseUrl,
+      provider: configuredProvider,
+      baseUrl: summary.providers[configuredProvider].baseUrl,
     };
   } else if (summary.openaiBaseUrl) {
     upstream = { kind: 'openai', provider: null, baseUrl: summary.openaiBaseUrl };
@@ -184,7 +207,7 @@ export async function inspectCodexHome(codexHome) {
   } else if (!summary.modelProvider || summary.modelProvider === 'openai') {
     upstream = hasApiKey
       ? { kind: 'openai', provider: null, baseUrl: 'https://api.openai.com/v1' }
-      : { kind: 'chatgpt', provider: null, baseUrl: 'https://chatgpt.com/backend-api/codex' };
+      : { kind: 'chatgpt', provider: null, baseUrl: 'https://chatgpt.com/backend-api' };
   }
   const info = { ...summary, hasApiKey, upstream };
   inspectCache.delete(codexHome);
@@ -227,6 +250,7 @@ function checkNativeConfig(result) {
     modelContextWindow: Number.isSafeInteger(config.model_context_window) && config.model_context_window > 0
       ? config.model_context_window
       : null,
+    serviceTier: typeof config.service_tier === 'string' && config.service_tier ? config.service_tier : null,
   };
 }
 
@@ -272,24 +296,36 @@ export function createOpen(subprocess, config, lifetime) {
     const args = [path, 'app-server', '--listen', 'stdio://',
       '-c', 'web_search="disabled"',
       '-c', 'analytics.enabled=false',
+      '-c', 'include_permissions_instructions=false',
+      '-c', 'include_apps_instructions=false',
+      '-c', 'include_collaboration_mode_instructions=false',
+      '-c', 'include_environment_context=false',
+      '-c', 'include_environment_context_time=false',
+      '-c', 'project_doc_max_bytes=0',
+      '-c', 'skills.include_instructions=false',
+      '-c', 'cloud.skills.enabled=false',
+      '-c', 'features.skip_host_skill_discovery=true',
+      '-c', 'features.omit_skill_descriptions=true',
       ...(outputVerbosity !== 'default' ? ['-c', `model_verbosity="${outputVerbosity}"`] : []),
       ...DISABLE_FEATURES.flatMap(feature => ['-c', `features.${feature}=false`]),
       ...DISABLE_TOOLS.flatMap(setting => ['-c', setting]),
+      ...disableMcpServers
+        .filter(name => typeof name === 'string' && name && name !== 'dsh_tools')
+        .flatMap(name => ['-c', `mcp_servers.${tomlKeySegment(name)}.enabled=false`]),
       ...(mcpBridgeUrl ? [
         '-c', `mcp_servers.dsh_tools.url=${JSON.stringify(mcpBridgeUrl)}`,
         '-c', 'mcp_servers.dsh_tools.enabled=true',
         '-c', 'mcp_servers.dsh_tools.tool_timeout_sec=600',
         '-c', 'features.mcp_tool_list_changed=true',
         '-c', 'features.non_prefixed_mcp_tool_names=true',
-        ...disableMcpServers
-          .filter(name => typeof name === 'string' && name && name !== 'dsh_tools')
-          .flatMap(name => ['-c', `mcp_servers.${tomlKeySegment(name)}.enabled=false`]),
       ] : []),
       ...(biliRelayUrl && upstream ? (
         upstream.kind === 'provider' && upstream.provider
           ? [
               '-c', `model_providers.${tomlKeySegment(upstream.provider)}.base_url=${JSON.stringify(biliRelayUrl)}`,
-              '-c', `model_providers.${tomlKeySegment(upstream.provider)}.supports_websockets=false`,
+              ...(upstream.provider !== 'openai'
+                ? ['-c', `model_providers.${tomlKeySegment(upstream.provider)}.supports_websockets=false`]
+                : []),
             ]
           : upstream.kind === 'openai'
             ? ['-c', `openai_base_url=${JSON.stringify(biliRelayUrl)}`]

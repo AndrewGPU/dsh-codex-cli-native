@@ -532,3 +532,80 @@ test('/codex-cli-status reuses one client: open once, refresh before close, refr
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test('apply subscribes to system-prompt/assemble without leaking gated tools and disposes tools/change listener', async () => {
+  const listeners = new Map();
+  let disposedEvents = [];
+  const fakeAgent = { id: 'agent_idx' };
+  const toolsService = {
+    schemas: () => [
+      { name: 'declared_tool', description: 'Declared', parameters: { type: 'object', properties: {} } },
+      { name: 'gated_when_false', description: 'Gated', parameters: { type: 'object', properties: {} } },
+    ],
+  };
+  const agentsService = {
+    get: sid => (sid === 'sess_idx' ? fakeAgent : undefined),
+  };
+  let capturedAdapter;
+  const cleanups = [];
+  let failRegister = false;
+  const ctx = {
+    subprocess: mockSubprocess(),
+    get(service) {
+      if (service === 'tools') return toolsService;
+      if (service === 'agents') return agentsService;
+      return undefined;
+    },
+    on(event, fn) {
+      listeners.set(event, fn);
+      return () => {
+        disposedEvents.push(event);
+        listeners.delete(event);
+      };
+    },
+    emit() {},
+    effect(fn) {
+      cleanups.push(fn());
+    },
+    llm: {
+      registerAdapter(_providers, adapter) {
+        capturedAdapter = adapter;
+        return () => {};
+      },
+    },
+    commands: {
+      register() {
+        if (failRegister) throw new Error('cmd fail');
+        return () => {};
+      },
+    },
+  };
+
+  apply(ctx, { executable: '/bin/codex', codexHome: '/tmp' });
+  assert.ok(listeners.has('system-prompt/assemble'));
+  assert.ok(listeners.has('tools/change'));
+
+  let nextCalled = 0;
+  await listeners.get('system-prompt/assemble')(
+    {},
+    {
+      agent: fakeAgent,
+      signal: new AbortController().signal,
+      toolStep: { declarations: [{ name: 'declared_tool', description: 'Declared' }] },
+    },
+    () => { nextCalled++; return 'ok'; },
+  );
+  assert.equal(nextCalled, 1);
+
+  assert.ok(capturedAdapter);
+  while (cleanups.length) await cleanups.pop()();
+  assert.ok(disposedEvents.includes('tools/change'));
+  assert.ok(disposedEvents.includes('system-prompt/assemble'));
+
+  // Rollback when commands.register throws also disposes tools/change and system-prompt/assemble.
+  disposedEvents = [];
+  failRegister = true;
+  assert.throws(() => apply(ctx, { executable: '/bin/codex', codexHome: '/tmp' }), /cmd fail/);
+  assert.ok(disposedEvents.includes('tools/change'));
+  assert.ok(disposedEvents.includes('system-prompt/assemble'));
+});

@@ -99,30 +99,18 @@ function createStepTracker(ctx) {
     return {
       toolStep,
       toolSet: {
-        view: agent => {
-          if (agent !== undefined && agent !== owner) return new Map();
-          const tools = new Map(toolStep.declarations.map(d => [d.name, d]));
-          // Tools activated mid-turn (e.g. ops_discover_tools) are not in the assembly's captured
-          // declarations yet: merge the live schemas so a stale snapshot cannot block them.
-          try {
-            const live = ctx.get?.('tools')?.schemas?.(agent ?? owner);
-            if (Array.isArray(live)) {
-              for (const declaration of live) {
-                if (typeof declaration?.name === 'string' && declaration.name) tools.set(declaration.name, declaration);
-              }
-            }
-          } catch { /* a stale or partial tools service must not break the fallback view */ }
-          return tools;
-        },
+        view: agent => (agent !== undefined && agent !== owner
+          ? new Map()
+          : new Map(toolStep.declarations.map(d => [d.name, d]))),
       },
     };
   };
   const disposeListener = typeof ctx.on === 'function'
-    ? ctx.on('system-prompt/assemble', async (_prompt, assembly, next) => {
-        if (assembly?.agent) {
-          const toolCtx = extractToolContext(assembly);
+    ? ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
+        if (context?.agent) {
+          const toolCtx = extractToolContext(context);
           if (toolCtx) {
-            assemblies.set(assembly.agent, { agent: assembly.agent, signal: assembly.signal, ...toolCtx });
+            assemblies.set(context.agent, { agent: context.agent, signal: context.signal, ...toolCtx });
           }
         }
         return typeof next === 'function' ? next() : undefined;
@@ -174,6 +162,7 @@ export function apply(ctx, config = {}) {
     const stepTracker = createStepTracker(ctx);
     const bridge = createBridge({
       getTools: () => ctx.get?.('tools'),
+      getAttachments: () => ctx.get?.('attachments'),
       resolveAgent: sid => stepTracker.resolveAgentBySession(sid),
       log: msg => ctx.logger?.debug?.('[codex-cli-native] %s', msg),
     });
@@ -184,6 +173,9 @@ export function apply(ctx, config = {}) {
       enterStep: stepTracker.enterStep,
     });
     const disposeAdapter = ctx.llm.registerAdapter([PROVIDER], adapter);
+    const disposeToolsChange = typeof ctx.on === 'function'
+      ? ctx.on('tools/change', () => bridge.notifyAllToolsChanged?.())
+      : null;
     const refreshModels = async (client) => {
       try { await adapter.refreshCatalog?.(client); } catch { /* 刷新失败不影响状态命令 */ }
       ctx.emit?.('llm/models-updated', PROVIDER);
@@ -198,6 +190,7 @@ export function apply(ctx, config = {}) {
       });
     } catch (error) {
       lifetime.abort();
+      try { disposeToolsChange?.(); } catch { /* ignore */ }
       stepTracker.dispose();
       void bridge.close().catch(() => {});
       // Rollback must not mask the registration error: contain a synchronous throw.
@@ -211,6 +204,7 @@ export function apply(ctx, config = {}) {
       // Unload must not throw: a failure must not skip the remaining teardown steps,
       // otherwise pooled CLI processes and their scratch dirs stay behind.
       try { lifetime.abort(); } catch { /* ignore */ }
+      try { disposeToolsChange?.(); } catch { /* ignore */ }
       try { stepTracker.dispose(); } catch { /* ignore */ }
       try { disposeCommand(); } catch { /* ignore */ }
       try { disposeAdapter(); } catch { /* ignore */ }
