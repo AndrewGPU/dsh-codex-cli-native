@@ -100,7 +100,7 @@ function mockClient({
         }
         if (method === 'thread/start') {
           return thread ?? {
-            thread: { id: 'thr_1', ephemeral: true },
+            thread: { id: 'thr_1', ephemeral: params.ephemeral !== false },
             model: params.model,
             modelProvider: config?.modelProvider ?? 'openai',
             approvalPolicy: 'never',
@@ -109,6 +109,9 @@ function mockClient({
         }
         if (method === 'turn/start') {
           return turn ?? { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        }
+        if (method === 'thread/delete') {
+          return {};
         }
         throw new Error(`Unexpected method: ${method}`);
       },
@@ -534,14 +537,29 @@ test('readImageRequest must return Uint8Array data', async () => {
 });
 
 test('stream rejects invalid thread/start confirmations', async () => {
-  const badThreads = [
-    { thread: { id: 'thr_1', ephemeral: false }, model: 'gpt-5-codex', modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } },
+  // Stateless calls must confirm ephemeral:true; a false confirmation is invalid.
+  const statelessBad = { thread: { id: 'thr_1', ephemeral: false }, model: 'gpt-5-codex', modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } };
+  // Session calls must confirm ephemeral:false; a true confirmation is invalid.
+  const sessionBad = { thread: { id: 'thr_1', ephemeral: true }, model: 'gpt-5-codex', modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } };
+  // sandbox/network/provider/approval mismatches remain invalid regardless of ephemeral.
+  const otherBadThreads = [
     { thread: { id: 'thr_1', ephemeral: true }, model: 'gpt-5-codex', modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'workspaceWrite', networkAccess: false } },
     { thread: { id: 'thr_1', ephemeral: true }, model: 'gpt-5-codex', modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: true } },
     { thread: { id: 'thr_1', ephemeral: true }, model: 'gpt-5-codex', modelProvider: 'azure', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } },
     { thread: { id: 'thr_1', ephemeral: true }, model: 'gpt-5-codex', modelProvider: 'openai', approvalPolicy: 'on-request', sandbox: { type: 'readOnly', networkAccess: false } },
   ];
-  for (const thread of badThreads) {
+
+  const statelessMock = mockClient({ thread: statelessBad });
+  const statelessAdapter = createAdapter(FakeLlmAdapter, { async open() { return statelessMock.client; } });
+  await assert.rejects(collect(statelessAdapter.stream(baseOptions())), /isolated read-only thread/);
+  assert.equal(statelessMock.closeCalls, 1);
+
+  const sessionMock = mockClient({ thread: sessionBad });
+  const sessionAdapter = createAdapter(FakeLlmAdapter, { async open() { return sessionMock.client; } });
+  await assert.rejects(collect(sessionAdapter.stream(baseOptions({ sessionId: 'sess_reject' }))), /isolated read-only thread/);
+  assert.equal(sessionMock.closeCalls, 1);
+
+  for (const thread of otherBadThreads) {
     const mock = mockClient({ thread });
     const adapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
     await assert.rejects(collect(adapter.stream(baseOptions())), /isolated read-only thread/);
@@ -816,7 +834,13 @@ test('stream handles dynamicTools, parallel item/tool/call batching, multi-step 
     },
     { type: 'finish', reason: { kind: 'stop' } },
   ]);
+  assert.equal(mock.closeCalls, 0);
+  assert.equal(mock.requests.some(r => r.method === 'thread/delete'), false);
+  await adapter.dispose();
   assert.equal(mock.closeCalls, 1);
+  const deleteReq = mock.requests.find(r => r.method === 'thread/delete');
+  assert.ok(deleteReq);
+  assert.equal(deleteReq.params.threadId, 'thr_1');
 });
 
 test('batch collection pushes back non-tool events without dropping turn/completed', async () => {
@@ -1460,7 +1484,13 @@ test('priorBlocks item updated in item/completed and repeated in turn/completed.
   assert.deepEqual(step2.filter(c => c.type === 'text-delta').map(c => c.text), ['Step 2 done.']);
   assert.deepEqual(step2.find(c => c.type === 'block-end').block, { type: 'text', text: 'Step 2 done.' });
   assert.equal(step2.at(-1).reason.kind, 'stop');
+  assert.equal(mock.closeCalls, 0);
+  assert.equal(mock.requests.some(r => r.method === 'thread/delete'), false);
+  await adapter.dispose();
   assert.equal(mock.closeCalls, 1);
+  const deleteReq = mock.requests.find(r => r.method === 'thread/delete');
+  assert.ok(deleteReq);
+  assert.equal(deleteReq.params.threadId, 'thr_1');
 });
 
 test('tc.reply() throwing synchronously mid-batch falls back cleanly to a fresh ephemeral thread', async () => {
@@ -2106,7 +2136,13 @@ test('tool-call steps emit per-step usage (pre-call, mid-batch, delayed post-cal
     usage: { inputTokens: 150, outputTokens: 18, totalTokens: 268, cacheReadTokens: 100, cacheWriteTokens: 0, reasoningTokens: 0 },
   });
   assert.deepEqual(step4.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  assert.equal(mock.closeCalls, 0);
+  assert.equal(mock.requests.some(r => r.method === 'thread/delete'), false);
+  await adapter.dispose();
   assert.equal(mock.closeCalls, 1);
+  const deleteReq = mock.requests.find(r => r.method === 'thread/delete');
+  assert.ok(deleteReq);
+  assert.equal(deleteReq.params.threadId, 'thr_1');
 });
 
 test('oversized history (>900k chars) overflows earlier transcript into developerInstructions to avoid -32602 input_too_large, and maps input_too_large to CONTEXT_WINDOW_EXCEEDED', async () => {
@@ -2924,7 +2960,13 @@ test('usage that arrives after the tool batch window is still attributed to the 
   })));
   assert.equal(step2.some(chunk => chunk.type === 'usage'), false);
   assert.deepEqual(step2.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  assert.equal(mock.closeCalls, 0);
+  assert.equal(mock.requests.some(r => r.method === 'thread/delete'), false);
+  await adapter.dispose();
   assert.equal(mock.closeCalls, 1);
+  const deleteReq = mock.requests.find(r => r.method === 'thread/delete');
+  assert.ok(deleteReq);
+  assert.equal(deleteReq.params.threadId, 'thr_1');
 });
 
 test('an all-zero usage notification publishes no usage instead of an empty sample', async () => {
@@ -2998,7 +3040,13 @@ test('an all-zero usage notification publishes no usage instead of an empty samp
     usage: { inputTokens: 100, outputTokens: 35, totalTokens: 155, cacheReadTokens: 20, cacheWriteTokens: 0, reasoningTokens: 10 },
   });
   assert.deepEqual(step2.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  assert.equal(mock.closeCalls, 0);
+  assert.equal(mock.requests.some(r => r.method === 'thread/delete'), false);
+  await adapter.dispose();
   assert.equal(mock.closeCalls, 1);
+  const deleteReq = mock.requests.find(r => r.method === 'thread/delete');
+  assert.ok(deleteReq);
+  assert.equal(deleteReq.params.threadId, 'thr_1');
 });
 
 test('a step without a per-step breakdown falls back to the cumulative total delta', async () => {
@@ -3092,5 +3140,303 @@ test('a step without a per-step breakdown falls back to the cumulative total del
   })));
   assert.equal(step3.some(chunk => chunk.type === 'usage'), false);
   assert.deepEqual(step3.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  assert.equal(mock.closeCalls, 0);
+  assert.equal(mock.requests.some(r => r.method === 'thread/delete'), false);
+  await adapter.dispose();
   assert.equal(mock.closeCalls, 1);
+  const deleteReq = mock.requests.find(r => r.method === 'thread/delete');
+  assert.ok(deleteReq);
+  assert.equal(deleteReq.params.threadId, 'thr_1');
+});
+
+test('cross-turn idle reuse: parks session thread and resumes with incremental turn/start', async () => {
+  let turnCount = 0;
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        const myTurn = ++turnCount;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, itemId: `m_${myTurn}`, delta: 'Done.' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: `turn_${myTurn}`, status: 'completed', items: [{ id: `m_${myTurn}`, type: 'agentMessage', text: 'Done.', phase: 'final_answer' }] } } });
+        });
+        return { turn: { id: `turn_${myTurn}`, status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client });
+  const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_reuse' })));
+  assert.equal(step1.at(-1).reason.kind, 'stop');
+  const threadStart = mock.requests.find(r => r.method === 'thread/start');
+  assert.equal(threadStart.params.ephemeral, false);
+  assert.equal(threadStart.params.model, 'gpt-5-codex');
+  assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 1);
+  assert.equal(mock.closeCalls, 0);
+  assert.equal(mock.requests.some(r => r.method === 'thread/delete'), false);
+
+  const step2Messages = [
+    ...baseOptions().messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
+    { role: 'user', content: [{ type: 'text', text: 'continue' }] },
+  ];
+  const step2 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_reuse', messages: step2Messages })));
+  assert.equal(step2.at(-1).reason.kind, 'stop');
+  assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 1);
+  assert.equal(mock.requests.filter(r => r.method === 'turn/start').length, 2);
+  const turnStart = mock.requests.filter(r => r.method === 'turn/start')[1];
+  assert.equal(turnStart.params.threadId, 'thr_1');
+  assert.equal(turnStart.params.input.length, 1);
+  const delta = JSON.parse(turnStart.params.input[0].text);
+  assert.deepEqual(delta, [{ role: 'user', content: ['continue'] }]);
+  assert.equal(mock.closeCalls, 0);
+
+  await adapter.dispose();
+  assert.equal(mock.closeCalls, 1);
+  const deleteReq = mock.requests.find(r => r.method === 'thread/delete');
+  assert.ok(deleteReq);
+  assert.equal(deleteReq.params.threadId, 'thr_1');
+});
+
+test('cross-turn idle reuse works even when host does not backfill assistant answer', async () => {
+  let turnCount = 0;
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        const myTurn = ++turnCount;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, itemId: `m_${myTurn}`, delta: 'Hi.' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: `turn_${myTurn}`, status: 'completed', items: [{ id: `m_${myTurn}`, type: 'agentMessage', text: 'Hi.', phase: 'final_answer' }] } } });
+        });
+        return { turn: { id: `turn_${myTurn}`, status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client });
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_nofill' })));
+  const step2Messages = [
+    ...baseOptions().messages,
+    { role: 'user', content: [{ type: 'text', text: 'continue' }] },
+  ];
+  const step2 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_nofill', messages: step2Messages })));
+  assert.equal(step2.at(-1).reason.kind, 'stop');
+  assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 1);
+  assert.equal(mock.requests.filter(r => r.method === 'turn/start').length, 2);
+  const turnStart = mock.requests.filter(r => r.method === 'turn/start')[1];
+  const delta = JSON.parse(turnStart.params.input[0].text);
+  assert.deepEqual(delta, [{ role: 'user', content: ['continue'] }]);
+  await adapter.dispose();
+  assert.equal(mock.closeCalls, 1);
+});
+
+test('fingerprint change falls back to a fresh persistent thread and deletes the old one', async () => {
+  let turnCount = 0;
+  const mocks = [];
+  const open = async () => {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method === 'turn/start') {
+          const myTurn = ++turnCount;
+          queueMicrotask(() => {
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, itemId: `m_${myTurn}`, delta: 'ok' } });
+            mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: `turn_${myTurn}`, status: 'completed', items: [{ id: `m_${myTurn}`, type: 'agentMessage', text: 'ok', phase: 'final_answer' }] } } });
+          });
+          return { turn: { id: `turn_${myTurn}`, status: 'inProgress', items: [] } };
+        }
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_fp', system: 'sys A', tools: [toolSchema('t1')] })));
+  const step2Messages = [
+    ...baseOptions().messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+    { role: 'user', content: [{ type: 'text', text: 'next' }] },
+  ];
+  const step2 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_fp', system: 'sys B', tools: [toolSchema('t1')], messages: step2Messages })));
+  assert.equal(step2.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 2);
+  assert.equal(mocks[0].closeCalls, 1);
+  assert.equal(mocks[0].requests.some(r => r.method === 'thread/delete'), true);
+  const newThreadStart = mocks[1].requests.find(r => r.method === 'thread/start');
+  assert.equal(newThreadStart.params.ephemeral, false);
+  assert.equal(mocks[1].closeCalls, 0);
+  await adapter.dispose();
+  assert.equal(mocks[1].closeCalls, 1);
+});
+
+test('prefix digest change falls back to a fresh persistent thread', async () => {
+  const mocks = [];
+  const open = async () => {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method === 'turn/start') {
+          queueMicrotask(() => {
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+            mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [{ id: 'm1', type: 'agentMessage', text: 'ok', phase: 'final_answer' }] } } });
+          });
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        }
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_prefix', messages: [{ role: 'user', content: [{ type: 'text', text: 'first' }] }] })));
+  const step2Messages = [
+    { role: 'user', content: [{ type: 'text', text: 'changed' }] },
+    { role: 'user', content: [{ type: 'text', text: 'next' }] },
+  ];
+  const step2 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_prefix', messages: step2Messages })));
+  assert.equal(step2.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 2);
+  assert.equal(mocks[0].closeCalls, 1);
+  await adapter.dispose();
+});
+
+test('stateless calls stay ephemeral and warm', async () => {
+  let openCount = 0;
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [{ id: 'm1', type: 'agentMessage', text: 'ok', phase: 'final_answer' }] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const open = async () => { openCount++; return mock.client; };
+  open.cacheKey = () => 'k1';
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  await collect(adapter.stream(baseOptions()));
+  assert.equal(openCount, 1);
+  const threadStarts = mock.requests.filter(r => r.method === 'thread/start');
+  assert.equal(threadStarts.every(r => r.params.ephemeral === true), true);
+  assert.equal(mock.closeCalls, 0);
+  await collect(adapter.stream(baseOptions()));
+  assert.equal(openCount, 1); // warm client reused
+  assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 2); // each stateless turn starts a new ephemeral thread
+  assert.equal(mock.closeCalls, 0);
+  await adapter.dispose();
+  assert.equal(mock.closeCalls, 1);
+});
+
+test('idle reuse falls back gracefully when turn/start fails', async () => {
+  let turnCount = 0;
+  let turnStartCount = 0;
+  const mocks = [];
+  const open = async () => {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method === 'turn/start') {
+          turnStartCount += 1;
+          if (turnStartCount === 2) {
+            throw new Error('turn/start failed');
+          }
+          const myTurn = ++turnCount;
+          queueMicrotask(() => {
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, itemId: `m_${myTurn}`, delta: 'ok' } });
+            mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: `turn_${myTurn}`, status: 'completed', items: [{ id: `m_${myTurn}`, type: 'agentMessage', text: 'ok', phase: 'final_answer' }] } } });
+          });
+          return { turn: { id: `turn_${myTurn}`, status: 'inProgress', items: [] } };
+        }
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_fail' })));
+  const step2Messages = [
+    ...baseOptions().messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+    { role: 'user', content: [{ type: 'text', text: 'continue' }] },
+  ];
+  const step2 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_fail', messages: step2Messages })));
+  assert.equal(step2.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 2);
+  assert.equal(mocks[0].closeCalls, 1);
+  assert.equal(mocks[0].requests.some(r => r.method === 'thread/delete'), true);
+  const newThreadStart = mocks[1].requests.find(r => r.method === 'thread/start');
+  assert.equal(newThreadStart.params.ephemeral, false);
+  await adapter.dispose();
+  assert.equal(mocks[1].closeCalls, 1);
+});
+
+test('park session eviction and dispose delete persistent threads', async () => {
+  const mocks = [];
+  const adapter = createAdapter(FakeLlmAdapter, {
+    async open() {
+      const mock = mockClient({
+        async onRequest(method) {
+          if (method === 'turn/start') {
+            queueMicrotask(() => {
+              mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+              mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [{ id: 'm1', type: 'agentMessage', text: 'ok', phase: 'final_answer' }] } } });
+            });
+            return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+          }
+        },
+      });
+      mocks.push(mock);
+      return mock.client;
+    },
+  });
+  for (let i = 0; i < 9; i++) {
+    await collect(adapter.stream(baseOptions({ sessionId: `evict_${i}` })));
+  }
+  assert.equal(mocks[0].closeCalls, 1);
+  assert.equal(mocks[0].requests.some(r => r.method === 'thread/delete'), true);
+  for (let i = 1; i < 9; i++) {
+    assert.equal(mocks[i].closeCalls, 0);
+  }
+  await adapter.dispose();
+  for (let i = 1; i < 9; i++) {
+    assert.equal(mocks[i].closeCalls, 1);
+    assert.equal(mocks[i].requests.some(r => r.method === 'thread/delete'), true);
+  }
+});
+
+test('usage is reported per turn when reusing idle thread', async () => {
+  let turnCount = 0;
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        const myTurn = ++turnCount;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, itemId: `m_${myTurn}`, delta: 'ok' } });
+          mock.emit({
+            method: 'thread/tokenUsage/updated',
+            params: {
+              threadId: 'thr_1',
+              turnId: `turn_${myTurn}`,
+              tokenUsage: {
+                last: { inputTokens: 10 * myTurn, cachedInputTokens: 0, outputTokens: 5 * myTurn, reasoningOutputTokens: 0, totalTokens: 15 * myTurn },
+                total: { inputTokens: 10 * myTurn, cachedInputTokens: 0, outputTokens: 5 * myTurn, reasoningOutputTokens: 0, totalTokens: 15 * myTurn },
+              },
+            },
+          });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: `turn_${myTurn}`, status: 'completed', items: [{ id: `m_${myTurn}`, type: 'agentMessage', text: 'ok', phase: 'final_answer' }] } } });
+        });
+        return { turn: { id: `turn_${myTurn}`, status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client });
+  const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_usage' })));
+  const usage1 = step1.find(c => c.type === 'usage');
+  assert.deepEqual(usage1.usage, { inputTokens: 10, outputTokens: 5, totalTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 });
+
+  const step2Messages = [
+    ...baseOptions().messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+    { role: 'user', content: [{ type: 'text', text: 'continue' }] },
+  ];
+  const step2 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_usage', messages: step2Messages })));
+  const usage2 = step2.find(c => c.type === 'usage');
+  assert.deepEqual(usage2.usage, { inputTokens: 20, outputTokens: 10, totalTokens: 30, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 });
+  await adapter.dispose();
 });

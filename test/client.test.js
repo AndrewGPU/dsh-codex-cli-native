@@ -259,6 +259,12 @@ test('ConfigPage validates, saves all 8 fields, and resets to defaults', async (
   assert.equal(getInputs()[3].props.inputMode, 'numeric');
   assert.equal(getInputs()[3].props.autoComplete, 'off');
 
+  // Edit and revert: Save enables while the field diverges and re-disables when it matches the saved value.
+  getInputs()[0].props.onChange({ target: { value: 'codex2' } });
+  assert.equal(getSaveBtn().props.disabled, false);
+  getInputs()[0].props.onChange({ target: { value: '/usr/local/bin/codex' } });
+  assert.equal(getSaveBtn().props.disabled, true);
+
   // Invalid ~ and relative codexHome values are rejected client-side without calling mutate.
   getInputs()[1].props.onChange({ target: { value: '  ~/.codex-alt  ' } });
   await getSaveBtn().props.onClick();
@@ -546,6 +552,11 @@ test('ConfigPage fences expected revision at dirty base when external updates ad
   await getSaveBtn().props.onClick();
   assert.deepEqual(seenRevisions, [7]);
   assert.equal(getStatuses().at(-1).props.children[0], 'saveRejected');
+
+  // A retry after the rejection submits the refreshed base revision 8 and succeeds.
+  await getSaveBtn().props.onClick();
+  assert.deepEqual(seenRevisions, [7, 8]);
+  assert.equal(getStatuses().at(-1).props.children[0], 'saveSuccess');
   harness.unmount();
 });
 

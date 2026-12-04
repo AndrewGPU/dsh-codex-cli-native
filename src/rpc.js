@@ -76,6 +76,14 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
     signal?.removeEventListener('abort', onAbort);
     try { child.stdin?.end(); } catch { /* already closed */ }
     try { child.terminate(); } catch { /* provider already stopped */ }
+    // Detach only the handlers this transport registered: the streams belong to the
+    // provider, and stderr listeners must survive so late output still refreshes the
+    // closed error.
+    child.stdout?.removeListener('error', onStdoutError);
+    child.stdout?.removeListener('data', onData);
+    child.stdout?.removeListener('end', onStdoutEnd);
+    child.stdin?.removeListener('error', onStdinError);
+    child.stderr?.removeListener('error', onStderrError);
     resolveClosed(error);
   }
   function onAbort() { stop('Codex transport cancelled', 'TRANSPORT'); }
@@ -101,6 +109,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
     const id = nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => stop('Codex request timed out', 'TIMEOUT'), optionalTimeoutMs);
+      timer.unref?.();
       pending.set(id, { resolve, reject, timer });
       try { write({ method, id, params }); } catch (error) {
         const entry = pending.get(id);
@@ -229,9 +238,20 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
     await close();
     throw codedError('Codex subprocess streams unavailable', 'TRANSPORT');
   }
-  child.stdin.on('error', () => stop('Codex transport write failed', 'TRANSPORT'));
-  child.stdout.on('error', () => stop('Codex transport read failed', 'TRANSPORT'));
-  child.stderr.on('error', () => stop('Codex transport read failed', 'TRANSPORT'));
+  function onStdinError() { stop('Codex transport write failed', 'TRANSPORT'); }
+  function onStdoutError() { stop('Codex transport read failed', 'TRANSPORT'); }
+  function onStderrError() { stop('Codex transport read failed', 'TRANSPORT'); }
+  function onStdoutEnd() {
+    if (stopped) return;
+    try {
+      buffer += decoder.decode();
+      if (buffer.length) { stop('Invalid Codex protocol', 'CODEX_PROTOCOL_MISMATCH'); return; }
+    } catch { stop('Invalid Codex protocol encoding', 'CODEX_PROTOCOL_MISMATCH'); return; }
+    stop('Codex transport ended', 'STREAM_CLOSED');
+  }
+  child.stdin.on('error', onStdinError);
+  child.stdout.on('error', onStdoutError);
+  child.stderr.on('error', onStderrError);
   child.stderr.on('data', chunk => {
     stderrTail = (stderrTail + stderrDecoder.decode(chunk, { stream: true })).slice(-STDERR_TAIL_CHARS * 4);
     refreshStderrTail();
@@ -241,14 +261,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
     refreshStderrTail();
   });
   child.stdout.on('data', onData);
-  child.stdout.on('end', () => {
-    if (stopped) return;
-    try {
-      buffer += decoder.decode();
-      if (buffer.length) { stop('Invalid Codex protocol', 'CODEX_PROTOCOL_MISMATCH'); return; }
-    } catch { stop('Invalid Codex protocol encoding', 'CODEX_PROTOCOL_MISMATCH'); return; }
-    stop('Codex transport ended', 'STREAM_CLOSED');
-  });
+  child.stdout.on('end', onStdoutEnd);
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) onAbort();
   try {

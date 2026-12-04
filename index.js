@@ -59,7 +59,7 @@ async function status(open, signal, refreshModels) {
         const windows = [windowText('主要额度', quota?.primary), windowText('次要额度', quota?.secondary)].filter(Boolean);
         lines.push(...(windows.length ? windows : ['Codex 没有返回可显示的额度窗口。']));
       } catch {
-        signal.throwIfAborted();
+        signal?.throwIfAborted();
         lines.push('Codex 暂未返回额度。');
       }
     }
@@ -93,16 +93,23 @@ export function apply(ctx, config = {}) {
       });
     } catch (error) {
       lifetime.abort();
-      Promise.resolve(adapter.dispose?.()).catch(() => {});
+      // Rollback must not mask the registration error: contain a synchronous throw.
+      let disposing;
+      try { disposing = adapter.dispose?.(); } catch { disposing = undefined; }
+      Promise.resolve(disposing).catch(() => {});
       disposeAdapter();
       throw error;
     }
     return async () => {
-      lifetime.abort();
-      disposeCommand();
-      disposeAdapter();
+      // Unload must not throw: a failure must not skip the remaining teardown steps,
+      // otherwise pooled CLI processes and their scratch dirs stay behind.
+      try { lifetime.abort(); } catch { /* ignore */ }
+      try { disposeCommand(); } catch { /* ignore */ }
+      try { disposeAdapter(); } catch { /* ignore */ }
       // Await the pool shutdown so pooled CLI processes and their scratch dirs are released on unload.
-      await Promise.resolve(adapter.dispose?.()).catch(() => {});
+      let disposing;
+      try { disposing = adapter.dispose?.(); } catch { disposing = undefined; }
+      await Promise.resolve(disposing).catch(() => {});
     };
   }, 'native Codex CLI route');
 }

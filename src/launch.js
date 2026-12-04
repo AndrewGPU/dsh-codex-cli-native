@@ -160,7 +160,7 @@ export function createOpen(subprocess, config, lifetime) {
       }
       const effectiveConfig = checkNativeConfig(await client.request('config/read', { includeLayers: false, cwd }));
       signal.throwIfAborted();
-      return { ...client, config: effectiveConfig, close: async () => { await client.close(); await discardCwd(); } };
+      return { ...client, config: effectiveConfig, close: async () => { try { await client.close(); } finally { await discardCwd(); } } };
     } catch (error) {
       await client?.close();
       await discardCwd();

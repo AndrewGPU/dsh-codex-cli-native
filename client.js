@@ -23,6 +23,7 @@ window.__ModuleLoader__.load({
         speedHint: 'Fast mode sends priority serviceTier via official Codex CLI. You can also toggle it with the lightning button beside the model selector.',
         speedShortcutToFast: 'Fast mode · Standard → Fast (priority)',
         speedShortcutToStandard: 'Fast mode · Fast → Standard',
+        speedToggleFailed: 'Speed mode change was not applied. Try again.',
         outputVerbosityLabel: 'Output verbosity',
         verbosityDefault: 'Default',
         verbosityLow: 'Low',
@@ -46,6 +47,7 @@ window.__ModuleLoader__.load({
         toolUsageWaitLabel: 'Usage wait per tool step (ms)',
         toolUsageWaitHint: 'Whole number between 300 and 1500 milliseconds (default: 1500). Codex can report a step\'s usage after the tool call returns; waiting longer attributes more steps correctly, but the worst case delays a tool call by that long.',
         invalidCodexHome: 'CODEX_HOME must be an absolute path (for example /Users/yourname/.codex or C:\\Users\\yourname\\.codex) and must not start with ~.',
+        invalidExecutable: 'Executable must be a command name or an absolute path (no ~).',
         invalidIdleTimeout: 'Idle timeout must be a whole number between 30 and 3600 seconds.',
         invalidToolUsageWait: 'Usage wait must be a whole number between 300 and 1500 milliseconds.',
         save: 'Save',
@@ -73,6 +75,7 @@ window.__ModuleLoader__.load({
         speedHint: '加速模式会通过官方 Codex CLI 传递 priority 加速档位；也可以直接在输入框模型选择器旁的闪电按钮一键切换。',
         speedShortcutToFast: '加速模式 · 标准 → 加速 (Fast)',
         speedShortcutToStandard: '加速模式 · 加速 → 标准',
+        speedToggleFailed: '速度模式切换未生效，请重试。',
         outputVerbosityLabel: '输出详略度',
         verbosityDefault: '默认',
         verbosityLow: '简洁',
@@ -96,6 +99,7 @@ window.__ModuleLoader__.load({
         toolUsageWaitLabel: '工具步骤用量等待（毫秒）',
         toolUsageWaitHint: '300 到 1500 之间的整数毫秒（默认：1500）。Codex 的用量通知可能晚于工具调用返回；等待越久步骤归属越准，但最坏情况下工具调用会延迟该时长。',
         invalidCodexHome: 'CODEX_HOME 必须是绝对路径（例如 /Users/yourname/.codex 或 C:\\Users\\yourname\\.codex），且不能以 ~ 开头。',
+        invalidExecutable: '可执行文件请填命令名或绝对路径（不支持 ~）。',
         invalidIdleTimeout: '空闲超时必须是 30 到 3600 之间的整数（秒）。',
         invalidToolUsageWait: '工具步骤用量等待必须是 300 到 1500 之间的整数（毫秒）。',
         save: '保存',
@@ -193,8 +197,9 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
     }
 
     function idleTimeoutValue(value) {
-      return typeof value === 'number' && Number.isInteger(value) && value >= MIN_IDLE_TIMEOUT && value <= MAX_IDLE_TIMEOUT
-        ? value
+      const num = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value;
+      return typeof num === 'number' && Number.isInteger(num) && num >= MIN_IDLE_TIMEOUT && num <= MAX_IDLE_TIMEOUT
+        ? num
         : DEFAULT_IDLE_TIMEOUT;
     }
 
@@ -206,9 +211,11 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       return num;
     }
 
+    // Display-side clamp policy; saving still validates through the strict parseToolUsageWait.
     function toolUsageWaitValue(value) {
-      return typeof value === 'number' && Number.isInteger(value) && value >= MIN_TOOL_USAGE_WAIT && value <= MAX_TOOL_USAGE_WAIT
-        ? value
+      const num = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value;
+      return typeof num === 'number' && Number.isFinite(num)
+        ? Math.min(MAX_TOOL_USAGE_WAIT, Math.max(MIN_TOOL_USAGE_WAIT, Math.round(num)))
         : DEFAULT_TOOL_USAGE_WAIT;
     }
 
@@ -246,12 +253,21 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       const [imageDetail, setImageDetail] = React.useState(() => imageDetailValue(snap.value?.imageDetail));
       const [idleTimeoutSec, setIdleTimeoutSec] = React.useState(() => String(idleTimeoutValue(snap.value?.idleTimeoutSec)));
       const [toolUsageWaitMs, setToolUsageWaitMs] = React.useState(() => String(toolUsageWaitValue(snap.value?.toolUsageWaitMs)));
-      const [dirty, setDirty] = React.useState(false);
       const [saving, setSaving] = React.useState(false);
       const [feedback, setFeedback] = React.useState(null);
       const aliveRef = React.useRef(false);
       const savingRef = React.useRef(false);
       const baseRevisionRef = React.useRef(snap.revision);
+      const baselineRef = React.useRef({
+        executable,
+        codexHome,
+        speedMode,
+        outputVerbosity,
+        reasoningSummary,
+        imageDetail,
+        idleTimeoutSec,
+        toolUsageWaitMs,
+      });
 
       React.useEffect(() => {
         aliveRef.current = true;
@@ -280,10 +296,44 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       const savedImageDetail = isReady ? imageDetailValue(snap.value?.imageDetail) : 'auto';
       const savedIdleTimeoutSec = isReady ? idleTimeoutValue(snap.value?.idleTimeoutSec) : DEFAULT_IDLE_TIMEOUT;
       const savedToolUsageWaitMs = isReady ? toolUsageWaitValue(snap.value?.toolUsageWaitMs) : DEFAULT_TOOL_USAGE_WAIT;
+      const nextExecutable = executable.trim();
+      const nextCodexHome = codexHome.trim();
+      const nextIdleTimeoutStr = idleTimeoutSec.trim();
+      const parsedIdleTimeout = parseIdleTimeout(idleTimeoutSec);
+      const nextToolUsageWaitStr = toolUsageWaitMs.trim();
+      const parsedToolUsageWait = parseToolUsageWait(toolUsageWaitMs);
+      const unchanged = nextExecutable === savedExecutable
+        && nextCodexHome === savedCodexHome
+        && speedMode === savedSpeedMode
+        && outputVerbosity === savedOutputVerbosity
+        && reasoningSummary === savedReasoningSummary
+        && imageDetail === savedImageDetail
+        && parsedIdleTimeout !== null
+        && parsedIdleTimeout === savedIdleTimeoutSec
+        && parsedToolUsageWait !== null
+        && parsedToolUsageWait === savedToolUsageWaitMs;
+      const dirty = isReady && (executable !== baselineRef.current.executable
+        || codexHome !== baselineRef.current.codexHome
+        || speedMode !== baselineRef.current.speedMode
+        || outputVerbosity !== baselineRef.current.outputVerbosity
+        || reasoningSummary !== baselineRef.current.reasoningSummary
+        || imageDetail !== baselineRef.current.imageDetail
+        || idleTimeoutSec !== baselineRef.current.idleTimeoutSec
+        || toolUsageWaitMs !== baselineRef.current.toolUsageWaitMs);
 
       React.useEffect(() => {
         if (!isReady || dirty) return;
         baseRevisionRef.current = snap.revision;
+        baselineRef.current = {
+          executable: savedExecutable,
+          codexHome: savedCodexHome,
+          speedMode: savedSpeedMode,
+          outputVerbosity: savedOutputVerbosity,
+          reasoningSummary: savedReasoningSummary,
+          imageDetail: savedImageDetail,
+          idleTimeoutSec: String(savedIdleTimeoutSec),
+          toolUsageWaitMs: String(savedToolUsageWaitMs),
+        };
         setExecutable(savedExecutable);
         setCodexHome(savedCodexHome);
         setSpeedMode(savedSpeedMode);
@@ -306,22 +356,6 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         savedToolUsageWaitMs,
       ]);
 
-      const nextExecutable = executable.trim();
-      const nextCodexHome = codexHome.trim();
-      const nextIdleTimeoutStr = idleTimeoutSec.trim();
-      const parsedIdleTimeout = parseIdleTimeout(idleTimeoutSec);
-      const nextToolUsageWaitStr = toolUsageWaitMs.trim();
-      const parsedToolUsageWait = parseToolUsageWait(toolUsageWaitMs);
-      const unchanged = nextExecutable === savedExecutable
-        && nextCodexHome === savedCodexHome
-        && speedMode === savedSpeedMode
-        && outputVerbosity === savedOutputVerbosity
-        && reasoningSummary === savedReasoningSummary
-        && imageDetail === savedImageDetail
-        && parsedIdleTimeout !== null
-        && parsedIdleTimeout === savedIdleTimeoutSec
-        && parsedToolUsageWait !== null
-        && parsedToolUsageWait === savedToolUsageWaitMs;
       const allDefault = nextExecutable === ''
         && nextCodexHome === ''
         && savedExecutable === ''
@@ -348,7 +382,7 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         setSaving(true);
         setFeedback(null);
         try {
-          const expectedRevision = dirty ? baseRevisionRef.current : snap.revision;
+          const expectedRevision = unchanged ? snap.revision : baseRevisionRef.current;
           const ok = await form.mutate(ops, expectedRevision);
           if (!aliveRef.current) return;
           if (ok) {
@@ -360,9 +394,11 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             setImageDetail(nextValues.imageDetail);
             setIdleTimeoutSec(nextValues.idleTimeoutSec);
             setToolUsageWaitMs(nextValues.toolUsageWaitMs);
-            setDirty(false);
+            baselineRef.current = { ...nextValues };
             setFeedback({ kind: 'success', text: t(successKey) });
           } else {
+            const fresh = readSnapshot(form);
+            if (fresh.revision !== undefined) baseRevisionRef.current = fresh.revision;
             setFeedback({ kind: 'error', text: t('saveRejected') });
           }
         } catch {
@@ -378,6 +414,10 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         if (saveDisabled) return;
         if (nextCodexHome && (nextCodexHome.startsWith('~') || !isAbsolutePath(nextCodexHome))) {
           setFeedback({ kind: 'error', text: t('invalidCodexHome') });
+          return;
+        }
+        if (nextExecutable && (nextExecutable.startsWith('~') || (/[\\/]/.test(nextExecutable) && !isAbsolutePath(nextExecutable)))) {
+          setFeedback({ kind: 'error', text: t('invalidExecutable') });
           return;
         }
         if (parsedIdleTimeout === null) {
@@ -451,7 +491,6 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
               'aria-pressed': value === optValue,
               onClick: () => {
                 onSelect(optValue);
-                setDirty(true);
                 setFeedback(null);
               },
             }, t(textKey))),
@@ -477,7 +516,6 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
               'aria-label': t('executableLabel'),
               onChange: event => {
                 setExecutable(event.target.value);
-                setDirty(true);
                 setFeedback(null);
               },
             }),
@@ -495,7 +533,6 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
               'aria-label': t('codexHomeLabel'),
               onChange: event => {
                 setCodexHome(event.target.value);
-                setDirty(true);
                 setFeedback(null);
               },
             }),
@@ -517,7 +554,6 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
               'aria-label': t('idleTimeoutLabel'),
               onChange: event => {
                 setIdleTimeoutSec(event.target.value);
-                setDirty(true);
                 setFeedback(null);
               },
             }),
@@ -535,7 +571,6 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
               'aria-label': t('toolUsageWaitLabel'),
               onChange: event => {
                 setToolUsageWaitMs(event.target.value);
-                setDirty(true);
                 setFeedback(null);
               },
             }),
@@ -568,6 +603,7 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       const [dirSnap, setDirSnap] = React.useState(() => directory?.getSnapshot?.() ?? null);
       const [formSnap, setFormSnap] = React.useState(() => readSnapshot(form));
       const [busy, setBusy] = React.useState(false);
+      const [failed, setFailed] = React.useState(false);
       const aliveRef = React.useRef(false);
       const busyRef = React.useRef(false);
 
@@ -609,16 +645,20 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       const speed = speedValue(formSnap.value?.speedMode);
       const isFast = speed === 'fast';
       const next = isFast ? 'standard' : 'fast';
-      const hint = t(isFast ? 'speedShortcutToStandard' : 'speedShortcutToFast');
+      const hint = failed ? t('speedToggleFailed') : t(isFast ? 'speedShortcutToStandard' : 'speedShortcutToFast');
       const disabled = Boolean(locked) || busy || !formSnap.writable;
 
       async function toggle() {
+        setFailed(false);
         if (disabled || busyRef.current || !form || typeof form.set !== 'function') return;
         busyRef.current = true;
         setBusy(true);
         try {
           const applied = await form.set('speedMode', next);
-          if (!applied && aliveRef.current) console.warn('[codex-cli-native] speed mode change was not applied; the config may have changed.');
+          if (!applied && aliveRef.current) {
+            console.warn('[codex-cli-native] speed mode change was not applied; the config may have changed.');
+            setFailed(true);
+          }
         } catch {
           // Form state remains authoritative on failure.
         } finally {

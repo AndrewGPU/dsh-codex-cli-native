@@ -249,8 +249,10 @@ test('apply integrates Track A experimentalApi persistent tool-call loop and clo
         seenDynamicTools = msg.params.dynamicTools;
         stdout.write(JSON.stringify({
           id: msg.id,
-          result: { thread: { id: 'thr_t', ephemeral: true }, model: msg.params.model, modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } },
+          result: { thread: { id: 'thr_t', ephemeral: msg.params.ephemeral !== false }, model: msg.params.model, modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } },
         }) + '\n');
+      } else if (msg.method === 'thread/delete') {
+        stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
       } else if (msg.method === 'turn/start') {
         seenExperimental = spec.argv.includes('-c');
         stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn_t', status: 'inProgress', items: [] } } }) + '\n');
@@ -299,8 +301,10 @@ test('apply integrates Track A experimentalApi persistent tool-call loop and clo
     assert.deepEqual(seenToolReply, { contentItems: [{ type: 'inputText', text: 'ok' }], success: true });
     assert.equal(step2.find(c => c.type === 'text-delta').text, 'pong');
     assert.equal(step2.at(-1).reason.kind, 'stop');
-    assert.equal(sub.terminates, 1);
+    const teardown = env.adapters[0].adapter.dispose();
     env.dispose();
+    await teardown;
+    assert.equal(sub.terminates, 1);
   } finally {
     await rm(home, { recursive: true, force: true });
   }
