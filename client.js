@@ -42,6 +42,16 @@ window.__ModuleLoader__.load({
         imageDetailHigh: 'High',
         imageDetailOriginal: 'Original',
         imageDetailHint: 'Controls vision detail level for image attachments.',
+        mcpBridgeLabel: 'Reverse MCP bridge',
+        mcpBridgeHint: 'Host the whole tool loop through a local loopback Streamable HTTP MCP bridge. Disable to fall back to dynamicTools.',
+        billionContextLabel: 'billion-context relay',
+        billionContextHint: 'Relay Codex CLI model requests through the local billion-context proxy. Falls back to a direct connection when it is not running.',
+        billionContextOriginLabel: 'billion-context proxy address',
+        billionContextOriginPlaceholder: 'http://127.0.0.1:18787',
+        billionContextOriginHint: 'Optional loopback http(s) origin only (127.0.0.1, localhost or [::1]); leave blank to auto-discover.',
+        invalidBillionContextOrigin: 'Proxy address must be a loopback http:// or https:// origin (127.0.0.1, localhost or [::1]); leave blank to auto-discover.',
+        toggleOn: 'Enabled',
+        toggleOff: 'Disabled',
         idleTimeoutLabel: 'Idle timeout (seconds)',
         idleTimeoutHint: 'Whole number between 30 and 3600 seconds (default: 600).',
         toolUsageWaitLabel: 'Usage wait per tool step (ms)',
@@ -94,6 +104,16 @@ window.__ModuleLoader__.load({
         imageDetailHigh: '高',
         imageDetailOriginal: '原图',
         imageDetailHint: '控制发送图片附件时的视觉解析细节度。',
+        mcpBridgeLabel: '反向 MCP 桥接',
+        mcpBridgeHint: '通过本机回环 Streamable HTTP MCP 桥将整个工具循环留在 Codex 单轮内完成；关闭则回退到 dynamicTools。',
+        billionContextLabel: 'billion-context 中继',
+        billionContextHint: '将 Codex CLI 模型请求中继到本机 billion-context 代理；未运行时自动降级直连。',
+        billionContextOriginLabel: 'billion-context 代理地址',
+        billionContextOriginPlaceholder: 'http://127.0.0.1:18787',
+        billionContextOriginHint: '可选：仅接受本机回环 http(s) 地址（127.0.0.1、localhost 或 [::1]），留空自动发现。',
+        invalidBillionContextOrigin: '代理地址必须是本机回环 http:// 或 https:// 源（仅 127.0.0.1、localhost 或 [::1]），留空可自动发现。',
+        toggleOn: '开启',
+        toggleOff: '关闭',
         idleTimeoutLabel: '空闲超时（秒）',
         idleTimeoutHint: '30 到 3600 之间的整数秒数（默认：600）。',
         toolUsageWaitLabel: '工具步骤用量等待（毫秒）',
@@ -171,6 +191,12 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       ['high', 'imageDetailHigh'],
       ['original', 'imageDetailOriginal'],
     ];
+    const TOGGLE_OPTIONS = [
+      ['on', 'toggleOn'],
+      ['off', 'toggleOff'],
+    ];
+    // billion-context receives auth headers, so only loopback origins are accepted (matches src/bridge.js).
+    const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '[0:0:0:0:0:0:0:1]']);
 
     function stringValue(value) {
       return typeof value === 'string' ? value : '';
@@ -231,6 +257,16 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       return value.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(value);
     }
 
+    // Returns '' for blank (auto-discovery), the normalized origin, or null when invalid.
+    function normalizeLoopbackOrigin(raw) {
+      const trimmed = typeof raw === 'string' ? raw.trim() : '';
+      if (!trimmed) return '';
+      let url;
+      try { url = new URL(trimmed); } catch { return null; }
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+      return LOOPBACK_HOSTS.has(url.hostname.toLowerCase()) ? `${url.protocol}//${url.host}` : null;
+    }
+
     function readSnapshot(form) {
       if (!form || typeof form.getSnapshot !== 'function') {
         return { status: 'unavailable', value: {}, revision: undefined, writable: false };
@@ -253,6 +289,9 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       const [imageDetail, setImageDetail] = React.useState(() => imageDetailValue(snap.value?.imageDetail));
       const [idleTimeoutSec, setIdleTimeoutSec] = React.useState(() => String(idleTimeoutValue(snap.value?.idleTimeoutSec)));
       const [toolUsageWaitMs, setToolUsageWaitMs] = React.useState(() => String(toolUsageWaitValue(snap.value?.toolUsageWaitMs)));
+      const [mcpBridge, setMcpBridge] = React.useState(() => snap.value?.mcpBridge !== false);
+      const [billionContext, setBillionContext] = React.useState(() => snap.value?.billionContext !== false);
+      const [billionContextOrigin, setBillionContextOrigin] = React.useState(() => stringValue(snap.value?.billionContextOrigin));
       const [saving, setSaving] = React.useState(false);
       const [feedback, setFeedback] = React.useState(null);
       const aliveRef = React.useRef(false);
@@ -267,6 +306,9 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         imageDetail,
         idleTimeoutSec,
         toolUsageWaitMs,
+        mcpBridge,
+        billionContext,
+        billionContextOrigin,
       });
 
       React.useEffect(() => {
@@ -296,8 +338,12 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       const savedImageDetail = isReady ? imageDetailValue(snap.value?.imageDetail) : 'auto';
       const savedIdleTimeoutSec = isReady ? idleTimeoutValue(snap.value?.idleTimeoutSec) : DEFAULT_IDLE_TIMEOUT;
       const savedToolUsageWaitMs = isReady ? toolUsageWaitValue(snap.value?.toolUsageWaitMs) : DEFAULT_TOOL_USAGE_WAIT;
+      const savedMcpBridge = isReady ? snap.value?.mcpBridge !== false : true;
+      const savedBillionContext = isReady ? snap.value?.billionContext !== false : true;
+      const savedBillionContextOrigin = isReady ? stringValue(snap.value?.billionContextOrigin) : '';
       const nextExecutable = executable.trim();
       const nextCodexHome = codexHome.trim();
+      const parsedBillionContextOrigin = normalizeLoopbackOrigin(billionContextOrigin);
       const nextIdleTimeoutStr = idleTimeoutSec.trim();
       const parsedIdleTimeout = parseIdleTimeout(idleTimeoutSec);
       const nextToolUsageWaitStr = toolUsageWaitMs.trim();
@@ -311,7 +357,11 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         && parsedIdleTimeout !== null
         && parsedIdleTimeout === savedIdleTimeoutSec
         && parsedToolUsageWait !== null
-        && parsedToolUsageWait === savedToolUsageWaitMs;
+        && parsedToolUsageWait === savedToolUsageWaitMs
+        && mcpBridge === savedMcpBridge
+        && billionContext === savedBillionContext
+        && parsedBillionContextOrigin !== null
+        && parsedBillionContextOrigin === savedBillionContextOrigin;
       const dirty = isReady && (executable !== baselineRef.current.executable
         || codexHome !== baselineRef.current.codexHome
         || speedMode !== baselineRef.current.speedMode
@@ -319,7 +369,10 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         || reasoningSummary !== baselineRef.current.reasoningSummary
         || imageDetail !== baselineRef.current.imageDetail
         || idleTimeoutSec !== baselineRef.current.idleTimeoutSec
-        || toolUsageWaitMs !== baselineRef.current.toolUsageWaitMs);
+        || toolUsageWaitMs !== baselineRef.current.toolUsageWaitMs
+        || mcpBridge !== baselineRef.current.mcpBridge
+        || billionContext !== baselineRef.current.billionContext
+        || billionContextOrigin !== baselineRef.current.billionContextOrigin);
 
       React.useEffect(() => {
         if (!isReady || dirty) return;
@@ -333,6 +386,9 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
           imageDetail: savedImageDetail,
           idleTimeoutSec: String(savedIdleTimeoutSec),
           toolUsageWaitMs: String(savedToolUsageWaitMs),
+          mcpBridge: savedMcpBridge,
+          billionContext: savedBillionContext,
+          billionContextOrigin: savedBillionContextOrigin,
         };
         setExecutable(savedExecutable);
         setCodexHome(savedCodexHome);
@@ -342,6 +398,9 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         setImageDetail(savedImageDetail);
         setIdleTimeoutSec(String(savedIdleTimeoutSec));
         setToolUsageWaitMs(String(savedToolUsageWaitMs));
+        setMcpBridge(savedMcpBridge);
+        setBillionContext(savedBillionContext);
+        setBillionContextOrigin(savedBillionContextOrigin);
       }, [
         isReady,
         dirty,
@@ -354,6 +413,9 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         savedImageDetail,
         savedIdleTimeoutSec,
         savedToolUsageWaitMs,
+        savedMcpBridge,
+        savedBillionContext,
+        savedBillionContextOrigin,
       ]);
 
       const allDefault = nextExecutable === ''
@@ -371,7 +433,13 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         && nextIdleTimeoutStr === String(DEFAULT_IDLE_TIMEOUT)
         && savedIdleTimeoutSec === DEFAULT_IDLE_TIMEOUT
         && nextToolUsageWaitStr === String(DEFAULT_TOOL_USAGE_WAIT)
-        && savedToolUsageWaitMs === DEFAULT_TOOL_USAGE_WAIT;
+        && savedToolUsageWaitMs === DEFAULT_TOOL_USAGE_WAIT
+        && mcpBridge === true
+        && savedMcpBridge === true
+        && billionContext === true
+        && savedBillionContext === true
+        && parsedBillionContextOrigin === ''
+        && savedBillionContextOrigin === '';
       const inputsDisabled = !isWritable || saving;
       const saveDisabled = !isWritable || saving || unchanged;
       const resetDisabled = !isWritable || saving || allDefault;
@@ -394,6 +462,9 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             setImageDetail(nextValues.imageDetail);
             setIdleTimeoutSec(nextValues.idleTimeoutSec);
             setToolUsageWaitMs(nextValues.toolUsageWaitMs);
+            setMcpBridge(nextValues.mcpBridge);
+            setBillionContext(nextValues.billionContext);
+            setBillionContextOrigin(nextValues.billionContextOrigin);
             baselineRef.current = { ...nextValues };
             setFeedback({ kind: 'success', text: t(successKey) });
           } else {
@@ -428,6 +499,10 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
           setFeedback({ kind: 'error', text: t('invalidToolUsageWait') });
           return;
         }
+        if (parsedBillionContextOrigin === null) {
+          setFeedback({ kind: 'error', text: t('invalidBillionContextOrigin') });
+          return;
+        }
         await runMutation(
           [
             { op: 'set', path: ['executable'], value: nextExecutable },
@@ -438,6 +513,9 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             { op: 'set', path: ['imageDetail'], value: imageDetail },
             { op: 'set', path: ['idleTimeoutSec'], value: parsedIdleTimeout },
             { op: 'set', path: ['toolUsageWaitMs'], value: parsedToolUsageWait },
+            { op: 'set', path: ['mcpBridge'], value: mcpBridge },
+            { op: 'set', path: ['billionContext'], value: billionContext },
+            { op: 'set', path: ['billionContextOrigin'], value: parsedBillionContextOrigin },
           ],
           {
             executable: nextExecutable,
@@ -448,6 +526,9 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             imageDetail,
             idleTimeoutSec: String(parsedIdleTimeout),
             toolUsageWaitMs: String(parsedToolUsageWait),
+            mcpBridge,
+            billionContext,
+            billionContextOrigin: parsedBillionContextOrigin,
           },
           'saveSuccess',
         );
@@ -465,6 +546,9 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             { op: 'unset', path: ['imageDetail'] },
             { op: 'unset', path: ['idleTimeoutSec'] },
             { op: 'unset', path: ['toolUsageWaitMs'] },
+            { op: 'unset', path: ['mcpBridge'] },
+            { op: 'unset', path: ['billionContext'] },
+            { op: 'unset', path: ['billionContextOrigin'] },
           ],
           {
             executable: '',
@@ -475,6 +559,9 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             imageDetail: 'auto',
             idleTimeoutSec: String(DEFAULT_IDLE_TIMEOUT),
             toolUsageWaitMs: String(DEFAULT_TOOL_USAGE_WAIT),
+            mcpBridge: true,
+            billionContext: true,
+            billionContextOrigin: '',
           },
           'resetSuccess',
         );
@@ -543,6 +630,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         renderChoiceField('outputVerbosityLabel', outputVerbosity, VERBOSITY_OPTIONS, setOutputVerbosity, 'outputVerbosityHint'),
         renderChoiceField('reasoningSummaryLabel', reasoningSummary, REASONING_SUMMARY_OPTIONS, setReasoningSummary, 'reasoningSummaryHint'),
         renderChoiceField('imageDetailLabel', imageDetail, IMAGE_DETAIL_OPTIONS, setImageDetail, 'imageDetailHint'),
+        renderChoiceField('mcpBridgeLabel', mcpBridge ? 'on' : 'off', TOGGLE_OPTIONS, next => setMcpBridge(next === 'on'), 'mcpBridgeHint'),
+        renderChoiceField('billionContextLabel', billionContext ? 'on' : 'off', TOGGLE_OPTIONS, next => setBillionContext(next === 'on'), 'billionContextHint'),
         h('div', { className: 'field' },
           h('label', null, t('idleTimeoutLabel'),
             h('input', {
@@ -576,6 +665,23 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             }),
           ),
           h('p', { className: 'hint' }, t('toolUsageWaitHint')),
+        ),
+        h('div', { className: 'field' },
+          h('label', null, t('billionContextOriginLabel'),
+            h('input', {
+              type: 'text',
+              value: billionContextOrigin,
+              placeholder: t('billionContextOriginPlaceholder'),
+              disabled: inputsDisabled,
+              autoComplete: 'off',
+              'aria-label': t('billionContextOriginLabel'),
+              onChange: event => {
+                setBillionContextOrigin(event.target.value);
+                setFeedback(null);
+              },
+            }),
+          ),
+          h('p', { className: 'hint' }, t('billionContextOriginHint')),
         ),
         h('div', { className: 'actions' },
           h('button', {

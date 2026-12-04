@@ -1,0 +1,333 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createBridge, readBiliOriginSync } from '../src/bridge.js';
+
+function httpPostJson(url, body, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const data = JSON.stringify(body);
+    const req = http.request({
+      hostname: u.hostname,
+      port: u.port,
+      path: `${u.pathname}${u.search}`,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(data),
+        ...headers,
+      },
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(raw); } catch { /* non-json */ }
+        resolve({ status: res.statusCode, headers: res.headers, raw, json });
+      });
+    });
+    req.on('error', reject);
+    req.end(data);
+  });
+}
+
+test('readBiliOriginSync parses JSON proxy-origin, passthrough flag, plain URL, and explicit override', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-bili-origin-'));
+  try {
+    const file = join(dir, 'proxy-origin');
+    await writeFile(file, JSON.stringify({ origin: 'http://127.0.0.1:18787', passthrough: false }));
+    assert.equal(readBiliOriginSync({ filePath: file, env: {} }), 'http://127.0.0.1:18787');
+    assert.equal(readBiliOriginSync({ override: 'http://127.0.0.1:19999/', filePath: file, env: {} }), 'http://127.0.0.1:19999');
+
+    // Non-loopback proxy origins would leak forwarded Authorization/Cookie headers: reject them.
+    assert.equal(readBiliOriginSync({ override: 'http://10.0.0.5:9999', filePath: file, env: {} }), null);
+    await writeFile(file, JSON.stringify({ origin: 'http://evil.example:18787' }));
+    assert.equal(readBiliOriginSync({ filePath: file, env: {} }), null);
+    assert.equal(readBiliOriginSync({ filePath: file, env: { BILLION_CONTEXT_PROXY: 'http://evil.example:9999' } }), null);
+
+    await writeFile(file, JSON.stringify({ origin: 'http://127.0.0.1:18787', passthrough: true }));
+    assert.equal(readBiliOriginSync({ filePath: file, env: {} }), null);
+
+    await writeFile(file, 'http://127.0.0.1:18888\n');
+    assert.equal(readBiliOriginSync({ filePath: file, env: {} }), 'http://127.0.0.1:18888');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('bridge Streamable HTTP MCP executes DSH tools, handles deferred retry, and pushes list_changed on dynamic activation', async () => {
+  const activeTools = [
+    { name: 'ops_discover_tools', description: 'Activate tools', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
+    { name: 'defer_execute_tool', description: 'Activate deferred tool', parameters: { type: 'object', properties: { name: { type: 'string' } } } },
+    { name: 'read_doc', description: 'Read doc', parameters: { type: 'object', properties: { id: { type: 'string' } } } },
+  ];
+  const executed = [];
+  let deferredActivated = false;
+  let initiatorWrapped = 0;
+
+  const toolsService = {
+    schemas: () => activeTools,
+    async execute(input) {
+      executed.push(input);
+      if (input.name === 'ops_discover_tools') {
+        activeTools.push({ name: 'bash', description: 'Run shell', parameters: { type: 'object', properties: { cmd: { type: 'string' } } } });
+        return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'activated bash' }] } }] };
+      }
+      if (input.name === 'read_doc' && !deferredActivated) {
+        return { results: [{ callId: input.callId, result: { isError: true, code: 'TOOL_DEFERRED', content: [{ type: 'text', text: 'tool is deferred and not yet loaded' }] } }] };
+      }
+      if (input.name === 'defer_execute_tool') {
+        deferredActivated = true;
+        return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'activated' }] } }] };
+      }
+      if (input.name === 'read_doc') {
+        return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: `doc:${input.arguments.id}` }] } }] };
+      }
+      return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'ok' }] } }] };
+    },
+  };
+
+  const bridge = createBridge({ getTools: () => toolsService });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      sessionId: 'sess_mcp_1',
+      schemas: activeTools,
+      step: {
+        agent: { id: 'agent_1' },
+        signal: new AbortController().signal,
+        runInInitiator: fn => { initiatorWrapped++; return fn(); },
+      },
+    });
+
+    const init = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } });
+    assert.equal(init.status, 200);
+    assert.equal(init.json.result.capabilities.tools.listChanged, true);
+
+    const list1 = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    assert.deepEqual(list1.json.result.tools.map(t => t.name), ['ops_discover_tools', 'defer_execute_tool', 'read_doc']);
+
+    // Open SSE stream to receive notifications/tools/list_changed when ops_discover_tools activates bash.
+    const sseEvents = [];
+    const sseReq = http.get(route.mcpUrl);
+    await new Promise(resolve => {
+      sseReq.on('response', res => {
+        res.on('data', chunk => {
+          const text = chunk.toString('utf8');
+          if (text.includes('notifications/tools/list_changed')) sseEvents.push(text);
+        });
+        resolve();
+      });
+    });
+
+    const disc = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'ops_discover_tools', arguments: { query: 'bash' } } });
+    assert.equal(disc.json.result.content[0].text, 'activated bash');
+    await new Promise(r => setTimeout(r, 30));
+    assert.ok(sseEvents.length >= 1, 'expected notifications/tools/list_changed over SSE');
+
+    const list2 = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} });
+    assert.ok(list2.json.result.tools.some(t => t.name === 'bash'));
+
+    // Deferred tool transparent activation + retry.
+    const doc = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'read_doc', arguments: { id: '42' } } });
+    assert.equal(doc.json.result.isError, undefined);
+    assert.equal(doc.json.result.content[0].text, 'doc:42');
+    assert.ok(initiatorWrapped >= 4);
+
+    // Unknown route fails closed.
+    const bad = await httpPostJson(route.mcpUrl.replace(route.token, 'deadbeef'), { jsonrpc: '2.0', id: 6, method: 'ping' });
+    assert.equal(bad.status, 404);
+    sseReq.destroy();
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge bili-relay injects DSH attribution headers, streams SSE, and falls back direct when bili-proxy is down', async () => {
+  const receivedByBili = [];
+  const biliServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      receivedByBili.push({ url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') });
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('event: response.output_text.delta\ndata: {"delta":"hi"}\n\n');
+      res.end();
+    });
+  });
+  const directReceived = [];
+  const directServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      directReceived.push({ url: req.url, headers: req.headers });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ direct: true }));
+    });
+  });
+
+  await new Promise(r => biliServer.listen(0, '127.0.0.1', r));
+  await new Promise(r => directServer.listen(0, '127.0.0.1', r));
+  const biliPort = biliServer.address().port;
+  const directPort = directServer.address().port;
+
+  let biliClosed = false;
+  const closeBili = () => {
+    if (biliClosed) return Promise.resolve();
+    biliClosed = true;
+    biliServer.closeAllConnections?.();
+    return new Promise(r => biliServer.close(r));
+  };
+  const closeDirect = () => {
+    directServer.closeAllConnections?.();
+    return new Promise(r => directServer.close(r));
+  };
+  let biliOrigin = `http://127.0.0.1:${biliPort}`;
+  const bridge = createBridge({ discoverBiliOrigin: () => biliOrigin });
+  try {
+    const route = await bridge.createRoute({
+      upstreamBaseUrl: `http://127.0.0.1:${directPort}/v1`,
+      useBili: true,
+    });
+    bridge.bindRoute(route.token, {
+      sessionId: 'dsh-sess-99',
+      model: 'gpt-6-astra',
+      contextWindow: 272000,
+      purpose: 'conversation',
+    });
+
+    const resp = await httpPostJson(`${route.relayBaseUrl}/responses`, { model: 'gpt-6-astra', input: [] }, { Authorization: 'Bearer sk-test' });
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers['x-dsh-codex-bili-routed'], '1');
+    assert.match(resp.raw, /response\.output_text\.delta/);
+    assert.equal(receivedByBili.length, 1);
+    assert.equal(receivedByBili[0].url, `/bili/http://127.0.0.1:${directPort}/v1/responses`);
+    assert.equal(receivedByBili[0].headers['x-bili-plugin'], 'dsh');
+    assert.equal(receivedByBili[0].headers['x-bili-plugin-conversation'], 'dsh-sess-99');
+    assert.equal(receivedByBili[0].headers['x-bili-plugin-model'], 'gpt-6-astra');
+    assert.equal(receivedByBili[0].headers['x-bili-plugin-context-window'], '272000');
+    assert.equal(receivedByBili[0].headers.authorization, 'Bearer sk-test');
+
+    // Shut down mock bili-proxy: relay degrades cleanly to direct upstream instead of failing.
+    await closeBili();
+    const fallback = await httpPostJson(`${route.relayBaseUrl}/responses`, { model: 'gpt-6-astra', input: [] }, { Authorization: 'Bearer sk-test' });
+    assert.equal(fallback.status, 200);
+    assert.deepEqual(fallback.json, { direct: true });
+    assert.equal(directReceived.length, 1);
+    assert.equal(directReceived[0].url, '/v1/responses');
+    assert.equal(bridge.status().stats.biliFallbacks, 1);
+  } finally {
+    await bridge.close();
+    await closeBili();
+    await closeDirect();
+  }
+});
+
+test('bridge guards loopback Host/Origin, rejects idle tool calls, and normalizes tool names/schemas/images', async () => {
+  const longName = `tool_${'x'.repeat(70)}`;
+  const executed = [];
+  const toolsService = {
+    schemas: () => [
+      {
+        name: longName,
+        description: 'Long name tool',
+        parameters: { $schema: 'http://json-schema.org/draft-07/schema#', type: undefined, properties: undefined },
+      },
+      { name: 'img_tool', description: 'Image tool', parameters: { type: 'object', properties: { url: { type: 'string' } } } },
+    ],
+    async execute(input) {
+      executed.push(input.name);
+      if (input.name === 'img_tool') {
+        return { results: [{ callId: input.callId, result: { content: [{ type: 'image', url: 'data:image/png;base64,QUJD' }] } }] };
+      }
+      return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: `ran:${input.name}` }] } }] };
+    },
+  };
+  const bridge = createBridge({ getTools: () => toolsService });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: toolsService.schemas(),
+      step: { agent: { id: 'agent_1' }, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+
+    const listed = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    const tools = listed.json.result.tools;
+    const longTool = tools.find(t => t.description === 'Long name tool');
+    assert.ok(longTool, 'long tool name must still be listed');
+    assert.ok(longTool.name.length <= 64, `tool name too long: ${longTool.name.length}`);
+    assert.deepEqual(longTool.inputSchema, { type: 'object', properties: {} }, '$schema stripped, properties normalized');
+
+    const ran = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: longTool.name, arguments: {} } });
+    assert.equal(ran.json.result.content[0].text, `ran:${longName}`);
+    assert.ok(executed.includes(longName), 'truncated MCP name must map back to the original DSH tool');
+
+    const img = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'img_tool', arguments: {} } });
+    assert.deepEqual(img.json.result.content, [{ type: 'image', data: 'QUJD', mimeType: 'image/png' }]);
+
+    // Idle resident bridge (no active DSH turn) must not execute tools.
+    bridge.unbindStep(route.token);
+    const idle = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'img_tool', arguments: {} } });
+    assert.equal(idle.json.result.isError, true);
+    assert.equal(idle.json.result.content[0].text, 'No active DSH turn for tool execution.');
+
+    const originBlocked = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 5, method: 'ping' }, { origin: 'https://evil.example' });
+    assert.equal(originBlocked.status, 403);
+    assert.equal(originBlocked.json.error, 'forbidden origin');
+    const hostBlocked = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 6, method: 'ping' }, { host: 'evil.example' });
+    assert.equal(hostBlocked.status, 403);
+    assert.equal(hostBlocked.json.error, 'forbidden host');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge bili-relay destroys the upstream response when the client cancels mid-stream', async () => {
+  let closeUpstream;
+  const upstreamClosed = new Promise(resolve => { closeUpstream = resolve; });
+  const biliServer = http.createServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('event: response.output_text.delta\ndata: {"delta":"hi"}\n\n');
+      res.on('close', () => closeUpstream());
+    });
+  });
+  await new Promise(r => biliServer.listen(0, '127.0.0.1', r));
+  const port = biliServer.address().port;
+  const bridge = createBridge({ discoverBiliOrigin: () => `http://127.0.0.1:${port}` });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: `http://127.0.0.1:${port}/v1`, useBili: true });
+    bridge.bindRoute(route.token, { sessionId: 'sess-cancel', model: 'gpt-6-astra', purpose: 'conversation' });
+
+    const cancelled = new Promise((resolve, reject) => {
+      const req = http.request(route.relayBaseUrl + '/responses', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      }, res => {
+        res.once('data', () => {
+          res.destroy(); // simulate the user cancelling a streamed reply
+          resolve();
+        });
+      });
+      req.on('error', reject);
+      req.end(JSON.stringify({ model: 'gpt-6-astra', input: [] }));
+    });
+    await cancelled;
+    let timer;
+    await Promise.race([
+      upstreamClosed,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('upstream response was not destroyed after client cancel')), 1000);
+      }),
+    ]).finally(() => clearTimeout(timer));
+  } finally {
+    await bridge.close();
+    biliServer.closeAllConnections?.();
+    await new Promise(r => biliServer.close(r));
+  }
+});

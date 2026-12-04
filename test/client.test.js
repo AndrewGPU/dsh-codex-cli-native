@@ -202,7 +202,7 @@ test('module metadata and ctx.apply registrations', () => {
   assert.equal(el.props.t, t);
 });
 
-test('ConfigPage validates, saves all 8 fields, and resets to defaults', async () => {
+test('ConfigPage validates, saves all 11 fields, and resets to defaults', async () => {
   const harness = createReactHarness();
   const mutations = [];
   let snapshot = {
@@ -216,6 +216,9 @@ test('ConfigPage validates, saves all 8 fields, and resets to defaults', async (
       imageDetail: 'auto',
       idleTimeoutSec: 600,
       toolUsageWaitMs: 1500,
+      mcpBridge: true,
+      billionContext: true,
+      billionContextOrigin: '',
     },
     revision: 7,
     writable: true,
@@ -247,6 +250,7 @@ test('ConfigPage validates, saves all 8 fields, and resets to defaults', async (
   const getInputs = () => harness.findAll(n => n.type === 'input');
   const getButtons = () => harness.findAll(n => n.type === 'button');
   const getBtn = label => getButtons().find(b => b.props.children[0] === label);
+  const getToggle = label => getButtons().filter(b => b.props.children[0] === label);
   const getSaveBtn = () => getButtons().find(b => b.props.children[0] === 'save' || b.props.children[0] === 'saving');
   const getResetBtn = () => getBtn('reset');
   const getStatuses = () => harness.findAll(n => n.type === 'p' && n.props.role === 'status');
@@ -293,15 +297,27 @@ test('ConfigPage validates, saves all 8 fields, and resets to defaults', async (
     assert.equal(getStatuses().at(-1).props.children[0], 'invalidToolUsageWait');
   }
 
-  // Valid trimmed paths + all 4 new fields + speedMode call form.mutate with set ops and expected revision.
+  // billionContextOrigin accepts blank/loopback origins but rejects remote or non-http(s) ones.
+  getInputs()[3].props.onChange({ target: { value: '1500' } });
+  for (const bad of ['http://example.com:18787', 'ftp://127.0.0.1:18787', 'http://127.0.0.2:18787']) {
+    getInputs()[4].props.onChange({ target: { value: bad } });
+    await getSaveBtn().props.onClick();
+    assert.equal(mutations.length, 0, `expected ${JSON.stringify(bad)} origin to be rejected`);
+    assert.equal(getStatuses().at(-1).props.children[0], 'invalidBillionContextOrigin');
+  }
+
+  // Valid trimmed paths + all choice fields + both toggles + loopback origin call form.mutate with set ops and expected revision.
   getInputs()[0].props.onChange({ target: { value: '  /opt/homebrew/bin/codex  ' } });
   getInputs()[1].props.onChange({ target: { value: '  /Users/alice/.codex-dsh  ' } });
   getBtn('speedFast').props.onClick();
   getBtn('verbosityHigh').props.onClick();
   getBtn('reasoningSummaryDetailed').props.onClick();
   getBtn('imageDetailOriginal').props.onClick();
+  getToggle('toggleOff')[0].props.onClick();
+  getToggle('toggleOff')[1].props.onClick();
   getInputs()[2].props.onChange({ target: { value: '300' } });
   getInputs()[3].props.onChange({ target: { value: '900' } });
+  getInputs()[4].props.onChange({ target: { value: '  http://127.0.0.1:19001/  ' } });
   await getSaveBtn().props.onClick();
 
   assert.equal(mutations.length, 1);
@@ -315,6 +331,9 @@ test('ConfigPage validates, saves all 8 fields, and resets to defaults', async (
       { op: 'set', path: ['imageDetail'], value: 'original' },
       { op: 'set', path: ['idleTimeoutSec'], value: 300 },
       { op: 'set', path: ['toolUsageWaitMs'], value: 900 },
+      { op: 'set', path: ['mcpBridge'], value: false },
+      { op: 'set', path: ['billionContext'], value: false },
+      { op: 'set', path: ['billionContextOrigin'], value: 'http://127.0.0.1:19001' },
     ],
     revision: 7,
   });
@@ -322,10 +341,13 @@ test('ConfigPage validates, saves all 8 fields, and resets to defaults', async (
   assert.equal(getBtn('verbosityHigh').props['aria-pressed'], true);
   assert.equal(getBtn('reasoningSummaryDetailed').props['aria-pressed'], true);
   assert.equal(getBtn('imageDetailOriginal').props['aria-pressed'], true);
+  assert.equal(getToggle('toggleOff')[0].props['aria-pressed'], true);
+  assert.equal(getToggle('toggleOff')[1].props['aria-pressed'], true);
   assert.equal(getInputs()[2].props.value, '300');
   assert.equal(getInputs()[3].props.value, '900');
+  assert.equal(getInputs()[4].props.value, 'http://127.0.0.1:19001');
 
-  // Reset calls form.mutate with unset ops for all 8 fields and resets local state to defaults.
+  // Reset calls form.mutate with unset ops for all 11 fields and resets local state to defaults.
   await getResetBtn().props.onClick();
   assert.equal(mutations.length, 2);
   assert.deepEqual(mutations[1], {
@@ -338,6 +360,9 @@ test('ConfigPage validates, saves all 8 fields, and resets to defaults', async (
       { op: 'unset', path: ['imageDetail'] },
       { op: 'unset', path: ['idleTimeoutSec'] },
       { op: 'unset', path: ['toolUsageWaitMs'] },
+      { op: 'unset', path: ['mcpBridge'] },
+      { op: 'unset', path: ['billionContext'] },
+      { op: 'unset', path: ['billionContextOrigin'] },
     ],
     revision: 8,
   });
@@ -345,10 +370,13 @@ test('ConfigPage validates, saves all 8 fields, and resets to defaults', async (
   assert.equal(getInputs()[1].props.value, '');
   assert.equal(getInputs()[2].props.value, '600');
   assert.equal(getInputs()[3].props.value, '1500');
+  assert.equal(getInputs()[4].props.value, '');
   assert.equal(getBtn('speedStandard').props['aria-pressed'], true);
   assert.equal(getBtn('verbosityDefault').props['aria-pressed'], true);
   assert.equal(getBtn('reasoningSummaryAuto').props['aria-pressed'], true);
   assert.equal(getBtn('imageDetailAuto').props['aria-pressed'], true);
+  assert.equal(getToggle('toggleOn')[0].props['aria-pressed'], true);
+  assert.equal(getToggle('toggleOn')[1].props['aria-pressed'], true);
   assert.equal(getSaveBtn().props.disabled, true);
   assert.equal(getResetBtn().props.disabled, true);
   assert.equal(getStatuses().at(-1).props.children[0], 'resetSuccess');

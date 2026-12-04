@@ -5,7 +5,8 @@
 ## 支持的能力
 
 - **对话与多模态**：文本流式输出、取消、图片与附件输入。
-- **完整 DSH 工具调用**：支持 DSH 工作区文件/终端工具、测试执行、子代理（subagents）以及 `agent-teams` 等其他 DSH 插件注册的工具，并在多步工具调用间复用活跃 Codex 线程。
+- **完整 DSH 工具调用与反向 MCP 桥接**：默认启用本地回环 Streamable HTTP MCP 桥（`dsh_tools`，仿 `dsh-agy-link`），将整个工具循环留在 Codex 单次 turn 内完成并通过 `notifications/tools/list_changed` 动态同步 `dsh-ops` 激活的工具，不再因步间宿主注入消息或工具集变更销毁线程；关闭 `mcpBridge` 时仍保留 `dynamicTools` 兼容路径，并在 `canResume` 中通过 `turn/steer` 容忍工具结果后的宿主注入消息。
+- **`billion-context` 统计与无损压缩中继**：默认自动发现本机运行中的 `billion-context`（`~/.local/state/billion-context/proxy-origin`），通过本地回环中继将 Codex CLI 的 Responses API 流量经 `bili-proxy` 转发并注入 `x-bili-plugin: dsh` / `x-bili-plugin-conversation` / 模型与窗口头（同时关闭 provider WebSocket 以保证完整历史压缩兼容）；代理未运行时自动降级直连。
 - **模型与控制项**：自动发现 CLI 模型目录与 `config.toml` 默认模型，支持推理档位（effort）与推理摘要、加速模式（`fast` / `priority`，含输入框闪电快捷按钮）、输出详略度、图片细节度、空闲超时，以及 `/codex-cli-status` 状态/额度检查与模型刷新。
 - **跨轮线程复用**：同一 DSH 会话复用同一个非 ephemeral Codex 线程，后续轮只发送新增消息而不重放整段历史；模型/推理档/速度档/详略度/推理摘要/系统提示/工具集/历史前缀发生变化，或线程已失效时，自动回退到新线程并重放完整历史。线程在闲置超时、被淘汰（超过 8 个）或适配器销毁时删除。
 
@@ -20,7 +21,10 @@
    - `reasoningSummary`：推理摘要模式（`auto` / `concise` / `detailed` / `none`）。
    - `imageDetail`：图片细节度（`auto` / `low` / `high` / `original`）。
    - `idleTimeoutSec`：空闲超时秒数（`30`–`3600` 整数，默认 `600`）。
-   - `toolUsageWaitMs`：工具调用步骤等待 Codex 用量回执的毫秒数（`300`–`1500` 整数，默认 `1500`，可下调回 `300`）。Codex 的用量通知可能晚于工具调用返回；等待越久越能把用量归属到正确的步骤，但最坏情况下工具调用会延迟该时长（默认 1.5 秒）。
+   - `toolUsageWaitMs`：工具调用步骤等待 Codex 用量回执的毫秒数（`300`–`1500` 整数，默认 `1500`，可下调回 `300`）。Codex 的用量通知可能晚于工具调用返回；等待越久越能把用量归属到正确的步骤，但最坏情况下工具调用会延迟该时长（默认 1.5 秒）。启用 `mcpBridge` 后整轮在 turn 内完成，不再逐拍等待。
+   - `mcpBridge`：是否启用反向 Streamable HTTP MCP 桥接整轮托管（默认 `true`），同时屏蔽用户 `config.toml` 中其他第三方 MCP 服务以避免冲突与额外进程开销。
+   - `billionContext`：是否自动经本机 `billion-context` 代理中继模型请求并注入 DSH 会话头（默认 `true`）。
+   - `billionContextOrigin`：可选手动指定 `billion-context` 代理地址（如 `http://127.0.0.1:18787`），留空自动发现；仅接受本机回环 `http://` / `https://` 源（`127.0.0.1`、`localhost`、`[::1]`），以防鉴权头外泄。
 3. 在对话中输入 `/codex-cli-status` 检查鉴权/Provider/额度并刷新模型列表，然后在模型选择器中选择 **Codex CLI Native**。
 
 ## 安全边界

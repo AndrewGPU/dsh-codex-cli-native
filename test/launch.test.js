@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { createOpen, nativeEnvironment } from '../src/launch.js';
+import { createOpen, inspectCodexHome, nativeEnvironment, parseCodexTomlSummary } from '../src/launch.js';
 
 const APP_CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
 
@@ -346,6 +346,98 @@ test('preferences, model_verbosity, modelContextWindow, experimentalApi, and per
       await assert.rejects(openAbort(ac.signal, { persistent: true }), { name: 'AbortError' });
       await assert.rejects(stat(abortSub.specs[0].cwd));
     }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('parseCodexTomlSummary, inspectCodexHome, and open() MCP/bili-relay argv overrides', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-mcp-'));
+  try {
+    const toml = [
+      'model_provider = "OpenAI"',
+      'model = "gpt-6-astra"',
+      '[model_providers.OpenAI]',
+      'base_url = "https://team.params.tech/v1"',
+      'wire_api = "responses"',
+      '[mcp_servers.bili]',
+      'command = "node"',
+      '[mcp_servers.node_repl]',
+      'command = "node_repl"',
+      '[mcp_servers.node_repl.env]',
+      'FOO = "1"',
+    ].join('\n');
+    await writeFile(join(root, 'config.toml'), toml);
+    await writeFile(join(root, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'sk-test' }));
+
+    const parsed = parseCodexTomlSummary(toml);
+    assert.equal(parsed.modelProvider, 'OpenAI');
+    assert.equal(parsed.providers.OpenAI.baseUrl, 'https://team.params.tech/v1');
+    assert.deepEqual(parsed.mcpServers.sort(), ['bili', 'node_repl']);
+
+    const info = await inspectCodexHome(root);
+    assert.deepEqual(info.upstream, { kind: 'provider', provider: 'OpenAI', baseUrl: 'https://team.params.tech/v1' });
+    assert.equal(info.hasApiKey, true);
+
+    const sub = mockSubprocess({ config: { model_provider: 'OpenAI', model: 'gpt-6-astra', web_search: 'disabled' } });
+    const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const client = await open(undefined, {
+      experimentalApi: true,
+      mcpBridgeUrl: 'http://127.0.0.1:54321/mcp/tok123',
+      biliRelayUrl: 'http://127.0.0.1:54321/bili-relay/tok123',
+      upstream: info.upstream,
+      disableMcpServers: info.mcpServers,
+    });
+    const argv = sub.specs[0].argv;
+    assert.ok(argv.includes('mcp_servers.dsh_tools.url="http://127.0.0.1:54321/mcp/tok123"'));
+    assert.ok(argv.includes('mcp_servers.dsh_tools.enabled=true'));
+    assert.ok(argv.includes('features.mcp_tool_list_changed=true'));
+    assert.ok(argv.includes('features.non_prefixed_mcp_tool_names=true'));
+    assert.ok(argv.includes('mcp_servers.bili.enabled=false'));
+    assert.ok(argv.includes('mcp_servers.node_repl.enabled=false'));
+    assert.ok(argv.includes('model_providers.OpenAI.base_url="http://127.0.0.1:54321/bili-relay/tok123"'));
+    assert.ok(argv.includes('model_providers.OpenAI.supports_websockets=false'));
+    assert.equal(sub.specs[0].env.NO_PROXY, '127.0.0.1,localhost,::1');
+    await client.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('parseCodexTomlSummary tolerates trailing comments on table headers and inspectCodexHome caches by mtime/size', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-cache-'));
+  try {
+    const toml = [
+      'model_provider = "OpenAI"',
+      '[model_providers.OpenAI] # team endpoint',
+      'base_url = "https://a.example/v1"',
+      '[mcp_servers.notes] # inline',
+    ].join('\n');
+    const parsed = parseCodexTomlSummary(toml);
+    assert.equal(parsed.providers.OpenAI.baseUrl, 'https://a.example/v1');
+    assert.deepEqual(parsed.mcpServers, ['notes']);
+
+    const configPath = join(root, 'config.toml');
+    await writeFile(configPath, toml);
+    await writeFile(join(root, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'sk-test' }));
+    const fixed = new Date('2024-01-01T00:00:00Z');
+    await utimes(configPath, fixed, fixed);
+    const first = await inspectCodexHome(root);
+    assert.equal(first.upstream.baseUrl, 'https://a.example/v1');
+    assert.equal(first.hasApiKey, true);
+
+    // Same size and mtime: the cached summary is reused instead of re-reading the file.
+    await writeFile(configPath, toml.replace('https://a.example/v1', 'https://b.example/v1'));
+    await utimes(configPath, fixed, fixed);
+    const cached = await inspectCodexHome(root);
+    assert.equal(cached.upstream.baseUrl, 'https://a.example/v1');
+
+    // A new mtime invalidates the cache.
+    const bumped = new Date(fixed.getTime() + 5000);
+    await utimes(configPath, bumped, bumped);
+    const fresh = await inspectCodexHome(root);
+    assert.equal(fresh.upstream.baseUrl, 'https://b.example/v1');
+    assert.deepEqual(fresh.mcpServers, ['notes']);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

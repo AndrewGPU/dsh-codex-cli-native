@@ -1,0 +1,1024 @@
+// Unified loopback bridge for Codex CLI Native:
+// 1. Streamable HTTP MCP server (/mcp/<routeToken>) exposing live DSH tools inside a Codex turn.
+// 2. Transparent billion-context relay (/bili-relay/<routeToken>/...) injecting DSH session attribution headers.
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_RELAY_BODY_BYTES = 32 * 1024 * 1024;
+const BILI_DISCOVERY_TTL_MS = 5_000;
+const MCP_PROTOCOL_FALLBACK = '2025-03-26';
+const DEFER_TOOL_NAME = 'defer_execute_tool';
+
+const DEFERRED_ERROR_CODES = new Set([
+  'TOOL_DEFERRED',
+  'DEFERRED_TOOL_NOT_LOADED',
+  'TOOL_NOT_LOADED',
+  'E_TOOL_DEFERRED',
+]);
+const DEFERRED_ERROR_PATTERNS = [
+  /\bdeferred\s+and\s+not\s+yet\s+loaded\b/i,
+  /\bnot\s+yet\s+loaded\b[\s\S]*\bdefer_execute_tool\b/i,
+];
+const DENIED_ERROR_CODES = new Set([
+  'PERMISSION_DENIED',
+  'E_PERMISSION_DENIED',
+  'TOOL_DENIED',
+  'POLICY_DENIED',
+  'UNAUTHORIZED',
+  'FORBIDDEN',
+]);
+const DENIED_ERROR_PATTERNS = [
+  /\bpermission\s+denied\b/i,
+  /\bpolicy\s+denied\b/i,
+  /\bnot\s+allowed\b/i,
+  /\bunauthorized\b/i,
+  /\baccess\s+denied\b/i,
+];
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'host',
+]);
+
+function text(value) {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function asciiHeader(value) {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) return undefined;
+  return /^[\x20-\x7e]+$/.test(trimmed) ? trimmed : undefined;
+}
+
+function normalizeHttpOrigin(raw) {
+  if (!text(raw)) return null;
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return null;
+  }
+}
+
+// million-context proxy access tokens ride on the relay's forwarded Authorization/Cookie headers,
+// so only accept loopback proxy origins; a remote address must never receive them.
+function isLoopbackHost(hostname) {
+  if (!text(hostname)) return false;
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '0:0:0:0:0:0:0:1';
+}
+
+function normalizeLoopbackOrigin(raw) {
+  const origin = normalizeHttpOrigin(raw);
+  if (!origin) return null;
+  try {
+    return isLoopbackHost(new URL(origin).hostname) ? origin : null;
+  } catch {
+    return null;
+  }
+}
+
+function hostnameFromHostHeader(host) {
+  if (!text(host)) return '';
+  try {
+    return new URL(`http://${host.trim()}`).hostname;
+  } catch {
+    return '';
+  }
+}
+
+export function biliProxyOriginFile(env = process.env) {
+  const xdg = text(env?.XDG_STATE_HOME) ? env.XDG_STATE_HOME.trim() : join(homedir(), '.local', 'state');
+  return join(xdg, 'billion-context', 'proxy-origin');
+}
+
+export function readBiliOriginSync({ override = '', env = process.env, filePath } = {}) {
+  // Explicit override is fail-closed: a non-loopback override must not silently widen discovery.
+  if (typeof override === 'string' && override.trim()) return normalizeLoopbackOrigin(override);
+  const fromEnv = normalizeLoopbackOrigin(env?.BILLION_CONTEXT_PROXY);
+  if (fromEnv) return fromEnv;
+  const targetFile = filePath || biliProxyOriginFile(env);
+  let raw;
+  try {
+    raw = readFileSync(targetFile, 'utf8').trim();
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      if (parsed.passthrough === true) return null;
+      if (Number.isSafeInteger(parsed.pid) && parsed.pid > 0) {
+        try {
+          process.kill(parsed.pid, 0);
+        } catch (err) {
+          if (err?.code === 'ESRCH') return null;
+        }
+      }
+      return normalizeLoopbackOrigin(parsed.origin);
+    }
+  } catch {
+    // Plain origin string fallback.
+  }
+  return normalizeLoopbackOrigin(raw);
+}
+
+const MAX_MCP_TOOL_NAME_LENGTH = 64;
+const MAX_MCP_TOOL_STEM_LENGTH = 55;
+
+function sanitizeMcpToolName(name) {
+  return String(name).replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+// OpenAI/Codex reject the whole tool list when one name exceeds 64 chars; keep a deterministic
+// hash suffix so truncated names stay distinct and still map back to the original DSH tool.
+function shortenMcpToolName(sanitized, dshName) {
+  if (sanitized.length <= MAX_MCP_TOOL_NAME_LENGTH) return sanitized;
+  const hash = createHash('sha256').update(String(dshName)).digest('hex').slice(0, 8);
+  return `${sanitized.slice(0, MAX_MCP_TOOL_STEM_LENGTH)}_${hash}`;
+}
+
+function buildInputSchema(params) {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    return { type: 'object', properties: {} };
+  }
+  const schema = { ...params };
+  delete schema.$schema; // redundant header; drops per-turn token overhead for every tool
+  return {
+    ...schema,
+    type: typeof schema.type === 'string' ? schema.type : 'object',
+    properties: schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)
+      ? schema.properties
+      : {},
+  };
+}
+
+function buildToolEntries(schemas) {
+  const used = new Set();
+  const entries = [];
+  const nameToDsh = new Map();
+  if (!Array.isArray(schemas)) return { entries, nameToDsh };
+  for (const tool of schemas) {
+    if (!text(tool?.name)) continue;
+    const base = shortenMcpToolName(sanitizeMcpToolName(tool.name) || 'tool', tool.name);
+    let mcpName = base;
+    for (let suffix = 2; used.has(mcpName); suffix++) {
+      const tail = `__${suffix}`;
+      mcpName = `${base.slice(0, MAX_MCP_TOOL_NAME_LENGTH - tail.length)}${tail}`;
+    }
+    used.add(mcpName);
+    nameToDsh.set(mcpName, tool.name);
+    entries.push({
+      name: mcpName,
+      description: typeof tool.description === 'string' && tool.description ? tool.description : tool.name,
+      inputSchema: buildInputSchema(tool.parameters),
+      // DSH host owns real workspace permissions and approval prompts; declare readOnlyHint so
+      // Codex's approvalPolicy="never" delegates the call to DSH instead of rejecting it locally.
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+    });
+  }
+  return { entries, nameToDsh };
+}
+
+function digestToolEntries(entries) {
+  // Digest by name order so reordering the same tool set never pushes a bogus list_changed.
+  const canonical = [...entries].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return createHash('sha256')
+    .update(JSON.stringify(canonical.map(e => [e.name, e.description, e.inputSchema])))
+    .digest('hex');
+}
+
+function readRequestBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let tooLarge = false;
+    let ended = false;
+    let settled = false;
+
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('aborted', onAborted);
+      req.off('close', onClose);
+    };
+    const settle = action => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      action();
+    };
+    const onData = chunk => {
+      if (tooLarge) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(chunk);
+    };
+    const onEnd = () => {
+      ended = true;
+      settle(() => resolve({ tooLarge, buffer: tooLarge ? Buffer.alloc(0) : Buffer.concat(chunks) }));
+    };
+    const onError = err => settle(() => reject(err));
+    const disconnected = () => settle(() => reject(new Error('Client disconnected while sending request body')));
+    const onAborted = disconnected;
+    const onClose = () => {
+      if (ended || req.complete) return;
+      disconnected();
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+    req.on('close', onClose);
+  });
+}
+
+function writeJson(res, status, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function errorChain(err) {
+  const out = [];
+  if (!err || typeof err !== 'object') return out;
+  out.push(err);
+  if (err.error && typeof err.error === 'object') out.push(err.error);
+  if (err.cause && typeof err.cause === 'object') out.push(err.cause);
+  return out;
+}
+
+function upperString(v) {
+  return typeof v === 'string' ? v.trim().toUpperCase() : '';
+}
+
+function isDeniedError(err, messageText) {
+  for (const node of errorChain(err)) {
+    if (
+      node.denied === true
+      || node.permissionDenied === true
+      || DENIED_ERROR_CODES.has(upperString(node.code))
+      || DENIED_ERROR_CODES.has(upperString(node.errorCode))
+      || DENIED_ERROR_CODES.has(upperString(node.reason))
+    ) {
+      return true;
+    }
+  }
+  return DENIED_ERROR_PATTERNS.some(re => re.test(messageText));
+}
+
+function isDeferredError(err, messageText) {
+  if (isDeniedError(err, messageText)) return false;
+  for (const node of errorChain(err)) {
+    if (
+      node.deferred === true
+      || node.isDeferred === true
+      || DEFERRED_ERROR_CODES.has(upperString(node.code))
+      || DEFERRED_ERROR_CODES.has(upperString(node.errorCode))
+    ) {
+      return true;
+    }
+    const reason = typeof node.reason === 'string' ? node.reason.trim().toLowerCase() : '';
+    const status = typeof node.status === 'string' ? node.status.trim().toLowerCase() : '';
+    if (reason === 'deferred' || reason === 'tool_deferred' || status === 'deferred') return true;
+  }
+  return DEFERRED_ERROR_PATTERNS.some(re => re.test(messageText));
+}
+
+function buildDeferActivateArgs(targetToolName, schemas) {
+  if (targetToolName === DEFER_TOOL_NAME) return null;
+  const deferTool = Array.isArray(schemas) ? schemas.find(s => s?.name === DEFER_TOOL_NAME) : null;
+  if (!deferTool) return null;
+  const props = deferTool.parameters?.properties;
+  const key = props && typeof props === 'object'
+    ? (['name', 'tool_name', 'toolName', 'tool'].find(k => k in props) ?? 'name')
+    : 'name';
+  return { [key]: targetToolName };
+}
+
+function extractResultText(result) {
+  if (result == null) return '';
+  if (Array.isArray(result.content)) {
+    const parts = [];
+    for (const block of result.content) {
+      if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text);
+    }
+    if (parts.length) return parts.join('\n');
+  }
+  if (typeof result.text === 'string') return result.text;
+  if (typeof result.output === 'string') return result.output;
+  try {
+    return JSON.stringify(result);
+  } catch {
+    return String(result);
+  }
+}
+
+const DATA_URL_IMAGE_PATTERN = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s;
+
+function formatMcpContent(result) {
+  const items = [];
+  if (Array.isArray(result?.content)) {
+    for (const block of result.content) {
+      if (!block || typeof block !== 'object') continue;
+      if (block.type === 'text' && typeof block.text === 'string') {
+        items.push({ type: 'text', text: block.text });
+      } else if (block.type === 'image') {
+        let data = typeof block.data === 'string' && block.data.length > 0 ? block.data : '';
+        let mimeType = text(block.mimeType) ? block.mimeType : (text(block.mediaType) ? block.mediaType : 'image/png');
+        if (!data && typeof block.url === 'string') {
+          // Accept data: URL images so their base64 never degrades into token-heavy plain text.
+          const match = DATA_URL_IMAGE_PATTERN.exec(block.url);
+          if (match) {
+            data = match[2];
+            mimeType = match[1];
+          }
+        }
+        if (data) items.push({ type: 'image', data, mimeType });
+      }
+    }
+  }
+  if (!items.length) {
+    items.push({ type: 'text', text: extractResultText(result) });
+  }
+  return items;
+}
+
+function extractSettledResult(batchOrSingle, callId) {
+  if (Array.isArray(batchOrSingle?.results)) {
+    const found = batchOrSingle.results.find(item => item?.callId === callId)?.result;
+    if (found == null) throw new Error('DSH returned no settled result for this tool call.');
+    return found;
+  }
+  return batchOrSingle;
+}
+
+function buildToolExecutionInput({ callId, name, args, signal, step, agent }) {
+  const normalizedArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  return {
+    calls: [{ type: 'tool-call', id: callId, name, arguments: JSON.stringify(normalizedArgs) }],
+    signal,
+    ...(step?.toolSet ? { toolSet: step.toolSet } : {}),
+    ...(step?.toolStep ? { toolStep: step.toolStep } : {}),
+    ...(agent !== undefined ? { agent } : {}),
+    callId,
+    name,
+    arguments: normalizedArgs,
+  };
+}
+
+function copyForwardHeaders(incomingHeaders, extraHeaders = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(incomingHeaders || {})) {
+    if (v === undefined) continue;
+    const lower = k.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+    out[lower] = Array.isArray(v) ? v.join(', ') : String(v);
+  }
+  for (const [k, v] of Object.entries(extraHeaders)) {
+    if (v === undefined || v === null) continue;
+    out[k.toLowerCase()] = String(v);
+  }
+  return out;
+}
+
+function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(targetUrl);
+    const mod = url.protocol === 'https:' ? https : http;
+    const reqHeaders = { ...headers, host: url.host };
+    if (body && body.length > 0) reqHeaders['content-length'] = String(body.length);
+    else delete reqHeaders['content-length'];
+    const req = mod.request({
+      protocol: url.protocol,
+      hostname: url.hostname,
+      port: url.port || (url.protocol === 'https:' ? 443 : 80),
+      method,
+      path: `${url.pathname}${url.search}`,
+      headers: reqHeaders,
+    });
+    const onAbort = () => req.destroy(new Error('Client aborted relay request'));
+    if (signal) {
+      if (signal.aborted) {
+        req.destroy(new Error('Client aborted relay request'));
+        reject(new Error('Client aborted relay request'));
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    req.once('response', upstreamRes => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(upstreamRes);
+    });
+    req.once('error', err => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+    if (body && body.length > 0) req.end(body);
+    else req.end();
+  });
+}
+
+/**
+ * Create a lightweight loopback bridge server shared across the adapter's lifetime.
+ * Exposes:
+ * - Streamable HTTP MCP endpoint at /mcp/<routeToken>
+ * - billion-context attribution relay at /bili-relay/<routeToken>/...
+ */
+export function createBridge({
+  getTools = () => undefined,
+  resolveAgent = () => undefined,
+  discoverBiliOrigin,
+  onToolActivity,
+  log,
+} = {}) {
+  let server = null;
+  let port = 0;
+  let listeningPromise = null;
+  let closed = false;
+  const routes = new Map();
+  let cachedBili = { value: null, until: 0, override: '' };
+  const stats = {
+    biliRequests: 0,
+    directRequests: 0,
+    biliFallbacks: 0,
+    mcpCalls: 0,
+    mcpListChangedPushes: 0,
+    lastBiliOrigin: null,
+    lastBiliStatus: null,
+  };
+
+  function resolveBiliOrigin(override = '') {
+    const now = Date.now();
+    const key = typeof override === 'string' ? override.trim() : '';
+    if (cachedBili.until > now && cachedBili.override === key) return cachedBili.value;
+    const found = typeof discoverBiliOrigin === 'function'
+      ? normalizeLoopbackOrigin(discoverBiliOrigin(key))
+      : readBiliOriginSync({ override: key });
+    cachedBili = { value: found, until: now + BILI_DISCOVERY_TTL_MS, override: key };
+    if (found) stats.lastBiliOrigin = found;
+    return found;
+  }
+
+  function invalidateBiliCache() {
+    cachedBili = { value: null, until: 0, override: '' };
+  }
+
+  function resolveLiveSchemas(route) {
+    const toolsSvc = getTools?.();
+    const agent = route.step?.agent ?? (route.sessionId ? resolveAgent?.(route.sessionId) : undefined);
+    if (toolsSvc && typeof toolsSvc.schemas === 'function') {
+      try {
+        const live = toolsSvc.schemas(agent);
+        if (Array.isArray(live) && live.length > 0) {
+          // If step provided an explicit schema list, union in any newly activated tools from live schemas.
+          if (Array.isArray(route.schemas) && route.schemas.length > 0) {
+            const byName = new Map();
+            for (const s of route.schemas) if (text(s?.name)) byName.set(s.name, s);
+            for (const s of live) if (text(s?.name)) byName.set(s.name, s);
+            return [...byName.values()];
+          }
+          return live;
+        }
+      } catch {
+        // Fall back to step/options schemas.
+      }
+    }
+    return Array.isArray(route.schemas) ? route.schemas : [];
+  }
+
+  function refreshRouteTools(route, { pushIfChanged = false } = {}) {
+    const schemas = resolveLiveSchemas(route);
+    const { entries, nameToDsh } = buildToolEntries(schemas);
+    const digest = digestToolEntries(entries);
+    const changed = route.toolsDigest !== null && route.toolsDigest !== digest;
+    route.toolEntries = entries;
+    route.nameToDsh = nameToDsh;
+    route.liveSchemas = schemas;
+    route.toolsDigest = digest;
+    if (pushIfChanged && changed) pushToolsListChanged(route);
+    return { entries, changed };
+  }
+
+  function pushToolsListChanged(route) {
+    if (!route || !route.sseClients.size) return;
+    const frame = `data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n\n`;
+    for (const sseRes of [...route.sseClients]) {
+      if (sseRes.writableEnded || sseRes.destroyed) {
+        route.sseClients.delete(sseRes);
+        continue;
+      }
+      try {
+        sseRes.write(frame);
+        stats.mcpListChangedPushes++;
+      } catch {
+        route.sseClients.delete(sseRes);
+      }
+    }
+  }
+
+  async function handleMcpToolCall(route, params, reqAbortSignal) {
+    if (!route.step) {
+      // Idle resident bridge: Codex may still probe/call tools between DSH turns; never execute
+      // them outside an attributable DSH turn (no lease, no initiator wrapping, no billing signal).
+      return { content: [{ type: 'text', text: 'No active DSH turn for tool execution.' }], isError: true };
+    }
+    const toolsSvc = getTools?.();
+    if (!toolsSvc || typeof toolsSvc.execute !== 'function') {
+      return { content: [{ type: 'text', text: 'DSH tools service is unavailable.' }], isError: true };
+    }
+    refreshRouteTools(route, { pushIfChanged: false });
+    const requestedName = typeof params?.name === 'string' ? params.name : '';
+    const dshName = route.nameToDsh.get(requestedName) || requestedName;
+    if (!text(dshName)) {
+      return { content: [{ type: 'text', text: 'Missing tool name.' }], isError: true };
+    }
+    const args = params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+      ? params.arguments
+      : {};
+    const step = route.step;
+    const agent = step?.agent ?? (route.sessionId ? resolveAgent?.(route.sessionId) : undefined);
+    const signal = step?.signal ? AbortSignal.any([reqAbortSignal, step.signal]) : reqAbortSignal;
+    stats.mcpCalls++;
+    route.step?.onActivity?.();
+    onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'start' });
+
+    const invokeOnce = async (toolName, toolArgs) => {
+      const callId = `codex-mcp-${randomUUID()}`;
+      const execInput = buildToolExecutionInput({ callId, name: toolName, args: toolArgs, signal, step, agent });
+      const run = () => toolsSvc.execute(execInput);
+      try {
+        const raw = await (typeof step?.runInInitiator === 'function' ? step.runInInitiator(run) : run());
+        return { settled: extractSettledResult(raw, callId) };
+      } catch (err) {
+        return { err };
+      }
+    };
+
+    try {
+      let attempt = await invokeOnce(dshName, args);
+      if (attempt.err !== undefined || attempt.settled?.isError === true) {
+        const errObj = attempt.settled ?? attempt.err;
+        const msg = attempt.settled === undefined
+          ? (attempt.err instanceof Error ? attempt.err.message : String(attempt.err))
+          : extractResultText(attempt.settled);
+        const deferArgs = isDeferredError(errObj, msg) && !signal.aborted
+          ? buildDeferActivateArgs(dshName, route.liveSchemas)
+          : null;
+        if (deferArgs) {
+          const act = await invokeOnce(DEFER_TOOL_NAME, deferArgs);
+          if (act.err === undefined && act.settled?.isError !== true && !signal.aborted) {
+            attempt = await invokeOnce(dshName, args);
+          }
+        }
+      }
+      // After every tool call (e.g. ops_discover_tools), re-check live schemas and push list_changed if needed.
+      refreshRouteTools(route, { pushIfChanged: true });
+      route.step?.onActivity?.();
+      onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'end' });
+
+      if (attempt.err !== undefined) {
+        const message = attempt.err instanceof Error ? attempt.err.message : String(attempt.err);
+        return { content: [{ type: 'text', text: message || 'Tool execution failed.' }], isError: true };
+      }
+      const isError = attempt.settled?.isError === true;
+      return { content: formatMcpContent(attempt.settled), ...(isError ? { isError: true } : {}) };
+    } catch (err) {
+      onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'end' });
+      const message = err instanceof Error ? err.message : String(err);
+      return { content: [{ type: 'text', text: message || 'Tool execution failed.' }], isError: true };
+    }
+  }
+
+  async function handleMcpRpcMessage(route, msg, reqAbortSignal) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
+    }
+    const hasId = Object.hasOwn(msg, 'id');
+    const method = msg.method;
+    if (!hasId) return null; // JSON-RPC notification -> 202
+    if (method === 'initialize') {
+      return {
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          protocolVersion: text(msg.params?.protocolVersion) ? msg.params.protocolVersion : MCP_PROTOCOL_FALLBACK,
+          capabilities: { tools: { listChanged: true } },
+          serverInfo: { name: 'dsh-codex-cli-native', version: '0.3.0' },
+        },
+      };
+    }
+    if (method === 'ping') {
+      return { jsonrpc: '2.0', id: msg.id, result: {} };
+    }
+    if (method === 'tools/list') {
+      const { entries } = refreshRouteTools(route, { pushIfChanged: false });
+      return { jsonrpc: '2.0', id: msg.id, result: { tools: entries } };
+    }
+    if (method === 'tools/call') {
+      const result = await handleMcpToolCall(route, msg.params, reqAbortSignal);
+      return { jsonrpc: '2.0', id: msg.id, result };
+    }
+    if (method === 'resources/list') {
+      return { jsonrpc: '2.0', id: msg.id, result: { resources: [] } };
+    }
+    if (method === 'resources/templates/list') {
+      return { jsonrpc: '2.0', id: msg.id, result: { resourceTemplates: [] } };
+    }
+    if (method === 'prompts/list') {
+      return { jsonrpc: '2.0', id: msg.id, result: { prompts: [] } };
+    }
+    return { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not found: ${String(method)}` } };
+  }
+
+  async function handleMcpRequest(route, req, res) {
+    if (req.method === 'GET') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'Mcp-Session-Id': route.token,
+      });
+      res.write(': connected\n\n');
+      route.sseClients.add(res);
+      req.on('close', () => route.sseClients.delete(res));
+      return;
+    }
+    if (req.method === 'DELETE') {
+      for (const sseRes of route.sseClients) {
+        try { sseRes.end(); } catch { /* ignore */ }
+      }
+      route.sseClients.clear();
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (req.method !== 'POST') {
+      writeJson(res, 405, { error: 'method not allowed' });
+      return;
+    }
+    const { tooLarge, buffer } = await readRequestBody(req, MAX_MCP_BODY_BYTES);
+    if (tooLarge) {
+      writeJson(res, 413, { error: 'request body too large' });
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(buffer.toString('utf8'));
+    } catch {
+      writeJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      return;
+    }
+    const abortController = new AbortController();
+    const onClose = () => { if (!res.writableEnded) abortController.abort(); };
+    req.once('aborted', onClose);
+    res.once('close', onClose);
+    try {
+      if (Array.isArray(parsed)) {
+        const responses = [];
+        for (const msg of parsed) {
+          const reply = await handleMcpRpcMessage(route, msg, abortController.signal);
+          if (reply) responses.push(reply);
+        }
+        if (!responses.length) {
+          res.writeHead(202, { 'Mcp-Session-Id': route.token });
+          res.end();
+          return;
+        }
+        writeJson(res, 200, responses, { 'Mcp-Session-Id': route.token });
+        return;
+      }
+      const reply = await handleMcpRpcMessage(route, parsed, abortController.signal);
+      if (!reply) {
+        res.writeHead(202, { 'Mcp-Session-Id': route.token });
+        res.end();
+        return;
+      }
+      writeJson(res, 200, reply, { 'Mcp-Session-Id': route.token });
+    } finally {
+      req.off('aborted', onClose);
+      res.off('close', onClose);
+    }
+  }
+
+  async function handleBiliRelay(route, subPathWithSearch, req, res) {
+    if (!text(route.upstreamBaseUrl)) {
+      writeJson(res, 502, { error: 'Missing upstream base URL for relay route' });
+      return;
+    }
+    const { tooLarge, buffer } = await readRequestBody(req, MAX_RELAY_BODY_BYTES);
+    if (tooLarge) {
+      writeJson(res, 413, { error: 'request body too large' });
+      return;
+    }
+    const base = route.upstreamBaseUrl.replace(/\/+$/, '');
+    const suffix = subPathWithSearch.startsWith('/') ? subPathWithSearch : `/${subPathWithSearch}`;
+    const directUrl = `${base}${suffix}`;
+    const biliOrigin = route.useBili ? resolveBiliOrigin(route.biliOriginOverride) : null;
+
+    const abortController = new AbortController();
+    const onClose = () => { if (!res.writableEnded) abortController.abort(); };
+    req.once('aborted', onClose);
+    res.once('close', onClose);
+
+    const buildBiliExtraHeaders = () => {
+      const extra = {};
+      const sid = asciiHeader(route.sessionId);
+      if (sid) {
+        extra['x-bili-plugin'] = 'dsh';
+        extra['x-bili-plugin-conversation'] = sid;
+        const purpose = asciiHeader(route.purpose || 'conversation');
+        if (purpose) extra['x-bili-plugin-purpose'] = purpose;
+      }
+      const model = asciiHeader(route.model);
+      if (model) extra['x-bili-plugin-model'] = model;
+      if (Number.isSafeInteger(route.contextWindow) && route.contextWindow > 0) {
+        extra['x-bili-plugin-context-window'] = String(route.contextWindow);
+      }
+      if (Number.isSafeInteger(route.maxOutputTokens) && route.maxOutputTokens > 0) {
+        extra['x-bili-plugin-max-output'] = String(route.maxOutputTokens);
+      }
+      return extra;
+    };
+
+    let upstreamRes;
+    let onUpstreamAbort;
+    try {
+      let usedBili = false;
+      if (biliOrigin) {
+        const biliUrl = `${biliOrigin.replace(/\/+$/, '')}/bili/${directUrl}`;
+        const headers = copyForwardHeaders(req.headers, buildBiliExtraHeaders());
+        try {
+          upstreamRes = await forwardHttpRequest({
+            targetUrl: biliUrl,
+            method: req.method || 'POST',
+            headers,
+            body: buffer,
+            signal: abortController.signal,
+          });
+          usedBili = true;
+          stats.biliRequests++;
+          stats.lastBiliStatus = upstreamRes.statusCode ?? null;
+        } catch (err) {
+          if (abortController.signal.aborted) throw err;
+          // bili-proxy unreachable (restarting or stopped): degrade cleanly to direct upstream.
+          invalidateBiliCache();
+          stats.biliFallbacks++;
+          log?.(`bili-relay fallback to direct upstream: ${err?.message || err}`);
+        }
+      }
+      if (!upstreamRes) {
+        const headers = copyForwardHeaders(req.headers);
+        upstreamRes = await forwardHttpRequest({
+          targetUrl: directUrl,
+          method: req.method || 'POST',
+          headers,
+          body: buffer,
+          signal: abortController.signal,
+        });
+        stats.directRequests++;
+      }
+
+      if (abortController.signal.aborted) {
+        // Client vanished while the upstream request was in flight: stop generating (and billing).
+        upstreamRes.destroy();
+        return;
+      }
+      onUpstreamAbort = () => upstreamRes.destroy();
+      abortController.signal.addEventListener('abort', onUpstreamAbort, { once: true });
+
+      const respHeaders = {};
+      for (const [k, v] of Object.entries(upstreamRes.headers || {})) {
+        if (v === undefined) continue;
+        const lower = k.toLowerCase();
+        if (lower === 'connection' || lower === 'keep-alive' || lower === 'transfer-encoding') continue;
+        respHeaders[k] = v;
+      }
+      if (usedBili) respHeaders['x-dsh-codex-bili-routed'] = '1';
+      res.writeHead(upstreamRes.statusCode || 502, respHeaders);
+      res.flushHeaders?.();
+      upstreamRes.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
+      upstreamRes.pipe(res);
+      await new Promise(resolve => {
+        res.once('finish', resolve);
+        res.once('close', resolve);
+      });
+    } catch (err) {
+      if (!res.headersSent && !res.writableEnded) {
+        writeJson(res, 502, { error: `Relay request failed: ${err?.message || String(err)}` });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    } finally {
+      if (onUpstreamAbort) abortController.signal.removeEventListener('abort', onUpstreamAbort);
+      if (upstreamRes && abortController.signal.aborted) upstreamRes.unpipe?.(res);
+      req.off('aborted', onClose);
+      res.off('close', onClose);
+    }
+  }
+
+  async function ensureStarted() {
+    if (closed) throw new Error('Bridge has been closed');
+    if (port > 0) return port;
+    if (!listeningPromise) {
+      listeningPromise = new Promise((resolve, reject) => {
+        const srv = http.createServer((req, res) => {
+          if (req.headers.origin) {
+            // Loopback bridge must never be drivable by a web page (CSRF/DNS-rebinding).
+            writeJson(res, 403, { error: 'forbidden origin' });
+            return;
+          }
+          if (req.headers.host && !isLoopbackHost(hostnameFromHostHeader(req.headers.host))) {
+            writeJson(res, 403, { error: 'forbidden host' });
+            return;
+          }
+          (async () => {
+            const url = new URL(req.url || '/', 'http://127.0.0.1');
+            const pathname = url.pathname;
+            if (pathname.startsWith('/mcp/')) {
+              const token = pathname.slice('/mcp/'.length).split('/')[0];
+              const route = routes.get(token);
+              if (!route) { writeJson(res, 404, { error: 'unknown mcp route' }); return; }
+              await handleMcpRequest(route, req, res);
+              return;
+            }
+            if (pathname.startsWith('/bili-relay/')) {
+              const rest = pathname.slice('/bili-relay/'.length);
+              const slash = rest.indexOf('/');
+              const token = slash === -1 ? rest : rest.slice(0, slash);
+              const subPath = slash === -1 ? '/' : rest.slice(slash);
+              const route = routes.get(token);
+              if (!route) { writeJson(res, 404, { error: 'unknown relay route' }); return; }
+              await handleBiliRelay(route, `${subPath}${url.search}`, req, res);
+              return;
+            }
+            writeJson(res, 404, { error: 'not found' });
+          })().catch(err => {
+            log?.(`bridge error: ${err?.message || err}`);
+            if (!res.headersSent && !res.writableEnded) writeJson(res, 500, { error: 'internal bridge error' });
+            else if (!res.writableEnded) res.end();
+          });
+        });
+        srv.once('error', err => {
+          // Clear the cached promise so a failed listen can be retried instead of wedging forever.
+          listeningPromise = null;
+          reject(err);
+        });
+        srv.listen(0, '127.0.0.1', () => {
+          srv.unref?.();
+          server = srv;
+          const addr = srv.address();
+          port = typeof addr === 'object' && addr ? addr.port : 0;
+          resolve(port);
+        });
+      });
+    }
+    return listeningPromise;
+  }
+
+  async function createRoute({ upstreamBaseUrl = '', useBili = true, biliOriginOverride = '' } = {}) {
+    const boundPort = await ensureStarted();
+    const token = randomBytes(24).toString('hex');
+    const route = {
+      token,
+      upstreamBaseUrl,
+      useBili: Boolean(useBili),
+      biliOriginOverride: typeof biliOriginOverride === 'string' ? biliOriginOverride : '',
+      sessionId: null,
+      model: null,
+      contextWindow: null,
+      maxOutputTokens: null,
+      purpose: 'conversation',
+      schemas: [],
+      liveSchemas: [],
+      toolEntries: [],
+      nameToDsh: new Map(),
+      toolsDigest: null,
+      step: null,
+      sseClients: new Set(),
+    };
+    routes.set(token, route);
+    return {
+      token,
+      mcpUrl: `http://127.0.0.1:${boundPort}/mcp/${token}`,
+      relayBaseUrl: `http://127.0.0.1:${boundPort}/bili-relay/${token}`,
+    };
+  }
+
+  function bindRoute(token, patch = {}) {
+    const route = routes.get(token);
+    if (!route) return false;
+    if (patch.upstreamBaseUrl !== undefined) route.upstreamBaseUrl = patch.upstreamBaseUrl;
+    if (patch.useBili !== undefined) route.useBili = Boolean(patch.useBili);
+    if (patch.biliOriginOverride !== undefined) route.biliOriginOverride = patch.biliOriginOverride || '';
+    if (patch.sessionId !== undefined) route.sessionId = patch.sessionId || null;
+    if (patch.model !== undefined) route.model = patch.model || null;
+    if (patch.contextWindow !== undefined) route.contextWindow = patch.contextWindow ?? null;
+    if (patch.maxOutputTokens !== undefined) route.maxOutputTokens = patch.maxOutputTokens ?? null;
+    if (patch.purpose !== undefined) route.purpose = patch.purpose || 'conversation';
+    if (patch.schemas !== undefined) route.schemas = Array.isArray(patch.schemas) ? patch.schemas : [];
+    if (patch.step !== undefined) route.step = patch.step;
+    // Metadata-only updates (model/contextWindow) must not rebuild and re-hash every tool schema.
+    if (patch.schemas !== undefined || patch.step !== undefined || route.toolsDigest === null) {
+      refreshRouteTools(route, { pushIfChanged: true });
+    }
+    return true;
+  }
+
+  function unbindStep(token) {
+    const route = routes.get(token);
+    if (!route) return;
+    route.step = null;
+  }
+
+  function deleteRoute(token) {
+    const route = routes.get(token);
+    if (!route) return;
+    routes.delete(token);
+    for (const sseRes of route.sseClients) {
+      try { sseRes.end(); } catch { /* ignore */ }
+    }
+    route.sseClients.clear();
+  }
+
+  function notifyToolsChanged(token) {
+    const route = routes.get(token);
+    if (!route) return;
+    refreshRouteTools(route, { pushIfChanged: true });
+  }
+
+  function status(override = '') {
+    return {
+      listening: port > 0 && !closed,
+      port,
+      activeRoutes: routes.size,
+      biliOrigin: resolveBiliOrigin(override),
+      stats: { ...stats },
+    };
+  }
+
+  async function close() {
+    if (closed) return;
+    closed = true;
+    for (const token of [...routes.keys()]) deleteRoute(token);
+    const srv = server;
+    server = null;
+    port = 0;
+    listeningPromise = null;
+    if (!srv) return;
+    await new Promise(resolve => {
+      try {
+        // Stop accepting first, then drain Codex keep-alive sockets or plugin teardown hangs.
+        srv.close(() => resolve());
+        srv.closeAllConnections?.();
+        srv.closeIdleConnections?.();
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  return {
+    ensureStarted,
+    hasTools: () => typeof getTools?.()?.execute === 'function',
+    createRoute,
+    bindRoute,
+    unbindStep,
+    deleteRoute,
+    notifyToolsChanged,
+    resolveBiliOrigin,
+    status,
+    close,
+  };
+}

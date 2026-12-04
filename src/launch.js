@@ -1,4 +1,4 @@
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { codedError, connectCodex } from './rpc.js';
@@ -49,6 +49,148 @@ function readSetting(value) {
 function readEnumSetting(value, allowed, fallback) {
   const str = readSetting(value);
   return allowed.includes(str) ? str : fallback;
+}
+
+function readBoolSetting(value, fallback) {
+  const raw = readRawSetting(value);
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase();
+    if (lower === 'true' || lower === '1') return true;
+    if (lower === 'false' || lower === '0') return false;
+  }
+  return fallback;
+}
+
+function tomlKeySegment(name) {
+  return /^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name);
+}
+
+function unquoteTomlString(raw) {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try { return JSON.parse(trimmed); } catch { return trimmed.slice(1, -1); }
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+export function parseCodexTomlSummary(content) {
+  const summary = {
+    modelProvider: null,
+    openaiBaseUrl: null,
+    chatgptBaseUrl: null,
+    providers: {},
+    mcpServers: [],
+  };
+  if (typeof content !== 'string' || !content) return summary;
+  let table = '';
+  let curProvider = null;
+  const mcpSet = new Set();
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const tableMatch = /^\[([^\]]+)\](?:\s*#.*)?$/.exec(line);
+    if (tableMatch) {
+      table = tableMatch[1].trim();
+      curProvider = null;
+      if (table.startsWith('model_providers.')) {
+        const rest = table.slice('model_providers.'.length).trim();
+        const segMatch = /^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))$/.exec(rest);
+        if (segMatch) {
+          curProvider = segMatch[1] ?? segMatch[2] ?? segMatch[3];
+          summary.providers[curProvider] ??= {};
+        }
+      } else if (table.startsWith('mcp_servers.')) {
+        const rest = table.slice('mcp_servers.'.length).trim();
+        const segMatch = /^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))/.exec(rest);
+        if (segMatch) {
+          const name = segMatch[1] ?? segMatch[2] ?? segMatch[3];
+          if (name) mcpSet.add(name);
+        }
+      }
+      continue;
+    }
+    const kvMatch = /^([A-Za-z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/.exec(line);
+    if (!kvMatch) continue;
+    const key = kvMatch[1];
+    const val = kvMatch[2] !== undefined ? unquoteTomlString(`"${kvMatch[2]}"`) : kvMatch[3];
+    if (table === '') {
+      if (key === 'model_provider' && val) summary.modelProvider = val;
+      else if (key === 'openai_base_url' && val) summary.openaiBaseUrl = val;
+      else if (key === 'chatgpt_base_url' && val) summary.chatgptBaseUrl = val;
+    } else if (curProvider && key === 'base_url' && val) {
+      summary.providers[curProvider].baseUrl = val;
+    }
+  }
+  summary.mcpServers = [...mcpSet];
+  return summary;
+}
+
+// Opening a CLI inspects the same Codex home repeatedly; cache the parsed summary while the
+// config/auth files stay unchanged. Kept tiny and TTL-bounded so edits are picked up quickly.
+const INSPECT_CACHE_MAX = 4;
+const INSPECT_CACHE_TTL_MS = 60_000;
+const inspectCache = new Map(); // codexHome -> { signature, until, info }
+
+function copyInspected(info) {
+  return {
+    ...info,
+    providers: Object.fromEntries(Object.entries(info.providers).map(([name, value]) => [name, { ...value }])),
+    mcpServers: [...info.mcpServers],
+    upstream: info.upstream ? { ...info.upstream } : null,
+  };
+}
+
+/**
+ * Reads config.toml and auth.json once per (mtimeMs, size) state and caches the parsed summary.
+ */
+export async function inspectCodexHome(codexHome) {
+  const configPath = join(codexHome, 'config.toml');
+  const authPath = join(codexHome, 'auth.json');
+  const [tomlStat, authStat] = await Promise.all([
+    stat(configPath).catch(() => null),
+    stat(authPath).catch(() => null),
+  ]);
+  const signature = [
+    tomlStat?.mtimeMs ?? -1, tomlStat?.size ?? -1,
+    authStat?.mtimeMs ?? -1, authStat?.size ?? -1,
+  ].join('|');
+  const cached = inspectCache.get(codexHome);
+  if (cached && cached.signature === signature && cached.until > Date.now()) {
+    return copyInspected(cached.info);
+  }
+  let tomlRaw = '';
+  try { tomlRaw = await readFile(configPath, 'utf8'); } catch { /* absent */ }
+  const summary = parseCodexTomlSummary(tomlRaw);
+  let hasApiKey = false;
+  try {
+    const auth = JSON.parse(await readFile(authPath, 'utf8'));
+    hasApiKey = typeof auth?.OPENAI_API_KEY === 'string' && auth.OPENAI_API_KEY.trim().length > 0;
+  } catch { /* absent or keyring */ }
+  let upstream = null;
+  if (summary.modelProvider && summary.providers[summary.modelProvider]?.baseUrl) {
+    upstream = {
+      kind: 'provider',
+      provider: summary.modelProvider,
+      baseUrl: summary.providers[summary.modelProvider].baseUrl,
+    };
+  } else if (summary.openaiBaseUrl) {
+    upstream = { kind: 'openai', provider: null, baseUrl: summary.openaiBaseUrl };
+  } else if (summary.chatgptBaseUrl) {
+    upstream = { kind: 'chatgpt', provider: null, baseUrl: summary.chatgptBaseUrl };
+  } else if (!summary.modelProvider || summary.modelProvider === 'openai') {
+    upstream = hasApiKey
+      ? { kind: 'openai', provider: null, baseUrl: 'https://api.openai.com/v1' }
+      : { kind: 'chatgpt', provider: null, baseUrl: 'https://chatgpt.com/backend-api/codex' };
+  }
+  const info = { ...summary, hasApiKey, upstream };
+  inspectCache.delete(codexHome);
+  inspectCache.set(codexHome, { signature, until: Date.now() + INSPECT_CACHE_TTL_MS, info });
+  while (inspectCache.size > INSPECT_CACHE_MAX) inspectCache.delete(inspectCache.keys().next().value);
+  return copyInspected(info);
 }
 
 function readIdleTimeoutMs(value) {
@@ -103,6 +245,11 @@ export function createOpen(subprocess, config, lifetime) {
     idleTimeoutMs: readIdleTimeoutMs(config?.idleTimeoutSec),
     toolUsageWaitMs: readToolUsageWaitMs(config?.toolUsageWaitMs),
   });
+  const readBridgePreferences = () => ({
+    mcpBridge: readBoolSetting(config?.mcpBridge, true),
+    billionContext: readBoolSetting(config?.billionContext, true),
+    billionContextOrigin: readSetting(config?.billionContextOrigin),
+  });
   // Validate eagerly when a static non-volatile codexHome is passed at startup.
   if (typeof config?.codexHome?.get !== 'function') resolveSettings();
   async function open(requestSignal, options = {}) {
@@ -118,13 +265,44 @@ export function createOpen(subprocess, config, lifetime) {
     }
     const cwd = await mkdtemp(join(tmpdir(), 'dsh-codex-cli-'));
     const { outputVerbosity } = readPreferences();
+    const mcpBridgeUrl = typeof options?.mcpBridgeUrl === 'string' && options.mcpBridgeUrl ? options.mcpBridgeUrl : '';
+    const biliRelayUrl = typeof options?.biliRelayUrl === 'string' && options.biliRelayUrl ? options.biliRelayUrl : '';
+    const upstream = options?.upstream ?? null;
+    const disableMcpServers = Array.isArray(options?.disableMcpServers) ? options.disableMcpServers : [];
     const args = [path, 'app-server', '--listen', 'stdio://',
       '-c', 'web_search="disabled"',
       '-c', 'analytics.enabled=false',
       ...(outputVerbosity !== 'default' ? ['-c', `model_verbosity="${outputVerbosity}"`] : []),
       ...DISABLE_FEATURES.flatMap(feature => ['-c', `features.${feature}=false`]),
-      ...DISABLE_TOOLS.flatMap(setting => ['-c', setting])];
+      ...DISABLE_TOOLS.flatMap(setting => ['-c', setting]),
+      ...(mcpBridgeUrl ? [
+        '-c', `mcp_servers.dsh_tools.url=${JSON.stringify(mcpBridgeUrl)}`,
+        '-c', 'mcp_servers.dsh_tools.enabled=true',
+        '-c', 'mcp_servers.dsh_tools.tool_timeout_sec=600',
+        '-c', 'features.mcp_tool_list_changed=true',
+        '-c', 'features.non_prefixed_mcp_tool_names=true',
+        ...disableMcpServers
+          .filter(name => typeof name === 'string' && name && name !== 'dsh_tools')
+          .flatMap(name => ['-c', `mcp_servers.${tomlKeySegment(name)}.enabled=false`]),
+      ] : []),
+      ...(biliRelayUrl && upstream ? (
+        upstream.kind === 'provider' && upstream.provider
+          ? [
+              '-c', `model_providers.${tomlKeySegment(upstream.provider)}.base_url=${JSON.stringify(biliRelayUrl)}`,
+              '-c', `model_providers.${tomlKeySegment(upstream.provider)}.supports_websockets=false`,
+            ]
+          : upstream.kind === 'openai'
+            ? ['-c', `openai_base_url=${JSON.stringify(biliRelayUrl)}`]
+            : upstream.kind === 'chatgpt'
+              ? ['-c', `chatgpt_base_url=${JSON.stringify(biliRelayUrl)}`]
+              : []
+      ) : [])];
     const capabilities = options?.experimentalApi === true ? { experimentalApi: true } : null;
+    const childEnv = nativeEnvironment(codexHome);
+    if (mcpBridgeUrl || biliRelayUrl) {
+      childEnv.NO_PROXY = '127.0.0.1,localhost,::1';
+      childEnv.no_proxy = '127.0.0.1,localhost,::1';
+    }
     let client;
     let spawnedHandle;
     const discardCwd = () => rm(cwd, { recursive: true, force: true }).catch(() => {}); // Plugin-owned scratch may hold CLI files.
@@ -150,7 +328,7 @@ export function createOpen(subprocess, config, lifetime) {
         subprocess: startupSubprocess,
         argv: args,
         cwd,
-        env: nativeEnvironment(codexHome),
+        env: childEnv,
         signal: persistent ? lifetime : signal,
         capabilities,
       });
@@ -176,6 +354,8 @@ export function createOpen(subprocess, config, lifetime) {
     return `${executable}\0${codexHome}`;
   };
   open.preferences = readPreferences;
+  open.bridgePreferences = readBridgePreferences;
+  open.inspectCodexHome = () => inspectCodexHome(resolveSettings().codexHome);
   open.speedMode = () => readPreferences().speedMode;
   open.codexHome = () => resolveSettings().codexHome;
   return open;

@@ -1,6 +1,7 @@
 import { LlmAdapter } from '@deepseek-ai/dsh-llm';
 import Schema from '@deepseek-ai/schemastery';
 import { createAdapter, isAccountReady, PROVIDER, readAccount } from './src/adapter.js';
+import { createBridge } from './src/bridge.js';
 import { createOpen } from './src/launch.js';
 
 export const name = 'codex-cli-native';
@@ -14,6 +15,9 @@ export const Config = Schema.object({
   imageDetail: Schema.union([Schema.const('auto'), Schema.const('low'), Schema.const('high'), Schema.const('original')]).default('auto').volatile().description('图片细节等级：auto（自动）、low（低）、high（高）或 original（原图）。'),
   idleTimeoutSec: Schema.number().min(30).max(3600).step(1).default(600).volatile().description('空闲超时时间（秒，30–3600，默认 600）。'),
   toolUsageWaitMs: Schema.number().min(300).max(1500).step(1).default(1500).volatile().description('工具调用步骤等待 Codex 用量回执的最长时间（毫秒，300–1500，默认 1500）。用量通知可能晚于工具调用返回，等待越久步骤归属越准；最坏情况下工具调用会延迟该时长。'),
+  mcpBridge: Schema.boolean().default(true).volatile().description('启用反向 Streamable HTTP MCP 桥接整轮托管（仿 dsh-agy-link），避免步间毁线程及 dsh-ops 动态工具变更导致缓存失效。'),
+  billionContext: Schema.boolean().default(true).volatile().description('自动将 Codex CLI 模型请求中继到本机 billion-context 代理，注入 DSH 会话头以启用统计与无损上下文压缩。'),
+  billionContextOrigin: Schema.string().default('').volatile().description('可选：手动指定 billion-context 代理地址（如 http://127.0.0.1:18787）。留空自动从 ~/.local/state/billion-context/proxy-origin 发现。'),
 });
 
 function windowText(label, value) {
@@ -34,7 +38,7 @@ function authSummary(account, config) {
   return null;
 }
 
-async function status(open, signal, refreshModels) {
+async function status(open, signal, refreshModels, bridge) {
   const client = await open(signal);
   let shouldRefresh = false;
   try {
@@ -53,6 +57,18 @@ async function status(open, signal, refreshModels) {
     if (prefs?.reasoningSummary) lines.push(`推理摘要：${prefs.reasoningSummary}`);
     if (prefs?.imageDetail) lines.push(`图片细节：${prefs.imageDetail}`);
     if (Number.isFinite(prefs?.idleTimeoutMs) && prefs.idleTimeoutMs > 0) lines.push(`空闲超时：${Math.round(prefs.idleTimeoutMs / 1000)} 秒`);
+    const bridgePrefs = open.bridgePreferences?.();
+    if (bridge && bridgePrefs) {
+      const st = bridge.status(bridgePrefs.billionContextOrigin);
+      const mcpState = bridgePrefs.mcpBridge
+        ? (bridge.hasTools() ? (st.listening ? `已启用（127.0.0.1:${st.port}，已调用 ${st.stats.mcpCalls} 次）` : '已启用（按需启动）') : '已配置（等待 DSH tools 服务）')
+        : '已关闭（使用 dynamicTools）';
+      lines.push(`反向 MCP 桥接：${mcpState}`);
+      const biliState = bridgePrefs.billionContext
+        ? (st.biliOrigin ? `已启用 → ${st.biliOrigin}（已中继 ${st.stats.biliRequests} 次，直连回退 ${st.stats.biliFallbacks} 次）` : '已启用（未检测到运行中的 billion-context，直连中）')
+        : '已关闭';
+      lines.push(`billion-context 中继：${biliState}`);
+    }
     if (account.type === 'chatgpt') {
       try {
         const quota = (await client.request('account/rateLimits/read', {}, 10000))?.rateLimits;
@@ -73,11 +89,100 @@ async function status(open, signal, refreshModels) {
   }
 }
 
+function createStepTracker(ctx) {
+  const assemblies = new WeakMap();
+  const extractToolContext = assembly => {
+    const toolStep = assembly?.toolStep && Array.isArray(assembly.toolStep.declarations) ? assembly.toolStep : undefined;
+    if (assembly?.toolSet) return { toolSet: assembly.toolSet, ...(toolStep ? { toolStep } : {}) };
+    if (!toolStep) return null;
+    const owner = assembly.agent;
+    return {
+      toolStep,
+      toolSet: {
+        view: agent => {
+          if (agent !== undefined && agent !== owner) return new Map();
+          const tools = new Map(toolStep.declarations.map(d => [d.name, d]));
+          // Tools activated mid-turn (e.g. ops_discover_tools) are not in the assembly's captured
+          // declarations yet: merge the live schemas so a stale snapshot cannot block them.
+          try {
+            const live = ctx.get?.('tools')?.schemas?.(agent ?? owner);
+            if (Array.isArray(live)) {
+              for (const declaration of live) {
+                if (typeof declaration?.name === 'string' && declaration.name) tools.set(declaration.name, declaration);
+              }
+            }
+          } catch { /* a stale or partial tools service must not break the fallback view */ }
+          return tools;
+        },
+      },
+    };
+  };
+  const disposeListener = typeof ctx.on === 'function'
+    ? ctx.on('system-prompt/assemble', async (_prompt, assembly, next) => {
+        if (assembly?.agent) {
+          const toolCtx = extractToolContext(assembly);
+          if (toolCtx) {
+            assemblies.set(assembly.agent, { agent: assembly.agent, signal: assembly.signal, ...toolCtx });
+          }
+        }
+        return typeof next === 'function' ? next() : undefined;
+      })
+    : null;
+
+  function resolveAgentBySession(sessionId) {
+    if (!sessionId) return undefined;
+    const agents = ctx.get?.('agents');
+    if (!agents || typeof agents.get !== 'function') return undefined;
+    return agents.get(sessionId) ?? (!sessionId.startsWith('session-') ? agents.get(`session-${sessionId}`) : undefined);
+  }
+
+  function enterStep({ sessionId, signal }) {
+    const agents = ctx.get?.('agents');
+    const agent = resolveAgentBySession(sessionId);
+    const captured = agent ? assemblies.get(agent) : undefined;
+    const validCaptured = captured && (!captured.signal || !captured.signal.aborted) ? captured : undefined;
+    let runInInitiator;
+    if (agents && agent && typeof agents.withInitiator === 'function') {
+      const matchesInitiator = () => {
+        try { return agents.get(sessionId) === agent || agents.get(`session-${sessionId}`) === agent; } catch { return false; }
+      };
+      runInInitiator = fn => (matchesInitiator() ? agents.withInitiator(agent, fn) : fn());
+    }
+    return {
+      agent,
+      signal,
+      ...(validCaptured?.toolSet ? { toolSet: validCaptured.toolSet } : {}),
+      ...(validCaptured?.toolStep ? { toolStep: validCaptured.toolStep } : {}),
+      ...(runInInitiator ? { runInInitiator } : {}),
+      close() {},
+    };
+  }
+
+  return {
+    resolveAgentBySession,
+    enterStep,
+    dispose() {
+      try { disposeListener?.(); } catch { /* ignore */ }
+    },
+  };
+}
+
 export function apply(ctx, config = {}) {
   ctx.effect(() => {
     const lifetime = new AbortController();
     const open = createOpen(ctx.subprocess, config, lifetime.signal);
-    const adapter = createAdapter(LlmAdapter, { open, getAttachments: () => ctx.get?.('attachments') });
+    const stepTracker = createStepTracker(ctx);
+    const bridge = createBridge({
+      getTools: () => ctx.get?.('tools'),
+      resolveAgent: sid => stepTracker.resolveAgentBySession(sid),
+      log: msg => ctx.logger?.debug?.('[codex-cli-native] %s', msg),
+    });
+    const adapter = createAdapter(LlmAdapter, {
+      open,
+      getAttachments: () => ctx.get?.('attachments'),
+      bridge,
+      enterStep: stepTracker.enterStep,
+    });
     const disposeAdapter = ctx.llm.registerAdapter([PROVIDER], adapter);
     const refreshModels = async (client) => {
       try { await adapter.refreshCatalog?.(client); } catch { /* 刷新失败不影响状态命令 */ }
@@ -89,10 +194,12 @@ export function apply(ctx, config = {}) {
         name: 'codex-cli-status',
         description: '查看原生 Codex CLI 的连接配置、登录/额度状态并刷新模型列表（不调用模型）',
         recordInput: false,
-        handler: ({ signal }) => status(open, signal, refreshModels),
+        handler: ({ signal }) => status(open, signal, refreshModels, bridge),
       });
     } catch (error) {
       lifetime.abort();
+      stepTracker.dispose();
+      void bridge.close().catch(() => {});
       // Rollback must not mask the registration error: contain a synchronous throw.
       let disposing;
       try { disposing = adapter.dispose?.(); } catch { disposing = undefined; }
@@ -104,12 +211,14 @@ export function apply(ctx, config = {}) {
       // Unload must not throw: a failure must not skip the remaining teardown steps,
       // otherwise pooled CLI processes and their scratch dirs stay behind.
       try { lifetime.abort(); } catch { /* ignore */ }
+      try { stepTracker.dispose(); } catch { /* ignore */ }
       try { disposeCommand(); } catch { /* ignore */ }
       try { disposeAdapter(); } catch { /* ignore */ }
       // Await the pool shutdown so pooled CLI processes and their scratch dirs are released on unload.
       let disposing;
       try { disposing = adapter.dispose?.(); } catch { disposing = undefined; }
       await Promise.resolve(disposing).catch(() => {});
+      await bridge.close().catch(() => {});
     };
   }, 'native Codex CLI route');
 }
