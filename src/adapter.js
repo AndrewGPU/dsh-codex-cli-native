@@ -155,9 +155,31 @@ async function mergeCachedModels(models, fallbackModels, codexHome) {
   if (cached) for (const [id, entry] of cached) if (!models.has(id)) models.set(id, entry);
 }
 
+// The catalog key covers executable + codexHome only, so a modelProvider change can reuse
+// the same key. A tier advertised by the previous provider must not be inherited across it.
+function sameCatalogProvider(config, fallbackConfig) {
+  return (config?.modelProvider ?? null) === (fallbackConfig?.modelProvider ?? null);
+}
+
+function catalogFallbackForProvider(fallbackModels, config, fallbackConfig) {
+  if (!(fallbackModels instanceof Map) || sameCatalogProvider(config, fallbackConfig)) return fallbackModels;
+  // Missing-ID recovery may keep the entry, but it must not carry a tier across providers.
+  const filtered = new Map();
+  for (const [id, entry] of fallbackModels) {
+    if (entry && typeof entry === 'object') {
+      const { fastTier, ...rest } = entry;
+      filtered.set(id, rest);
+    } else {
+      filtered.set(id, entry);
+    }
+  }
+  return filtered;
+}
+
 // model is the slug passed to thread/start; id is a catalog entry identifier.
-async function readModels(client, config, fallbackModels, codexHome = '') {
-  const models = new Map(), cursors = new Set();
+async function readModels(client, config, fallbackModels, codexHome = '', fallbackConfig = null) {
+  const models = new Map(), cursors = new Set(), tierAbsent = [];
+  const fallback = catalogFallbackForProvider(fallbackModels, config, fallbackConfig);
   const configuredModel = text(config?.model) ? config.model : null;
   let degraded = false;
   let sawRows = 0;
@@ -187,6 +209,10 @@ async function readModels(client, config, fallbackModels, codexHome = '') {
         const fastEntry = tierList.find(tier => tier?.id === 'priority' || tier?.id === 'fast')
           ?? (Array.isArray(row.additionalSpeedTiers) && row.additionalSpeedTiers.includes('fast') ? { id: 'priority' } : null);
         if (fastEntry) model.fastTier = fastEntry.id;
+        // Only a live row that is itself silent about service tiers may get a tier backfilled
+        // from the last healthy catalog; any explicit []/null/unknown field settles the answer.
+        if (!fastEntry && !Object.prototype.hasOwnProperty.call(row, 'serviceTiers')
+          && !Object.prototype.hasOwnProperty.call(row, 'additionalSpeedTiers')) tierAbsent.push(model);
         models.set(row.model, model);
       }
       cursor = page.nextCursor;
@@ -202,15 +228,24 @@ async function readModels(client, config, fallbackModels, codexHome = '') {
     const onlyConfigured = models.size === 1 && configuredModel !== null && models.has(configuredModel);
     if (isCustomProvider(config) && (visibleModels === 0 || onlyConfigured)) {
       degraded = true;
-      await mergeCachedModels(models, fallbackModels, codexHome);
+      await mergeCachedModels(models, fallback, codexHome);
     }
   } catch (error) {
     if (isCustomProvider(config) && error?.code === 'CODEX_REQUEST_REJECTED') {
       degraded = true;
       models.clear();
-      await mergeCachedModels(models, fallbackModels, codexHome);
+      // A later page failed: the rows collected so far are a partial catalog, so they must not
+      // be re-injected over the fuller healthy fallback entries merged below.
+      tierAbsent.length = 0;
+      await mergeCachedModels(models, fallback, codexHome);
     } else {
       throw error;
+    }
+  }
+  if (degraded && tierAbsent.length && fallback instanceof Map) {
+    for (const model of tierAbsent) {
+      const previousTier = fallback.get(model.id)?.fastTier;
+      if (text(previousTier)) models.set(model.id, { ...model, fastTier: previousTier });
     }
   }
   if (configuredModel && !models.has(configuredModel)) {
@@ -399,6 +434,10 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
     : null;
   let developerInstructions;
   let turnText;
+  // True when part of the discussion had to move into developerInstructions. A fresh thread can
+  // deliver that overflow, but parked-thread reuse (turn/start or turn/steer) only sends `input`,
+  // so those callers must fail instead of silently dropping the overflowed body.
+  let overflowed = false;
   if (plainSingleText !== null && Buffer.byteLength(plainSingleText) <= MAX_HISTORY_BYTES && plainSingleText.length <= MAX_TURN_INPUT_CHARS) {
     developerInstructions = [...systemText, baseInstructions].join('\n\n');
     turnText = plainSingleText;
@@ -415,6 +454,7 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
     } else {
       let overflowSection;
       ({ overflowSection, turnText } = splitOversizedHistory(history, itemStrings));
+      overflowed = true;
       developerInstructions = [...systemText, baseInstructions, overflowSection].join('\n\n');
     }
   }
@@ -433,6 +473,7 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
   return {
     developerInstructions,
     input: turnInput,
+    overflowed,
   };
 }
 
@@ -502,7 +543,22 @@ function normalizeToolSchema(schema, isRoot = true, seen = new Set(), depth = 0)
         const properties = {};
         let commonRequired;
         for (const variant of objects) {
-          Object.assign(properties, variant.properties ?? {});
+          for (const [name, propertySchema] of Object.entries(variant.properties ?? {})) {
+            if (!Object.prototype.hasOwnProperty.call(properties, name)) {
+              properties[name] = propertySchema;
+              continue;
+            }
+            const existing = properties[name];
+            // Same-named properties across union branches used to overwrite each other. Keep
+            // every alternative instead: identical schemas collapse, conflicting ones merge
+            // into a nested anyOf so no branch loses its accepted shape.
+            const alternatives = existing && typeof existing === 'object' && !Array.isArray(existing)
+              && Object.keys(existing).length === 1 && Array.isArray(existing.anyOf)
+              ? existing.anyOf
+              : [existing];
+            if (alternatives.some(alt => stableJson(alt) === stableJson(propertySchema))) continue;
+            properties[name] = { anyOf: [...alternatives, propertySchema] };
+          }
           const required = Array.isArray(variant.required) ? variant.required : [];
           commonRequired = commonRequired === undefined ? required : commonRequired.filter(key => required.includes(key));
         }
@@ -557,8 +613,8 @@ function buildDynamicTools(tools) {
 const informationalItems = ['plan', 'contextCompaction'];
 const badAction = detail => codedError(
   detail
-    ? `Codex attempted a native action outside text chat (${detail}). The turn was stopped; no DSH tool was invoked.`
-    : 'Codex attempted a native action outside text chat. The turn was stopped; no DSH tool was invoked.',
+    ? `Codex attempted a native action outside text chat (${detail}). The turn was stopped.`
+    : 'Codex attempted a native action outside text chat. The turn was stopped.',
   'CODEX_NATIVE_ACTION',
 );
 const badProtocol = detail => codedError(
@@ -569,6 +625,21 @@ const badProtocol = detail => codedError(
 );
 const allowedItems = new Set(['userMessage', 'agentMessage', 'reasoning', ...informationalItems]);
 const itemLabel = item => text(item?.type) ? `item type "${item.type}"` : 'an untyped item';
+// Rejections for an MCP tool-call item must tell the user whether the bridge was disabled, the
+// server was foreign, or the server field was missing. The server name is untrusted: bound the
+// raw string first, then JSON-escape it (which keeps control characters on one line); missing and
+// non-string servers collapse to one fixed marker and are never serialized. The call payload
+// (arguments/results) is deliberately never included.
+const MCP_SERVER_LABEL_MAX = 32;
+const mcpServerLabel = server => typeof server === 'string' && server.length > 0
+  ? JSON.stringify(server.slice(0, MCP_SERVER_LABEL_MAX))
+  : '"<missing>"';
+const rejectUnexpectedItem = (method, item, allowMcpTools) => {
+  if (item?.type === 'mcpToolCall') {
+    throw badAction(`${method} for ${itemLabel(item)} (server ${mcpServerLabel(item?.server)}, allowMcpTools=${allowMcpTools})`);
+  }
+  throw badAction(`${method} for ${itemLabel(item)}`);
+};
 function checkAction(method, p, allowDynamicTools = false, allowMcpTools = false) {
   const itemAllowed = item => {
     const type = item?.type;
@@ -578,11 +649,11 @@ function checkAction(method, p, allowDynamicTools = false, allowMcpTools = false
     return false;
   };
   if (method === 'item/started' || method === 'item/completed') {
-    if (!itemAllowed(p?.item)) throw badAction(`${method} for ${itemLabel(p?.item)}`);
+    if (!itemAllowed(p?.item)) rejectUnexpectedItem(method, p?.item, allowMcpTools);
   } else if (method === 'turn/completed' || method === 'turn/started') {
     if (!Array.isArray(p?.turn?.items)) throw badProtocol(`${method} without a turn item list`);
     const rejected = p.turn.items.find(item => !itemAllowed(item));
-    if (rejected) throw badAction(`${method} for ${itemLabel(rejected)}`);
+    if (rejected) rejectUnexpectedItem(method, rejected, allowMcpTools);
   } else if (method === 'model/rerouted') {
     throw codedError('Codex changed the requested model; the turn was stopped.', 'CODEX_MODEL_REROUTED');
   } else if (allowMcpTools && (method === 'item/mcpToolCall/progress' || method === 'mcpServer/startupStatus/updated')) {
@@ -881,7 +952,7 @@ function turnError(error) {
     case 'contextWindowExceeded': return codedError('Codex context window exceeded. Shorten the conversation before trying again.', 'CONTEXT_WINDOW_EXCEEDED');
     case 'serverOverloaded': case 'internalServerError': return codedError('Codex server is overloaded or hit an internal error. Try again in a moment.', 'SERVER');
     case 'httpConnectionFailed': case 'responseStreamDisconnected': return codedError('Codex lost its connection to the server during the turn. Check your network and try again.', 'TRANSPORT');
-    case 'tooManyDenials': case 'sandboxError': return codedError('Codex native action was denied by the sandbox or approval limits. The turn was stopped; no DSH tool was invoked.', 'CODEX_NATIVE_ACTION');
+    case 'tooManyDenials': case 'sandboxError': return codedError('Codex native action was denied by the sandbox or approval limits. The turn was stopped.', 'CODEX_NATIVE_ACTION');
     case 'responseStreamConnectionFailed': case 'responseTooManyFailedAttempts': return codedError('Codex lost its connection to the server during the turn. Check your network and try again.', 'TRANSPORT');
     case 'modelNotFound': return codedError('Selected model is unavailable. Refresh the native model list.', 'CODEX_MODEL_NOT_FOUND');
     case 'badRequest': return codedError('Codex rejected the request. Check your input and try again.', 'CODEX_REQUEST_REJECTED');
@@ -1392,7 +1463,8 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         return null;
       }
       const priorModels = lastGood && lastGood.key === key ? lastGood.models : undefined;
-      const result = await readModels(client, client.config, priorModels, open.codexHome?.() ?? '');
+      const priorConfig = lastGood && lastGood.key === key ? lastGood.config : null;
+      const result = await readModels(client, client.config, priorModels, open.codexHome?.() ?? '', priorConfig);
       if (epoch === catalogEpoch && currentKey() === key) {
         if (!result.degraded) {
           lastGood = { key, models: result.models, config: result.config };
@@ -1646,6 +1718,13 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 await closeEntry(candidate);
                 throw err;
               }
+              if (serialized.overflowed) {
+                // turn/start would carry only the recent slice; the earlier transcript lives in
+                // developerInstructions, which a parked thread never resends. Fail explicitly
+                // instead of delivering a silently truncated turn.
+                await closeEntry(candidate);
+                throw codedError('Conversation input exceeds the 900,000 character per-turn limit; start a new conversation or shorten the message.', 'CONTEXT_WINDOW_EXCEEDED');
+              }
               try {
                 signal.throwIfAborted();
                 client = candidate.client;
@@ -1668,9 +1747,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 // been processed server-side: replaying the full history would duplicate the turn
                 // and bill it twice, so fail the turn instead.
                 const recoverableThreadError = !signal.aborted
-                  && (err?.code === 'STREAM_CLOSED'
-                    || err?.code === 'TRANSPORT'
-                    || (err?.code === 'CODEX_REQUEST_REJECTED' && err?.inputErrorCode !== 'input_too_large'));
+                  && (err?.code === 'STREAM_CLOSED' || err?.code === 'TRANSPORT');
                 client = undefined;
                 mail = undefined;
                 threadId = undefined;
@@ -1714,6 +1791,16 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                     signal,
                   })
                 : null;
+              if (extraSerialized?.overflowed) {
+                // turn/steer would carry only the recent slice; earlier messages live in
+                // developerInstructions, which steer never sends. Reject before any pending
+                // tool reply so nothing is acknowledged for a turn that will lose its body.
+                await closeEntry(candidate);
+                client = undefined;
+                mail = undefined;
+                threadId = undefined;
+                throw codedError('Conversation input exceeds the 900,000 character per-turn limit; start a new conversation or shorten the message.', 'CONTEXT_WINDOW_EXCEEDED');
+              }
               signal.throwIfAborted();
               mail.discardStaleUsage();
               let accepted = true;
@@ -1814,12 +1901,14 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           // Verify the exact model and optional effort on the authenticated generation client.
           const key = currentKey();
           let models;
-          if (cache && cache.key === key && cache.until > Date.now() && cache.models.has(model)) {
+          if (cache && cache.key === key && cache.until > Date.now() && cache.models.has(model)
+            && sameCatalogProvider(client.config, cache.config)) {
             models = cache.models;
           } else {
             const priorModels = lastGood && lastGood.key === key ? lastGood.models : undefined;
+            const priorConfig = lastGood && lastGood.key === key ? lastGood.config : null;
             const epoch = catalogEpoch;
-            const result = await readModels(client, client.config, priorModels, open.codexHome?.() ?? '');
+            const result = await readModels(client, client.config, priorModels, open.codexHome?.() ?? '', priorConfig);
             ({ models } = result);
             // Backfill the catalog from this cold-start read so the next stream()/resolveModel()
             // reuses it instead of spawning another CLI and re-reading models_cache.json.
@@ -1837,9 +1926,13 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           bindClientRoute(client, info, { metadataOnly: true });
           signal.throwIfAborted();
           const expectedProvider = client.config?.modelProvider ?? null;
-          const serviceTier = prefs.speedMode === 'fast' && info.fastTier
+          // Fast is an explicit preference: never downgrade it to a silent Standard turn.
+          if (prefs.speedMode === 'fast' && !info.fastTier) {
+            throw codedError('Fast mode was not requested: this catalog reported no recognizable Fast tier for the model, so no thread or turn was started. Refresh the native model list and retry, or switch Speed to Standard.', 'CODEX_FAST_TIER_MISSING');
+          }
+          const serviceTier = prefs.speedMode === 'fast'
             ? info.fastTier
-            : (prefs.speedMode === 'standard' && client.config?.serviceTier && client.config.serviceTier !== 'default'
+            : (client.config?.serviceTier && client.config.serviceTier !== 'default'
               ? null
               : undefined);
           const r = await client.request('thread/start', {
@@ -1853,6 +1946,11 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             ...(allowDynamicTools ? { dynamicTools } : {}),
           });
           threadId = checkThread(r, model, expectedProvider, true);
+          // A default/missing tier is an explicit failure, not permission to continue silently
+          // in Standard; the turn was never started, so this must not trigger a replay.
+          if (prefs.speedMode === 'fast' && r?.serviceTier !== serviceTier) {
+            throw codedError('Codex did not confirm the requested Fast tier for this thread, so no turn was started. Refresh the native model list and retry, or switch Speed to Standard.', 'CODEX_FAST_TIER_UNCONFIRMED');
+          }
           priorBlocks = new Map();
           mail = inbox(client, threadId, expectedProvider, { allowDynamicTools, allowMcpTools, allowedToolNames, wireToDsh });
           mail.attachStep({ controller, signal, onActivity: resetIdle });

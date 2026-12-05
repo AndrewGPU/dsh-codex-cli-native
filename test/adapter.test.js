@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createAdapter, PROVIDER, readAccount, readCodexModelsCache } from '../src/adapter.js';
+import { createOpen } from '../src/launch.js';
 
 class FakeLlmAdapter {}
 
@@ -105,6 +106,7 @@ function mockClient({
             modelProvider: config?.modelProvider ?? 'openai',
             approvalPolicy: 'never',
             sandbox: { type: 'readOnly', networkAccess: false },
+            ...(params.serviceTier !== undefined ? { serviceTier: params.serviceTier } : {}),
           };
         }
         if (method === 'turn/start') {
@@ -979,19 +981,65 @@ test('falls back to fresh thread on stateless calls, mismatches, or closed parke
 });
 
 test('security fail-closed: unregistered tool, wrong threadId/turnId, and native actions fail closed even with dynamicTools active', async () => {
+  // A hostile server name proves the MCP diagnostic is bounded and escaped, not reflected raw.
+  const hostileServer = `bad\nname\u0000${'x'.repeat(60)}`;
   const cases = [
     // Unregistered tool name in item/tool/call
-    mock => mock.emitToolCall({ params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c1', tool: 'evil_tool', arguments: '{}' } }),
+    { trigger: mock => mock.emitToolCall({ params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c1', tool: 'evil_tool', arguments: '{}' } }) },
     // Wrong threadId in item/tool/call
-    mock => mock.emitToolCall({ params: { threadId: 'thr_other', turnId: 'turn_1', callId: 'c1', tool: 'read_file', arguments: '{}' } }),
+    { trigger: mock => mock.emitToolCall({ params: { threadId: 'thr_other', turnId: 'turn_1', callId: 'c1', tool: 'read_file', arguments: '{}' } }) },
     // Wrong turnId in item/tool/call
-    mock => mock.emitToolCall({ params: { threadId: 'thr_1', turnId: 'turn_other', callId: 'c1', tool: 'read_file', arguments: '{}' } }),
+    { trigger: mock => mock.emitToolCall({ params: { threadId: 'thr_1', turnId: 'turn_other', callId: 'c1', tool: 'read_file', arguments: '{}' } }) },
     // Native commandExecution still blocked with dynamicTools active
-    mock => mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'cmd1', type: 'commandExecution' } } }),
-    // Native mcpToolCall still blocked with dynamicTools active
-    mock => mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'mcp1', type: 'mcpToolCall' } } }),
+    { trigger: mock => mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'cmd1', type: 'commandExecution' } } }) },
+    // Native mcpToolCall still blocked with dynamicTools active: the MCP bridge is off and the
+    // server is missing, which the message now names without leaking the call payload.
+    {
+      trigger: mock => mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'mcp1', type: 'mcpToolCall', arguments: { secret: 'payload' }, result: { content: 'payload' } } } }),
+      check: error => {
+        assert.match(error.message, /item\/started for item type "mcpToolCall"/);
+        assert.match(error.message, /server "<missing>", allowMcpTools=false/);
+        assert.doesNotMatch(error.message, /no DSH tool was invoked|arguments|result|payload/);
+      },
+    },
+    // A foreign server is named but still rejected while the MCP bridge is off.
+    {
+      trigger: mock => mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'mcp2', type: 'mcpToolCall', server: 'evil_mcp', arguments: { secret: 'payload' } } } }),
+      check: error => {
+        assert.match(error.message, /server "evil_mcp", allowMcpTools=false/);
+        assert.doesNotMatch(error.message, /arguments|secret|payload/);
+      },
+    },
+    // Non-string servers use the fixed marker and are never serialized.
+    {
+      trigger: mock => mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'mcp3', type: 'mcpToolCall', server: { name: 'evil_server' }, arguments: { secret: 'payload' } } } }),
+      check: error => {
+        assert.match(error.message, /server "<missing>"/);
+        assert.doesNotMatch(error.message, /evil_server|arguments|payload/);
+      },
+    },
+    // Control characters and a long name stay escaped, truncated, and on one line.
+    {
+      trigger: mock => mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'mcp4', type: 'mcpToolCall', server: hostileServer, arguments: { secret: 'payload' } } } }),
+      check: error => {
+        assert.doesNotMatch(error.message, /\n|\u0000/);
+        assert.match(error.message, /server "bad\\nname\\u0000/);
+        assert.doesNotMatch(error.message, new RegExp('x'.repeat(40)));
+        assert.ok(error.message.length < 400, `diagnostic must stay bounded, got ${error.message.length}`);
+        assert.doesNotMatch(error.message, /arguments|payload/);
+      },
+    },
+    // turn/completed replays its item list and must carry the same MCP detail.
+    {
+      trigger: mock => mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [{ id: 'mcp5', type: 'mcpToolCall', server: 'evil_turn_mcp', arguments: { secret: 'payload' } }] } } }),
+      check: error => {
+        assert.match(error.message, /turn\/completed for item type "mcpToolCall"/);
+        assert.match(error.message, /server "evil_turn_mcp", allowMcpTools=false/);
+        assert.doesNotMatch(error.message, /arguments|secret|payload/);
+      },
+    },
   ];
-  for (const trigger of cases) {
+  for (const { trigger, check } of cases) {
     const mock = mockClient({
       async onRequest(method) {
         if (method === 'turn/start') {
@@ -1001,7 +1049,12 @@ test('security fail-closed: unregistered tool, wrong threadId/turnId, and native
       },
     });
     const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client });
-    await assert.rejects(collect(adapter.stream(baseOptions({ sessionId: 'sec_1', tools: [toolSchema('read_file')] }))), /native action outside text chat/);
+    let error;
+    await assert.rejects(
+      collect(adapter.stream(baseOptions({ sessionId: 'sec_1', tools: [toolSchema('read_file')] }))),
+      err => { error = err; return /native action outside text chat/.test(err.message); },
+    );
+    check?.(error);
     assert.equal(mock.closeCalls, 1);
   }
 
@@ -1406,24 +1459,442 @@ test('stream serializes history roles cleanly and handles protocol/account/pagin
   assert.equal(fastMock.requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
 });
 
-test('fast speedMode omits serviceTier when the model has no fastTier', async () => {
+test('fast speedMode fails explicitly before starting a thread when the model has no fastTier', async () => {
   const noTierMock = mockClient({
     async onRequest(method) {
       if (method === 'model/list') return { data: [{ model: 'gpt-5-codex', displayName: 'GPT-5 Codex', inputModalities: ['text'] }], nextCursor: null };
-      if (method === 'turn/start') {
-        queueMicrotask(() => {
-          noTierMock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
-          noTierMock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
-        });
-        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
-      }
     },
   });
   const noTierOpen = async () => noTierMock.client;
   noTierOpen.speedMode = () => 'fast';
   const noTierAdapter = createAdapter(FakeLlmAdapter, { open: noTierOpen });
-  await collect(noTierAdapter.stream(baseOptions()));
-  assert.equal('serviceTier' in noTierMock.requests.find(r => r.method === 'thread/start').params, false);
+  await assert.rejects(collect(noTierAdapter.stream(baseOptions())), err => {
+    assert.equal(err.code, 'CODEX_FAST_TIER_MISSING');
+    assert.match(err.message, /no recognizable Fast tier/);
+    assert.match(err.message, /Refresh the native model list/);
+    assert.match(err.message, /switch Speed to Standard/);
+    return true;
+  });
+  assert.equal(noTierMock.requests.filter(r => r.method === 'thread/start').length, 0, 'no thread may start for an unavailable Fast tier');
+  assert.equal(noTierMock.requests.filter(r => r.method === 'turn/start').length, 0, 'no turn may start for an unavailable Fast tier');
+});
+
+test('degraded catalog backfills a missing fast tier only for the same provider, key, and tier-silent row', async () => {
+  const row = extra => ({ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'], ...extra });
+  const only = extra => ({ data: [row(extra)], nextCursor: null });
+  const healthyRows = () => ({ data: [row(), { model: 'gpt-6.2-sol', inputModalities: ['text'] }], nextCursor: null });
+  const cases = [
+    { name: 'same provider/key tier-silent row backfills', page: only(), fast: true },
+    { name: 'explicit empty serviceTiers is not backfilled', page: only({ serviceTiers: [] }) },
+    { name: 'explicit null serviceTiers is not backfilled', page: only({ serviceTiers: null }) },
+    { name: 'explicit unknown tier id is not backfilled', page: only({ serviceTiers: [{ id: 'flex', name: 'Flex' }] }) },
+    { name: 'explicit additionalSpeedTiers without fast is not backfilled', page: only({ additionalSpeedTiers: ['standard'] }) },
+    { name: 'malformed serviceTiers shape is not backfilled', page: only({ serviceTiers: 'priority' }) },
+    { name: 'different effective provider is not backfilled', secondProvider: 'azure', page: only() },
+    { name: 'different effective provider does not inherit missing-ID tiers', secondProvider: 'azure', page: { data: [], nextCursor: null } },
+    { name: 'different catalog key is not backfilled', secondKey: 'k2', page: only() },
+    { name: 'healthy refresh is never backfilled', page: healthyRows() },
+  ];
+  for (const c of cases) {
+    let phase = 'first';
+    const mocks = [];
+    const open = async () => {
+      const mock = mockClient({
+        account: null,
+        config: { modelProvider: phase === 'first' ? 'sub2api' : (c.secondProvider ?? 'sub2api'), model: 'gpt-5.4', modelContextWindow: 272000 },
+        onRequest(method) {
+          if (method === 'model/list') {
+            if (phase === 'first') {
+              return {
+                data: [
+                  row({ serviceTiers: [{ id: 'priority', name: 'Fast' }] }),
+                  { model: 'gpt-6.2-sol', inputModalities: ['text'] },
+                ],
+                nextCursor: null,
+              };
+            }
+            return c.page;
+          }
+          if (method !== 'turn/start') return;
+          queueMicrotask(() => {
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'confirmed fast' } });
+            mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+          });
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        },
+      });
+      mocks.push(mock);
+      return mock.client;
+    };
+    open.cacheKey = () => (phase === 'first' ? 'k1' : (c.secondKey ?? 'k1'));
+    let speed = 'standard';
+    open.preferences = () => ({ speedMode: speed, outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+    const adapter = createAdapter(FakeLlmAdapter, { open });
+    await adapter.listModels();
+    phase = 'second';
+    adapter.invalidateCatalog();
+    speed = 'fast';
+    if (c.fast) {
+      const chunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+      assert.equal(chunks.find(chunk => chunk.type === 'text-delta').text, 'confirmed fast', c.name);
+      assert.equal(mocks[1].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority', c.name);
+    } else {
+      await assert.rejects(collect(adapter.stream(baseOptions({ model: 'gpt-5.4' }))), err => {
+        assert.equal(err.code, 'CODEX_FAST_TIER_MISSING', c.name);
+        assert.match(err.message, /no recognizable Fast tier/, c.name);
+        return true;
+      });
+      assert.equal(mocks[1].requests.filter(r => r.method === 'thread/start').length, 0, c.name);
+      assert.equal(mocks[1].requests.filter(r => r.method === 'turn/start').length, 0, c.name);
+    }
+    await adapter.dispose();
+  }
+});
+
+test('Fast stream re-reads the catalog when a cached key is reused by a different modelProvider', async () => {
+  const row = (model, extra = {}) => ({ model, displayName: model, inputModalities: ['text'], ...extra });
+  const priority = { serviceTiers: [{ id: 'priority', name: 'Fast' }] };
+  const catalogA = { data: [row('gpt-5.4', priority), row('gpt-5.4-other')], nextCursor: null };
+  const cases = [
+    {
+      name: 'a different provider without a recognized tier fails before starting anything',
+      catalog: { data: [row('gpt-5.4'), row('gpt-5.4-other')], nextCursor: null },
+      switchProvider: true,
+      missing: true,
+    },
+    {
+      name: 'a different provider advertising priority starts a priority turn',
+      catalog: { data: [row('gpt-5.4', priority), row('gpt-5.4-other')], nextCursor: null },
+      switchProvider: true,
+    },
+    {
+      name: 'the same provider keeps serving the cached catalog',
+      switchProvider: false,
+    },
+  ];
+  for (const c of cases) {
+    let provider = 'provider-a';
+    const opened = [];
+    const open = async () => {
+      const openedFor = provider;
+      const mock = mockClient({
+        account: null,
+        config: { modelProvider: openedFor, model: 'gpt-5.4', modelContextWindow: 128000 },
+        onRequest(method) {
+          if (method === 'model/list') return openedFor === 'provider-a' ? catalogA : c.catalog;
+          if (method !== 'turn/start') return;
+          queueMicrotask(() => {
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'tier ok' } });
+            mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+          });
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        },
+      });
+      opened.push(mock);
+      return mock.client;
+    };
+    // Same cache key across the provider switch: no invalidateCatalog/refresh happens.
+    open.preferences = () => ({ speedMode: 'fast', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+    const adapter = createAdapter(FakeLlmAdapter, { open });
+    const first = await adapter.catalog();
+    const before = structuredClone(first.models.get('gpt-5.4'));
+    if (c.switchProvider) provider = 'provider-b';
+    const chunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' }))).catch(error => error);
+    const streamRequests = opened[1].requests;
+    const modelListCalls = streamRequests.filter(r => r.method === 'model/list').length;
+    const threadStarts = streamRequests.filter(r => r.method === 'thread/start');
+    const turnStarts = streamRequests.filter(r => r.method === 'turn/start');
+    assert.equal(opened.length, 2, c.name);
+    if (c.missing) {
+      assert.equal(chunks.code, 'CODEX_FAST_TIER_MISSING', c.name);
+      assert.match(chunks.message, /no recognizable Fast tier/, c.name);
+      assert.equal(modelListCalls, 1, `${c.name}: the second provider's catalog must be read`);
+      assert.equal(threadStarts.length, 0, `${c.name}: no thread may start for an unavailable Fast tier`);
+      assert.equal(turnStarts.length, 0, `${c.name}: no turn may start for an unavailable Fast tier`);
+    } else {
+      assert.equal(chunks.find(chunk => chunk.type === 'text-delta')?.text, 'tier ok', c.name);
+      assert.equal(modelListCalls, c.switchProvider ? 1 : 0, c.name);
+      assert.equal(threadStarts[0]?.params.serviceTier, 'priority', c.name);
+      assert.equal(turnStarts.length, 1, c.name);
+    }
+    assert.deepEqual(first.models.get('gpt-5.4'), before, `${c.name}: the first provider's catalog entry must stay unchanged`);
+    await adapter.dispose();
+  }
+});
+
+test('partial paginated rows are discarded when a later page fails, preserving the healthy fallback entry', async () => {
+  let call = 0;
+  let mock;
+  const open = async () => {
+    mock = mockClient({
+      account: null,
+      config: { modelProvider: 'sub2api', model: 'model-probe', modelContextWindow: 128000 },
+      onRequest(method) {
+        if (method === 'model/list') {
+          call++;
+          if (call === 1) {
+            return {
+              data: [
+                {
+                  model: 'model-probe',
+                  displayName: 'Healthy name',
+                  inputModalities: ['text', 'image'],
+                  contextWindow: 128000,
+                  supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+                  defaultReasoningEffort: 'high',
+                  serviceTiers: [{ id: 'priority', name: 'Fast' }],
+                },
+                { model: 'model-other', displayName: 'Other', inputModalities: ['text'] },
+              ],
+              nextCursor: null,
+            };
+          }
+          if (call === 2) return { data: [{ model: 'model-probe', displayName: 'Partial page name', inputModalities: ['text'] }], nextCursor: 'page-2' };
+          const err = new Error('page two rejected');
+          err.code = 'CODEX_REQUEST_REJECTED';
+          throw err;
+        }
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'healthy fast' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    return mock.client;
+  };
+  open.preferences = () => ({ speedMode: 'fast', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const before = (await adapter.catalog()).models.get('model-probe');
+  const beforeSnapshot = structuredClone(before);
+
+  adapter.invalidateCatalog();
+  const after = (await adapter.catalog()).models.get('model-probe');
+  assert.equal(call, 3, 'the failed second page must have been requested');
+  assert.equal(after.name, 'Healthy name', 'the healthy display name must survive the partial page');
+  assert.deepEqual(after.inputModalities, ['text', 'image'], 'image modality must survive the partial page');
+  assert.deepEqual(after.context, { contextWindow: 128000 }, 'context window must survive the partial page');
+  assert.deepEqual(after.reasoning, { efforts: [{ id: 'high', name: 'high' }], defaultEffort: 'high' }, 'reasoning effort must survive so High is not misjudged unavailable');
+  assert.equal(after.fastTier, 'priority', 'the healthy fast tier must survive the partial page');
+  assert.deepEqual(before, beforeSnapshot, 'the last healthy catalog entry must not be mutated');
+
+  const chunks = await collect(adapter.stream(baseOptions({ model: 'model-probe', reasoningEffort: 'high' })));
+  assert.equal(chunks.find(chunk => chunk.type === 'text-delta').text, 'healthy fast');
+  assert.equal(mock.requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
+  await adapter.dispose();
+});
+
+test('Fast thread/start must echo the exact requested tier, and missing/default/other tiers fail before any turn', async () => {
+  const OMIT = Symbol('omit');
+  const tierRow = kind => ({ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'], ...kind });
+  const priorityRow = tierRow({ serviceTiers: [{ id: 'priority', name: 'Fast' }] });
+  const fastRow = tierRow({ serviceTiers: [{ id: 'fast', name: 'Fast' }] });
+  const legacyRow = tierRow({ additionalSpeedTiers: ['fast'] });
+  const threadReply = tier => ({
+    thread: { id: 'thr_1', ephemeral: true },
+    model: 'gpt-5.4',
+    modelProvider: 'sub2api',
+    approvalPolicy: 'never',
+    sandbox: { type: 'readOnly', networkAccess: false },
+    ...(tier === OMIT ? {} : { serviceTier: tier }),
+  });
+  const cases = [
+    { name: 'priority tier is confirmed', row: priorityRow, reply: 'priority', expected: 'priority', ok: true },
+    { name: 'fast tier id is confirmed', row: fastRow, reply: 'fast', expected: 'fast', ok: true },
+    { name: 'legacy additionalSpeedTiers maps to priority', row: legacyRow, reply: 'priority', expected: 'priority', ok: true },
+    { name: 'missing response tier fails', row: priorityRow, reply: OMIT, expected: 'priority' },
+    { name: 'null response tier fails', row: priorityRow, reply: null, expected: 'priority' },
+    { name: 'default response tier fails', row: priorityRow, reply: 'default', expected: 'priority' },
+    { name: 'other response tier fails', row: priorityRow, reply: 'flex', expected: 'priority' },
+  ];
+  for (const c of cases) {
+    let mock;
+    const open = async () => {
+      mock = mockClient({
+        account: null,
+        config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+        onRequest(method) {
+          if (method === 'model/list') return { data: [c.row], nextCursor: null };
+          if (method === 'thread/start') return threadReply(c.reply);
+          if (method !== 'turn/start') return;
+          queueMicrotask(() => {
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'fast ok' } });
+            mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+          });
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        },
+      });
+      return mock.client;
+    };
+    open.preferences = () => ({ speedMode: 'fast', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+    const adapter = createAdapter(FakeLlmAdapter, { open });
+    if (c.ok) {
+      const chunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+      assert.equal(chunks.find(chunk => chunk.type === 'text-delta').text, 'fast ok', c.name);
+      assert.equal(mock.requests.find(r => r.method === 'thread/start').params.serviceTier, c.expected, c.name);
+    } else {
+      await assert.rejects(collect(adapter.stream(baseOptions({ model: 'gpt-5.4' }))), err => {
+        assert.equal(err.code, 'CODEX_FAST_TIER_UNCONFIRMED', c.name);
+        assert.match(err.message, /did not confirm the requested Fast tier/, c.name);
+        assert.match(err.message, /switch Speed to Standard/, c.name);
+        return true;
+      });
+      assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 1, c.name);
+      assert.equal(mock.requests.filter(r => r.method === 'turn/start').length, 0, c.name);
+      assert.equal(mock.requests.some(r => r.method === 'turn/interrupt' || r.method === 'thread/delete'), false, c.name);
+      assert.ok(mock.closeCalls >= 1, `${c.name}: client must be cleaned up`);
+    }
+  }
+});
+
+test('a Fast capability failure starts nothing, then a restored priority tier serves main and child sessions and reuses the main thread incrementally', async () => {
+  let mode = 'missing';
+  let turnCount = 0;
+  const mocks = [];
+  const open = async () => {
+    const mock = mockClient({
+      account: null,
+      config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+      onRequest(method) {
+        if (method === 'model/list') {
+          return {
+            data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'], ...(mode === 'priority' ? { serviceTiers: [{ id: 'priority', name: 'Fast' }] } : {}) }],
+            nextCursor: null,
+          };
+        }
+        if (method !== 'turn/start') return;
+        const myTurn = ++turnCount;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, itemId: `m_${myTurn}`, delta: `answer ${myTurn}` } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: `turn_${myTurn}`, status: 'completed', items: [] } } });
+        });
+        return { turn: { id: `turn_${myTurn}`, status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  open.preferences = () => ({ speedMode: 'fast', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  await assert.rejects(collect(adapter.stream(baseOptions({ model: 'gpt-5.4', sessionId: 'sess_main' }))), err => {
+    assert.equal(err.code, 'CODEX_FAST_TIER_MISSING');
+    return true;
+  });
+  assert.equal(mocks.length, 1, 'the failed Fast turn must not spawn or park a thread');
+  assert.equal(mocks[0].requests.filter(r => r.method === 'thread/start').length, 0);
+  assert.equal(mocks[0].requests.filter(r => r.method === 'turn/start').length, 0);
+  assert.equal(mocks[0].closeCalls, 1, 'the failed Fast turn must clean up its client instead of parking it');
+
+  mode = 'priority';
+  adapter.invalidateCatalog();
+  const main1 = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4', sessionId: 'sess_main' })));
+  assert.equal(main1.find(chunk => chunk.type === 'text-delta').text, 'answer 1');
+  assert.equal(mocks[1].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
+  assert.equal(mocks[1].requests.filter(r => r.method === 'turn/start').length, 1);
+
+  const child = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4', sessionId: 'sess_child' })));
+  assert.equal(child.find(chunk => chunk.type === 'text-delta').text, 'answer 2');
+  assert.equal(mocks[2].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority', 'child sessions confirm Fast on their own thread');
+
+  const followUpMessages = [
+    ...baseOptions().messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'answer 1' }] },
+    { role: 'user', content: [{ type: 'text', text: 'second' }] },
+  ];
+  const main2 = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4', sessionId: 'sess_main', messages: followUpMessages })));
+  assert.equal(main2.find(chunk => chunk.type === 'text-delta').text, 'answer 3');
+  assert.equal(mocks.length, 3, 'the main follow-up must reuse its parked Fast thread');
+  assert.equal(mocks[1].requests.filter(r => r.method === 'thread/start').length, 1);
+  assert.equal(mocks[1].requests.filter(r => r.method === 'turn/start').length, 2);
+  const secondStart = mocks[1].requests.filter(r => r.method === 'turn/start')[1];
+  assert.deepEqual(secondStart.params.input, [{ type: 'text', text: 'second', text_elements: [] }], 'the follow-up must send only its incremental input');
+  assert.equal('serviceTier' in secondStart.params, false, 'Fast tier belongs to thread/start only, never a reused turn/start');
+  await adapter.dispose();
+});
+
+test('mid-run fast preference leaves the running turn alone, then starts a priority thread and reuses it incrementally', async () => {
+  // Real launch.js preferences over a volatile config getter: flipping speedMode mid-run
+  // changes what the next stream() reads, not the turn already in flight.
+  let speed = 'standard';
+  const config = {
+    speedMode: { get: () => speed },
+    outputVerbosity: 'default',
+    reasoningSummary: 'auto',
+    imageDetail: 'auto',
+    idleTimeoutSec: { get: () => 600 },
+    toolUsageWaitMs: { get: () => 0 },
+  };
+  const settings = createOpen(null, config);
+  const priorityPage = {
+    data: [{
+      model: 'gpt-5-codex',
+      displayName: 'GPT-5 Codex',
+      inputModalities: ['text'],
+      serviceTiers: [{ id: 'priority', name: 'Fast', description: '2x' }],
+    }],
+    nextCursor: null,
+  };
+  const mocks = [];
+  let turnCount = 0;
+  async function openClient() {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method === 'model/list') return priorityPage;
+        if (method !== 'turn/start') return undefined;
+        const myTurn = ++turnCount;
+        // The turn is already running when the preference flips: it must not be retuned,
+        // cancelled, or replayed, and the adapter must not send any extra RPC for it.
+        if (myTurn === 1) speed = 'fast';
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, itemId: `m_${myTurn}`, delta: myTurn === 1 ? 'standard answer' : `fast answer ${myTurn}` } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: `turn_${myTurn}`, status: 'completed', items: [{ id: `m_${myTurn}`, type: 'agentMessage', text: myTurn === 1 ? 'standard answer' : `fast answer ${myTurn}`, phase: 'final_answer' }] } } });
+        });
+        return { turn: { id: `turn_${myTurn}`, status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  }
+  const open = Object.assign(openClient, {
+    preferences: settings.preferences,
+    speedMode: settings.speedMode,
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+
+  const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_speed_flip' })));
+  assert.equal(step1.find(c => c.type === 'text-delta').text, 'standard answer');
+  const firstStart = mocks[0].requests.find(r => r.method === 'thread/start');
+  assert.equal('serviceTier' in firstStart.params, false, 'standard turn must not request a priority tier');
+  assert.equal(mocks[0].requests.some(r => r.method === 'turn/interrupt' || r.method === 'turn/steer'), false, 'preference flip must not cancel or steer the running turn');
+  assert.equal(mocks[0].requests.filter(r => r.method === 'turn/start').length, 1);
+
+  const step2Messages = [
+    ...baseOptions().messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'standard answer' }] },
+    { role: 'user', content: [{ type: 'text', text: 'second' }] },
+  ];
+  const step2 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_speed_flip', messages: step2Messages })));
+  assert.equal(mocks.length, 2, 'the fast preference must build a new thread, not reuse the standard thread');
+  assert.equal(step2.find(c => c.type === 'text-delta').text, 'fast answer 2');
+  assert.equal(mocks[1].requests.filter(r => r.method === 'thread/start').length, 1);
+  assert.equal(mocks[1].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
+
+  const step3Messages = [
+    ...step2Messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'fast answer 2' }] },
+    { role: 'user', content: [{ type: 'text', text: 'third' }] },
+  ];
+  const step3 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_speed_flip', messages: step3Messages })));
+  assert.equal(step3.find(c => c.type === 'text-delta').text, 'fast answer 3');
+  assert.equal(mocks.length, 2, 'same-speed follow-up must reuse the parked fast thread');
+  assert.equal(mocks[1].requests.filter(r => r.method === 'thread/start').length, 1);
+  assert.equal(mocks[1].requests.filter(r => r.method === 'turn/start').length, 2, 'only an incremental turn/start, no replay');
+  assert.equal(mocks[1].requests.some(r => r.method === 'turn/steer'), false);
+  const thirdStart = mocks[1].requests.filter(r => r.method === 'turn/start')[1];
+  assert.deepEqual(thirdStart.params.input, [{ type: 'text', text: 'third', text_elements: [] }], 'third call must send only its own incremental input, not the second or first turn body');
+
+  await adapter.dispose();
 });
 
 test('priorBlocks item updated in item/completed and repeated in turn/completed.items neither crashes nor duplicates text', async () => {
@@ -3508,10 +3979,15 @@ test('MCP bridge mode keeps thread alive across tool-set changes, allows dsh_too
     { role: 'assistant', content: [{ type: 'text', text: 'done_2' }] },
     { role: 'user', content: [{ type: 'text', text: 'bad mcp' }] },
   ];
+  let foreignError;
   await assert.rejects(
     collect(adapter.stream(baseOptions({ sessionId: 'sess_mcp', tools: toolsB, messages: step3Messages }))),
-    err => err.code === 'CODEX_NATIVE_ACTION',
+    err => { foreignError = err; return err.code === 'CODEX_NATIVE_ACTION'; },
   );
+  // Bridge enabled + foreign server: name the server and the mode, never the call payload.
+  assert.match(foreignError.message, /item\/started for item type "mcpToolCall"/);
+  assert.match(foreignError.message, /server "evil_mcp", allowMcpTools=true/);
+  assert.doesNotMatch(foreignError.message, /no DSH tool was invoked|arguments|result|inProgress/);
   await adapter.dispose();
   assert.deepEqual(deletedTokens, ['rt_1']);
 });
@@ -3563,6 +4039,96 @@ test('canResume tolerates host-injected trailing user messages via turn/steer wi
   assert.equal(steers.length, 1);
   assert.equal(steers[0].expectedTurnId, 'turn_1');
   assert.match(steers[0].input[0].text, /subagent finished/);
+  await adapter.dispose();
+});
+
+test('parked idle reuse fails explicitly when the turn input overflows instead of dropping the body', async () => {
+  const mocks = [];
+  const open = async () => {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return undefined;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [{ id: 'm1', type: 'agentMessage', text: 'ok', phase: 'final_answer' }] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_idle_overflow' })));
+  assert.equal(step1.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 1);
+
+  const huge = 'z'.repeat(1_100_000);
+  await assert.rejects(
+    collect(adapter.stream(baseOptions({
+      sessionId: 'sess_idle_overflow',
+      messages: [
+        ...baseOptions().messages,
+        { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+        { role: 'user', content: [{ type: 'text', text: huge }] },
+      ],
+    }))),
+    err => {
+      assert.equal(err.code, 'CONTEXT_WINDOW_EXCEEDED');
+      assert.deepEqual(err.failure, { message: err.message, code: 'CONTEXT_WINDOW_EXCEEDED' });
+      return true;
+    },
+  );
+  assert.equal(mocks.length, 1, 'overflow must not fall back to a fresh thread');
+  assert.equal(mocks[0].requests.filter(r => r.method === 'turn/start').length, 1, 'no turn/start may drop the overflowed body');
+  assert.equal(mocks[0].requests.some(r => r.method === 'turn/steer'), false);
+  assert.equal(mocks[0].closeCalls, 1, 'parked client must be closed exactly once');
+  await adapter.dispose();
+});
+
+test('dynamic resume fails before sending pending replies or steering when extra messages overflow', async () => {
+  const mocks = [];
+  const open = async () => {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return undefined;
+        queueMicrotask(() => {
+          mock.emitToolCall({
+            id: 'req_big',
+            params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_big', tool: 'read_file', arguments: { path: 'big.txt' } },
+          });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  const tools = [toolSchema('read_file')];
+  const adapter = createAdapter(FakeLlmAdapter, { open, toolBatchSettleMs: 0, toolBatchMaxMs: 0 });
+  const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_resume_overflow', tools })));
+  assert.equal(step1.at(-1).reason.kind, 'tool-calls');
+  assert.equal(mocks.length, 1);
+
+  const huge = 'q'.repeat(1_100_000);
+  const step2Messages = [
+    ...baseOptions().messages,
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'call_big', name: 'read_file', arguments: '{"path":"big.txt"}' }] },
+    { role: 'tool', toolCallId: 'call_big', toolName: 'read_file', content: [{ type: 'text', text: 'file body' }] },
+    { role: 'user', content: [{ type: 'text', text: huge }] },
+  ];
+  await assert.rejects(
+    collect(adapter.stream(baseOptions({ sessionId: 'sess_resume_overflow', tools, messages: step2Messages }))),
+    err => {
+      assert.equal(err.code, 'CONTEXT_WINDOW_EXCEEDED');
+      assert.deepEqual(err.failure, { message: err.message, code: 'CONTEXT_WINDOW_EXCEEDED' });
+      return true;
+    },
+  );
+  assert.equal(mocks[0].toolReplies.length, 0, 'pending tool replies must not be sent for a turn that will lose its body');
+  assert.equal(mocks[0].requests.some(r => r.method === 'turn/steer'), false);
+  assert.equal(mocks[0].closeCalls, 1, 'parked client must be closed exactly once');
+  assert.equal(mocks.length, 1);
   await adapter.dispose();
 });
 
@@ -3630,6 +4196,27 @@ test('idle reuse fails the turn instead of replaying history after a non-recover
   );
   assert.equal(serializeCase.mocks.length, 1);
   assert.equal(serializeCase.mocks[0].requests.filter(r => r.method === 'turn/start').length, 1);
+
+  // Real RPC rejections (-32602 invalid params and plain -32000) must preserve the original error:
+  // the thread may already have processed the turn, so never replay the history or start over.
+  for (const rpcCode of [-32602, -32000]) {
+    const rpcCase = makeAdapter(() => {
+      throw Object.assign(new Error(`Codex RPC failed (${rpcCode})`), { code: 'CODEX_REQUEST_REJECTED', rpcCode });
+    });
+    await collect(rpcCase.adapter.stream(baseOptions({ sessionId: `sess_rpc_${rpcCode}` })));
+    await assert.rejects(
+      collect(rpcCase.adapter.stream(baseOptions({ sessionId: `sess_rpc_${rpcCode}`, messages: nextMessages }))),
+      err => {
+        assert.equal(err.code, 'CODEX_REQUEST_REJECTED');
+        assert.equal(err.rpcCode, rpcCode);
+        return true;
+      },
+    );
+    assert.equal(rpcCase.mocks.length, 1, 'RPC rejection must not open a fresh thread');
+    assert.equal(rpcCase.mocks[0].requests.filter(r => r.method === 'thread/start').length, 1);
+    assert.equal(rpcCase.mocks[0].requests.filter(r => r.method === 'turn/start').length, 2, 'no replay');
+    assert.equal(rpcCase.mocks[0].closeCalls, 1);
+  }
 });
 
 test('repeated cumulative usage snapshots are not billed as a new step', async () => {
@@ -4055,6 +4642,7 @@ test('sends baseInstructions, ephemeral:true, clears fast serviceTier in standar
   assert.equal(threadParams.baseInstructions, 'Follow the developer instructions.');
   assert.equal(threadParams.ephemeral, true);
   assert.equal(threadParams.serviceTier, null);
+  assert.equal('serviceTier' in mock.requests.find(r => r.method === 'turn/start').params, false, 'Standard turn/start must inherit the cleared thread tier, not re-request one');
   assert.deepEqual(openOpts[0].disableMcpServers, ['user_mcp']);
   await adapter.dispose();
 });
@@ -4143,6 +4731,44 @@ test('dynamicTools sanitizes long/dotted tool names, normalizes schemas, and map
   const tcDelta = chunks.find(c => c.type === 'tool-call-delta');
   assert.equal(tcDelta.name, dottedName);
   assert.equal(chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block.name, dottedName);
+});
+
+test('dynamicTools keeps every same-named root union property alternative and the common required intersection', async () => {
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return undefined;
+      queueMicrotask(() => {
+        mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm_u', delta: 'ok' } });
+        mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+      });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client });
+  const tools = [{
+    name: 'union_tool',
+    description: 'Union',
+    parameters: {
+      oneOf: [
+        { type: 'object', properties: { target: { type: 'string' }, a: { type: 'number' } }, required: ['target', 'a'] },
+        { type: 'object', properties: { target: { type: 'number' }, b: { type: 'boolean' } }, required: ['target'] },
+        { type: 'object', properties: { target: { type: 'number' }, c: { type: 'string' } }, required: ['target'] },
+      ],
+    },
+  }];
+  const chunks = await collect(adapter.stream(baseOptions({ tools })));
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  const dt = mock.requests.find(r => r.method === 'thread/start').params.dynamicTools;
+  assert.deepEqual(dt[0].inputSchema, {
+    type: 'object',
+    properties: {
+      target: { anyOf: [{ type: 'string' }, { type: 'number' }] },
+      a: { type: 'number' },
+      b: { type: 'boolean' },
+      c: { type: 'string' },
+    },
+    required: ['target'],
+  });
 });
 
 test('active MCP tool call pauses idleTimer via onToolStart/onToolEnd', async () => {

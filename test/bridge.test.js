@@ -113,7 +113,7 @@ test('bridge Streamable HTTP MCP executes DSH tools, handles deferred retry, and
     assert.equal(init.json.result.capabilities.tools.listChanged, true);
 
     const list1 = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-    assert.deepEqual(list1.json.result.tools.map(t => t.name), ['ops_discover_tools', 'defer_execute_tool', 'read_doc']);
+    assert.deepEqual(list1.json.result.tools.map(t => t.name), ['defer_execute_tool', 'ops_discover_tools', 'read_doc'], 'tools publish in original-name order');
 
     // Open SSE stream to receive notifications/tools/list_changed when ops_discover_tools activates bash.
     const sseEvents = [];
@@ -550,17 +550,18 @@ test('bridge normalizes tuple items, flattens root anyOf, and dedupes duplicate 
     });
     const list = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
     const tools = list.json.result.tools;
-    assert.deepEqual(tools.map(t => t.name), ['dup_tool', 'tuple_tool', 'anyof_tool']);
-    assert.equal(tools[0].description, 'first', 'duplicate tool names keep the first declaration');
+    const byName = new Map(tools.map(t => [t.name, t]));
+    assert.deepEqual(tools.map(t => t.name), ['anyof_tool', 'dup_tool', 'tuple_tool']);
+    assert.equal(byName.get('dup_tool').description, 'first', 'duplicate tool names keep the first declaration');
 
     // Tuple `items` arrays make Codex CLI silently drop the tool, so they normalize to one schema.
-    const tupleProps = tools[1].inputSchema.properties;
+    const tupleProps = byName.get('tuple_tool').inputSchema.properties;
     assert.deepEqual(tupleProps.list.items, { anyOf: [{ type: 'string' }, { type: 'number' }] });
     assert.deepEqual(tupleProps.bare.items, {});
     assert.deepEqual(tupleProps.single.items, { type: 'string' });
 
     // OpenAI /v1/responses rejects a top-level union without `type: "object"`.
-    assert.deepEqual(tools[2].inputSchema, {
+    assert.deepEqual(byName.get('anyof_tool').inputSchema, {
       type: 'object',
       properties: { a: { type: 'string' }, b: { type: 'number' } },
       required: ['a'],
@@ -1003,5 +1004,213 @@ test('bridge relays x-bili-plugin-compression only when the route lacks a compre
     await bridge.close();
     biliServer.closeAllConnections?.();
     await new Promise(r => biliServer.close(r));
+  }
+});
+
+test('bridge keeps route-lifetime aliases across reorder, collision add/remove, and rejects retired aliases', async () => {
+  const make = name => ({ name, description: name, parameters: { type: 'object', properties: {} } });
+  const executed = [];
+  const live = [make('plain'), make('a_b'), make('a.b')];
+  const toolsService = {
+    schemas: () => live,
+    async execute(input) {
+      executed.push(input.name);
+      return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: `ran:${input.name}` }] } }] };
+    },
+  };
+  const bridge = createBridge({ getTools: () => toolsService });
+  const aliasMap = async mcpUrl => {
+    const listed = await httpPostJson(mcpUrl, { jsonrpc: '2.0', id: 9, method: 'tools/list', params: {} });
+    return Object.fromEntries(listed.json.result.tools.map(t => [t.name, t.description]));
+  };
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: live,
+      step: { agent: {}, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    assert.deepEqual(await aliasMap(route.mcpUrl), { a_b: 'a.b', a_b__2: 'a_b', plain: 'plain' });
+
+    live.reverse();
+    bridge.notifyToolsChanged(route.token);
+    assert.deepEqual(await aliasMap(route.mcpUrl), { a_b: 'a.b', a_b__2: 'a_b', plain: 'plain' }, 'reorder must not reassign aliases');
+
+    live.push(make('a b'));
+    bridge.notifyToolsChanged(route.token);
+    let aliases = await aliasMap(route.mcpUrl);
+    assert.equal(aliases.a_b__3, 'a b', 'a newly colliding tool takes a fresh, never-used alias');
+    assert.equal(aliases.a_b, 'a.b', 'an existing alias must not move to the new colliding tool');
+    assert.equal(aliases.a_b__2, 'a_b');
+
+    live.splice(live.findIndex(tool => tool.name === 'a_b'), 1);
+    bridge.notifyToolsChanged(route.token);
+    aliases = await aliasMap(route.mcpUrl);
+    assert.equal(Object.hasOwn(aliases, 'a_b__2'), false, 'a removed tool is no longer published');
+    const retired = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'a_b__2', arguments: {} } });
+    assert.equal(retired.json.result.isError, true, 'a retired alias must fail closed');
+    assert.match(retired.json.result.content[0].text, /no longer available/);
+
+    live.push(make('a:b'));
+    bridge.notifyToolsChanged(route.token);
+    aliases = await aliasMap(route.mcpUrl);
+    assert.equal(aliases.a_b__4, 'a:b', 'the retired alias stays reserved instead of being recycled');
+    assert.equal(Object.hasOwn(aliases, 'a_b__2'), false);
+
+    // A tool whose original name equals a retired alias must not resurrect that alias either.
+    live.push(make('a_b__2'));
+    bridge.notifyToolsChanged(route.token);
+    aliases = await aliasMap(route.mcpUrl);
+    assert.equal(aliases.a_b__2__2, 'a_b__2', 'a tool named like a retired alias gets its own fresh alias');
+    const shadow = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'a_b__2', arguments: {} } });
+    assert.equal(shadow.json.result.isError, true, 'the retired alias must not execute a tool whose original name equals it');
+    assert.match(shadow.json.result.content[0].text, /no longer available/);
+
+    live.push(make('a_b'));
+    bridge.notifyToolsChanged(route.token);
+    aliases = await aliasMap(route.mcpUrl);
+    assert.equal(aliases.a_b__2, 'a_b', 'a re-added tool reuses its original alias');
+
+    const call = async name => {
+      const reply = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name, arguments: {} } });
+      assert.equal(reply.json.result.isError, undefined, `call ${name}`);
+      return reply.json.result.content[0].text;
+    };
+    assert.equal(await call('a_b'), 'ran:a.b');
+    assert.equal(await call('a_b__2'), 'ran:a_b');
+    assert.equal(await call('a_b__3'), 'ran:a b');
+    assert.equal(await call('a_b__4'), 'ran:a:b');
+    assert.equal(await call('a_b__2__2'), 'ran:a_b__2');
+    assert.deepEqual(executed, ['a.b', 'a_b', 'a b', 'a:b', 'a_b__2'], 'aliases always execute the original DSH tool name');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge root oneOf/anyOf flattening preserves conflicting property alternatives', async () => {
+  const branches = [
+    {
+      type: 'object',
+      properties: {
+        action: { const: 'read' },
+        value: { type: 'string' },
+        shared: { type: 'string', minLength: 1 },
+      },
+      required: ['action', 'value'],
+    },
+    {
+      type: 'object',
+      properties: {
+        action: { const: 'write' },
+        value: { type: 'number' },
+        shared: { minLength: 1, type: 'string' },
+      },
+      required: ['action'],
+    },
+  ];
+  const tools = [
+    { name: 'action_oneof', description: 'Root oneOf', parameters: { oneOf: branches } },
+    { name: 'action_anyof', description: 'Root anyOf', parameters: { anyOf: branches } },
+  ];
+  const expected = {
+    type: 'object',
+    properties: {
+      action: { anyOf: [{ const: 'read' }, { const: 'write' }] },
+      value: { anyOf: [{ type: 'string' }, { type: 'number' }] },
+      shared: { type: 'string', minLength: 1 },
+    },
+    required: ['action'],
+  };
+  const bridge = createBridge({ getTools: () => ({ schemas: () => tools }) });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: tools,
+      step: { agent: {}, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const listed = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    assert.deepEqual(listed.json.result.tools.map(t => t.name), ['action_anyof', 'action_oneof']);
+    for (const tool of listed.json.result.tools) {
+      assert.deepEqual(tool.inputSchema, expected, `${tool.name} must keep both legal branches`);
+      assert.equal(Object.hasOwn(tool.inputSchema.properties.shared, 'anyOf'), false, 'identical schemas are not wrapped twice');
+    }
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge explicit notify rebuilds in-place nested schema/description changes and is silent when unchanged', async () => {
+  const live = [{
+    name: 'evolve',
+    description: 'Old',
+    parameters: { type: 'object', properties: { nested: { type: 'object', properties: { mode: { type: 'string' } } } } },
+  }];
+  const bridge = createBridge({ getTools: () => ({ schemas: () => live }) });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: live,
+      step: { agent: {}, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const first = (await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })).json.result.tools[0];
+    assert.equal(first.description, 'Old');
+    assert.equal(first.inputSchema.properties.nested.properties.mode.type, 'string');
+
+    const sseEvents = [];
+    const sseReq = http.get(route.mcpUrl);
+    await new Promise(resolve => {
+      sseReq.on('response', res => {
+        res.on('data', chunk => {
+          if (chunk.toString('utf8').includes('notifications/tools/list_changed')) sseEvents.push(chunk.toString('utf8'));
+        });
+        resolve();
+      });
+    });
+
+    live[0].description = 'New';
+    live[0].parameters.properties.nested.properties.mode.type = 'number';
+    bridge.notifyToolsChanged(route.token);
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(sseEvents.length, 1, 'an explicit notification must see in-place nested mutations');
+    const updated = (await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })).json.result.tools[0];
+    assert.equal(updated.description, 'New');
+    assert.equal(updated.inputSchema.properties.nested.properties.mode.type, 'number');
+
+    bridge.notifyToolsChanged(route.token);
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(sseEvents.length, 1, 'an explicit no-change notification must not push a false list_changed');
+
+    live[0].description = 'Newest';
+    bridge.notifyAllToolsChanged();
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(sseEvents.length, 2, 'notifyAllToolsChanged also forces an in-place rebuild');
+    sseReq.destroy();
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge accepts an authoritative empty live schema list and only falls back on non-array', async () => {
+  const stale = [{ name: 'stale_tool', description: 'stale', parameters: { type: 'object', properties: {} } }];
+  let live = [{ name: 'live_one', description: 'live', parameters: { type: 'object', properties: {} } }];
+  const bridge = createBridge({ getTools: () => ({ schemas: () => live }) });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: stale,
+      step: { agent: {}, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const first = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    assert.deepEqual(first.json.result.tools.map(t => t.name), ['live_one']);
+
+    live = [];
+    bridge.notifyToolsChanged(route.token);
+    const empty = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    assert.deepEqual(empty.json.result.tools, [], 'an authoritative empty list must revoke bind-time tools');
+
+    live = { not: 'an array' };
+    const fallback = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} });
+    assert.deepEqual(fallback.json.result.tools.map(t => t.name), ['stale_tool'], 'non-array live schemas keep the existing fallback');
+  } finally {
+    await bridge.close();
   }
 });

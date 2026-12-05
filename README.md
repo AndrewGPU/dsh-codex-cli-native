@@ -5,10 +5,10 @@
 ## 支持的能力
 
 - **对话与多模态**：文本流式输出、取消、图片与附件输入。
-- **完整 DSH 工具调用与反向 MCP 桥接**：默认启用本地回环 Streamable HTTP MCP 桥（`dsh_tools`，仿 `dsh-agy-link`），将整个工具循环留在 Codex 单次 turn 内完成并通过 `notifications/tools/list_changed` 动态同步 `dsh-ops` 激活的工具，不再因步间宿主注入消息或工具集变更销毁线程；关闭 `mcpBridge` 时仍保留 `dynamicTools` 兼容路径，并在 `canResume` 中通过 `turn/steer` 容忍工具结果后的宿主注入消息。
+- **DSH 工具调用与反向 MCP 桥接**：默认启用本地回环 Streamable HTTP MCP 桥（`dsh_tools`，仿 `dsh-agy-link`），将整个工具循环留在 Codex 单次 turn 内完成并通过 `notifications/tools/list_changed` 动态同步 `dsh-ops` 激活的工具，不再因步间宿主注入消息或工具集变更销毁线程；关闭 `mcpBridge` 时仍保留 `dynamicTools` 兼容路径，并在 `canResume` 中通过 `turn/steer` 容忍工具结果后的宿主注入消息。`ops_discover_tools` 仍受宿主 step/toolSet 门控：被发现不等于当前 MCP 轮次立即可用，也不承诺对所有未来插件生效。
 - **`billion-context` 统计与无损压缩中继**：默认自动发现本机运行中的 `billion-context`（`~/.local/state/billion-context/proxy-origin`），通过本地回环中继将 Codex CLI 的 Responses API 流量经 `bili-proxy` 转发并注入 `x-bili-plugin: dsh` / `x-bili-plugin-conversation` / 模型与窗口头（同时关闭 provider WebSocket 以保证完整历史压缩兼容）；代理未运行时自动降级直连。
 - **模型与控制项**：自动发现 CLI 模型目录与 `config.toml` 默认模型，支持推理档位（effort）与推理摘要、加速模式（`fast` / `priority`，含输入框闪电快捷按钮）、输出详略度、图片细节度、空闲超时，以及 `/codex-cli-status` 状态/额度检查与模型刷新。
-- **跨轮线程复用**：同一 DSH 会话复用同一个非 ephemeral Codex 线程，后续轮只发送新增消息而不重放整段历史；模型/推理档/速度档/详略度/推理摘要/系统提示/工具集/历史前缀发生变化，或线程已失效时，自动回退到新线程并重放完整历史。线程在闲置超时、被淘汰（超过 8 个）或适配器销毁时删除。
+- **跨轮线程复用**：同一 DSH 会话在同一 CLI 子进程内复用同一个 `thread/start` 的 ephemeral 线程（`ephemeral: true`），后续轮只发送新增消息而不重放整段历史；模型/速度档/详略度/推理摘要/系统提示/工具集（`dynamicTools` 模式）/历史前缀发生变化，或线程失效时，回退到新线程并重放完整历史。推理档位（effort）随 `turn/start` 逐轮覆盖，不因此重建线程。线程闲置超时或被淘汰（最多 8 个）后不再复用，需新开；插件不发送 `thread/delete`。
 
 ## 使用与配置
 
@@ -16,7 +16,7 @@
 2. 打开 **插件** → **原生 Codex CLI** 配置页（均支持保存后立即生效，无需重启）：
    - `executable`：Codex CLI 路径（留空在 macOS 优先用 `ChatGPT.app` 内置 CLI，否则找 PATH 中的 `codex`）。
    - `codexHome`：`CODEX_HOME` 绝对路径（留空用 `~/.codex`，不可写 `~`）。
-   - `speedMode`：速度模式（`standard` / `fast`，选中模型后也可点输入框旁闪电按钮切换）。
+   - `speedMode`：速度模式（`standard` / `fast`，选中模型后也可点输入框旁闪电按钮切换）。这是配置偏好，仅对之后新发起的 stream/新 turn 生效，不回溯活跃 turn；后端实际档位是否采用未证实。
    - `outputVerbosity`：输出详略度（`default` / `low` / `medium` / `high`）。
    - `reasoningSummary`：推理摘要模式（`auto` / `concise` / `detailed` / `none`）。
    - `imageDetail`：图片细节度（`auto` / `low` / `high` / `original`）。
@@ -29,7 +29,7 @@
 
 ## 安全边界
 
-- Codex CLI 内置的 shell、文件读写、MCP 与 `web_search` 动作在运行时被禁用或以 fail-closed 方式拦截，不会修改或覆盖用户 `config.toml` 中的 `mcp_servers` 配置，但绝不会被执行；所有工具执行、工作区权限与审批弹窗均留在 DSH 内完成。
+- 启动参数禁用原生 shell/文件/web_search；仅当本地 bridge 启用且事件 server 精确为 `dsh_tools` 时接受 MCP，其余 native 动作通知会中止本轮。通知不能证明此前未发生执行。插件不改用户 `config.toml` 中的 `mcp_servers` 配置；本插件提供的 DSH 工具仍由宿主权限与审批管理。无本地 bridge 时遗留同名 MCP 隔离缺口本次未修，未放宽 gate。
 - 插件不读取登录凭证或 App Cookie，不发送直连模型 HTTP 请求，也不干扰 `dsh-codex-subscription`。请仅使用信任的官方 Codex CLI 二进制及配置。
 - 图片输入会内联进模型请求：本地附件由 DSH 缩放后转成 base64 data URL；DSH 侧若传入 `https://` 远程图片 URL，该 URL 会原样转发给 Codex 后端（可能包含带签名的私有链接）。敏感图片请以本地附件方式发送。
 - 单轮内联图片总量上限 16.1 MB（按字节计，约等于 12 MB 原始图片字节；单条 `https://` URL 上限 8 MiB 字符、其字节数同样计入该预算），超出时本轮以 `CODEX_REQUEST_REJECTED` 中止，不会触发传输层上限。

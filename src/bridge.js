@@ -7,6 +7,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_MCP_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -214,6 +215,30 @@ function sanitizeSchemaNode(node, seen, depth) {
   }
 }
 
+// Root union branches may declare the same property with different constraints (e.g. action
+// read/write, value string/number). Keep the flattening contract but retain every branch's
+// alternative instead of letting a later Object.assign overwrite an earlier schema; identical
+// schemas stay single and are never wrapped twice. isDeepStrictEqual ignores object key order,
+// so schemas that only differ by insertion order are not duplicated into a nested anyOf.
+function mergePropertyAlternatives(existing, incoming) {
+  if (isDeepStrictEqual(existing, incoming)) return existing;
+  const alternatives = [];
+  const addAlternative = schema => {
+    if (!alternatives.some(item => isDeepStrictEqual(item, schema))) alternatives.push(schema);
+  };
+  const addUnwrapped = schema => {
+    if (schema && typeof schema === 'object' && !Array.isArray(schema)
+      && Object.keys(schema).length === 1 && Array.isArray(schema.anyOf)) {
+      for (const item of schema.anyOf) addAlternative(item);
+    } else {
+      addAlternative(schema);
+    }
+  };
+  addUnwrapped(existing);
+  addUnwrapped(incoming);
+  return alternatives.length === 1 ? alternatives[0] : { anyOf: alternatives };
+}
+
 function buildInputSchema(params) {
   if (!params || typeof params !== 'object' || Array.isArray(params)) {
     return { type: 'object', properties: {} };
@@ -231,7 +256,12 @@ function buildInputSchema(params) {
     const mergedProps = {};
     for (const branch of objectBranches) {
       const props = branch.properties;
-      if (props && typeof props === 'object' && !Array.isArray(props)) Object.assign(mergedProps, props);
+      if (!props || typeof props !== 'object' || Array.isArray(props)) continue;
+      for (const [propKey, propSchema] of Object.entries(props)) {
+        mergedProps[propKey] = Object.hasOwn(mergedProps, propKey)
+          ? mergePropertyAlternatives(mergedProps[propKey], propSchema)
+          : propSchema;
+      }
     }
     let commonRequired = null;
     for (const branch of objectBranches) {
@@ -254,24 +284,37 @@ function buildInputSchema(params) {
   };
 }
 
-function buildToolEntries(schemas) {
-  const used = new Set();
-  const seenDsh = new Set();
+function buildToolEntries(schemas, aliasState) {
+  const aliases = aliasState ?? { byName: new Map(), used: new Set() };
   const entries = [];
   const nameToDsh = new Map();
   if (!Array.isArray(schemas)) return { entries, nameToDsh };
+  const uniqueTools = new Map();
   for (const tool of schemas) {
     if (!text(tool?.name)) continue;
-    if (seenDsh.has(tool.name)) continue; // first occurrence wins, matching adapter.js
-    seenDsh.add(tool.name);
-    const base = shortenMcpToolName(sanitizeMcpToolName(tool.name) || 'tool', tool.name);
-    let mcpName = base;
-    for (let suffix = 2; used.has(mcpName); suffix++) {
-      const tail = `__${suffix}`;
-      mcpName = `${base.slice(0, MAX_MCP_TOOL_NAME_LENGTH - tail.length)}${tail}`;
+    if (uniqueTools.has(tool.name)) continue; // first occurrence wins, matching adapter.js
+    uniqueTools.set(tool.name, tool);
+  }
+  // Publish in original-name order and keep route-lifetime alias ownership: an original name
+  // always resolves to the alias it was first assigned, so a live reorder or a newly colliding
+  // name can never redirect an alias Codex has already seen. Aliases of removed tools stay
+  // reserved for this route (never reassigned) and are reused if the tool comes back; deleting
+  // the route drops the table, so nothing is global or persisted.
+  const names = [...uniqueTools.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const name of names) {
+    const tool = uniqueTools.get(name);
+    let mcpName = aliases.byName.get(name);
+    if (!text(mcpName)) {
+      const base = shortenMcpToolName(sanitizeMcpToolName(name) || 'tool', name);
+      mcpName = base;
+      for (let suffix = 2; aliases.used.has(mcpName); suffix++) {
+        const tail = `__${suffix}`;
+        mcpName = `${base.slice(0, MAX_MCP_TOOL_NAME_LENGTH - tail.length)}${tail}`;
+      }
+      aliases.byName.set(name, mcpName);
     }
-    used.add(mcpName);
-    nameToDsh.set(mcpName, tool.name);
+    aliases.used.add(mcpName);
+    nameToDsh.set(mcpName, name);
     entries.push({
       name: mcpName,
       description: typeof tool.description === 'string' && tool.description ? tool.description : tool.name,
@@ -704,7 +747,9 @@ export function createBridge({
     if (!route.step?.toolSet && route.step && toolsSvc && typeof toolsSvc.schemas === 'function') {
       try {
         const live = toolsSvc.schemas(agent);
-        if (Array.isArray(live) && live.length > 0) return live;
+        // An authoritative empty list means every tool was revoked; it must win over stale
+        // bind-time schemas. Only an exception or a non-array keeps the fallback.
+        if (Array.isArray(live)) return live;
       } catch {
         // Fall back to bind-time schemas.
       }
@@ -715,20 +760,23 @@ export function createBridge({
     return [];
   }
 
-  function refreshRouteTools(route, { pushIfChanged = false } = {}) {
+  function refreshRouteTools(route, { pushIfChanged = false, force = false } = {}) {
     const schemas = resolveLiveSchemas(route);
     // Hot path: identical schema elements cannot change tool entries, so skip buildToolEntries and
     // the SHA-256 digest. The snapshot is a shallow copy so an in-place push/pop on the live
-    // schema array is still caught by the length mismatch.
+    // schema array is still caught by the length mismatch. Explicit change notifications and
+    // schema/step re-binds pass force because a caller may have mutated a schema object in place;
+    // the forced rebuild still compares digests, so no-change notifications stay silent.
     if (
-      route.toolsDigest !== null
+      !force
+      && route.toolsDigest !== null
       && Array.isArray(route.liveSchemasSnapshot)
       && schemas.length === route.liveSchemasSnapshot.length
       && schemas.every((s, i) => s === route.liveSchemasSnapshot[i])
     ) {
       return { entries: route.toolEntries, changed: false };
     }
-    const { entries, nameToDsh } = buildToolEntries(schemas);
+    const { entries, nameToDsh } = buildToolEntries(schemas, route.toolAliasState);
     const digest = digestToolEntries(entries);
     const changed = route.toolsDigest !== null && route.toolsDigest !== digest;
     route.toolEntries = entries;
@@ -771,9 +819,27 @@ export function createBridge({
     // manual reset) needs a rebuild here, so the hot path stays cheap until the call completes.
     if (route.toolsDigest === null) refreshRouteTools(route, { pushIfChanged: false });
     const requestedName = typeof params?.name === 'string' ? params.name : '';
-    const dshName = route.nameToDsh.get(requestedName) || requestedName;
-    if (!text(dshName)) {
+    if (!text(requestedName)) {
       return { content: [{ type: 'text', text: 'Missing tool name.' }], isError: true };
+    }
+    // An alias allocated earlier in this route but no longer published (its tool was revoked) is
+    // retired: fail closed instead of letting a || requestedName fallback execute a real tool
+    // whose original name happens to equal the retired alias.
+    const retiredAlias = !route.nameToDsh.has(requestedName)
+      && Boolean(route.toolAliasState?.used?.has(requestedName));
+    const dshName = retiredAlias
+      ? null
+      : (route.nameToDsh.get(requestedName) ?? requestedName);
+    if (!text(dshName)) {
+      return {
+        content: [{
+          type: 'text',
+          text: retiredAlias
+            ? `Tool alias is no longer available: ${requestedName}`
+            : 'Missing tool name.',
+        }],
+        isError: true,
+      };
     }
     const args = params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
       ? params.arguments
@@ -1221,6 +1287,8 @@ export function createBridge({
       liveSchemasSnapshot: null,
       toolEntries: [],
       nameToDsh: new Map(),
+      // Route-lifetime alias ownership; dropped with the route, never global or persisted.
+      toolAliasState: { byName: new Map(), used: new Set() },
       toolsDigest: null,
       step: null,
       sseClients: new Set(),
@@ -1249,8 +1317,11 @@ export function createBridge({
     if (patch.schemas !== undefined) route.schemas = Array.isArray(patch.schemas) ? patch.schemas : [];
     if (patch.step !== undefined) route.step = patch.step;
     // Metadata-only updates (model/contextWindow) must not rebuild and re-hash every tool schema.
-    if (patch.schemas !== undefined || patch.step !== undefined || route.toolsDigest === null) {
-      refreshRouteTools(route, { pushIfChanged: true });
+    // Schema/step binds can carry in-place mutations, so they force a rebuild and let the digest
+    // decide whether a list_changed push is actually warranted.
+    const toolsChangedInput = patch.schemas !== undefined || patch.step !== undefined;
+    if (toolsChangedInput || route.toolsDigest === null) {
+      refreshRouteTools(route, { pushIfChanged: true, force: toolsChangedInput });
     }
     return true;
   }
@@ -1278,13 +1349,16 @@ export function createBridge({
   function notifyToolsChanged(token) {
     const route = routes.get(token);
     if (!route) return;
-    refreshRouteTools(route, { pushIfChanged: true });
+    // Explicit change notification may follow an in-place mutation of the live schema objects,
+    // which the shallow snapshot cannot see: force the rebuild and let the digest suppress
+    // list_changed when nothing actually changed.
+    refreshRouteTools(route, { pushIfChanged: true, force: true });
   }
 
   function notifyAllToolsChanged() {
     for (const route of routes.values()) {
       if (route.step != null) {
-        refreshRouteTools(route, { pushIfChanged: true });
+        refreshRouteTools(route, { pushIfChanged: true, force: true });
       }
     }
   }

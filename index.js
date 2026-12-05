@@ -9,7 +9,7 @@ export const inject = ['llm', 'subprocess', 'commands'];
 export const Config = Schema.object({
   executable: Schema.string().default('').volatile().description('官方 Codex CLI 路径或 PATH 中的命令。留空优先使用已安装的 ChatGPT.app 内置 CLI。'),
   codexHome: Schema.string().default('').volatile().description('Codex 配置目录（CODEX_HOME）绝对路径。留空使用 ~/.codex。'),
-  speedMode: Schema.union([Schema.const('standard'), Schema.const('fast')]).default('standard').volatile().description('速度模式：standard（标准）或 fast（加速，priority serviceTier）。'),
+  speedMode: Schema.union([Schema.const('standard'), Schema.const('fast')]).default('standard').volatile().description('速度模式：standard（标准）或 fast（加速，priority serviceTier）。这是配置的速度偏好，并非正在运行请求的实际档位；仅对之后新开始的 turn/调用生效，运行中的 turn 不变；须模型支持，后端是否实际采用未知。'),
   outputVerbosity: Schema.union([Schema.const('default'), Schema.const('low'), Schema.const('medium'), Schema.const('high')]).default('default').volatile().description('输出详略度：default（默认）、low（简略）、medium（适中）或 high（详细）。'),
   reasoningSummary: Schema.union([Schema.const('auto'), Schema.const('concise'), Schema.const('detailed'), Schema.const('none')]).default('auto').volatile().description('推理摘要：auto（自动）、concise（精简）、detailed（详细）或 none（无）。'),
   imageDetail: Schema.union([Schema.const('auto'), Schema.const('low'), Schema.const('high'), Schema.const('original')]).default('auto').volatile().description('图片细节等级：auto（自动）、low（低）、high（高）或 original（原图）。'),
@@ -53,7 +53,7 @@ async function status(open, signal, refreshModels, bridge) {
     if (client.config?.model) lines.push(`默认模型：${client.config.model}`);
     const prefs = open.preferences?.();
     const speedMode = prefs?.speedMode ?? open.speedMode?.();
-    lines.push(`速度模式：${speedMode === 'fast' ? '加速（Fast / priority）' : '标准'}`);
+    lines.push(`速度模式：${speedMode === 'fast' ? '加速（Fast / priority）' : '标准'}（配置偏好，非运行中请求的实际档位；运行中 turn 不变，后续新 turn/调用读取；须模型支持，后端是否实际采用未知）`);
     if (prefs?.outputVerbosity && prefs.outputVerbosity !== 'default') lines.push(`输出详略：${prefs.outputVerbosity}`);
     if (prefs?.reasoningSummary) lines.push(`推理摘要：${prefs.reasoningSummary}`);
     if (prefs?.imageDetail) lines.push(`图片细节：${prefs.imageDetail}`);
