@@ -9,6 +9,22 @@ import { createOpen, inspectCodexHome, nativeEnvironment, parseCodexTomlSummary 
 
 const APP_CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
 
+function applyMcpDisables(configResult, spec) {
+  const config = configResult?.config;
+  const servers = config?.mcp_servers;
+  if (!servers || typeof servers !== 'object') return configResult;
+  const disabled = new Set(spec.argv
+    .filter(arg => typeof arg === 'string' && arg.startsWith('mcp_servers.') && arg.endsWith('.enabled=false'))
+    .map(arg => arg.slice('mcp_servers.'.length, -'.enabled=false'.length)));
+  const next = { ...config, mcp_servers: {} };
+  for (const [name, entry] of Object.entries(servers)) {
+    next.mcp_servers[name] = disabled.has(name) || disabled.has(JSON.stringify(name))
+      ? { ...entry, enabled: false }
+      : entry;
+  }
+  return { ...configResult, config: next };
+}
+
 function mockSubprocess(configResult, options = {}) {
   const specs = [];
   const sent = [];
@@ -36,7 +52,7 @@ function mockSubprocess(configResult, options = {}) {
             if (!options.hangInit) stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
           }
           if (msg.method === 'config/read') {
-            if (!options.hangConfig) stdout.write(JSON.stringify({ id: msg.id, result: configResult }) + '\n');
+            if (!options.hangConfig) stdout.write(JSON.stringify({ id: msg.id, result: (options.ignoreMcpDisableFlags ? configResult : applyMcpDisables(configResult, spec)) }) + '\n');
           }
         }
       });
@@ -89,7 +105,8 @@ test('createOpen rejects missing/non-directory home, invalid config, cleans up c
       await assert.rejects(stat(sub.specs[0].cwd));
     }
 
-    // Accepts custom third-party providers (e.g. sub2api), custom endpoints, and existing MCP config without forcing openai.
+    // Accepts custom third-party providers (e.g. sub2api), custom endpoints, and an MCP server
+    // that config/read still reports enabled (disabled on one retry) without forcing openai.
     const validSub = mockSubprocess({
       config: {
         model_provider: 'sub2api', model: 'gpt-5.4', web_search: 'disabled',
@@ -131,9 +148,13 @@ test('createOpen rejects missing/non-directory home, invalid config, cleans up c
     assert.ok(!spec.argv.some(arg => arg.startsWith('model_verbosity=')));
     assert.equal(spec.env.NODE_USE_ENV_PROXY, undefined);
     assert.deepEqual(client.config, { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: null, serviceTier: null });
-    assert.ok((await stat(spec.cwd)).isDirectory());
+    // `demo` was not in the static TOML pre-scan, so config/read triggers exactly one retry.
+    assert.equal(validSub.specs.length, 2);
+    assert.ok(validSub.specs[1].argv.includes('mcp_servers.demo.enabled=false'));
+    assert.ok((await stat(validSub.specs[1].cwd)).isDirectory());
     await client.close();
     await assert.rejects(stat(spec.cwd));
+    await assert.rejects(stat(validSub.specs[1].cwd));
 
     // Volatile setting change takes effect dynamically and changes cacheKey.
     const key1 = openVolatile.cacheKey();
@@ -518,7 +539,7 @@ test('parseCodexTomlSummary, inspectCodexHome defaults, unconditional disableMcp
     });
 
     // Built-in openai provider with biliRelayUrl does NOT emit supports_websockets=false;
-    // disableMcpServers still runs without mcpBridgeUrl (skipping dsh_tools).
+    // disableMcpServers still runs without mcpBridgeUrl (dsh_tools is not exempted).
     const sub = mockSubprocess({
       config: { model_provider: 'openai', model: 'gpt-5.4', web_search: 'disabled', service_tier: 'fast' },
     });
@@ -530,7 +551,7 @@ test('parseCodexTomlSummary, inspectCodexHome defaults, unconditional disableMcp
     });
     const argv = sub.specs[0].argv;
     assert.ok(argv.includes('mcp_servers.root_dotted.enabled=false'));
-    assert.ok(!argv.includes('mcp_servers.dsh_tools.enabled=false'));
+    assert.ok(argv.includes('mcp_servers.dsh_tools.enabled=false'));
     assert.ok(argv.includes('model_providers.openai.base_url="http://127.0.0.1:54321/bili-relay/tok"'));
     assert.ok(!argv.includes('model_providers.openai.supports_websockets=false'));
     assert.equal(client.config.serviceTier, 'fast');
@@ -580,6 +601,55 @@ test('parseCodexTomlSummary accepts quoted keys, dotted/inline model_providers a
     const client = await open(undefined, { disableMcpServers: ['a', 'b.c'] });
     assert.equal(client.executable, '/bin/codex');
     await client.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('parseCodexTomlSummary collects project MCP servers and multi-line inline tables', () => {
+  const toml = [
+    'mcp_servers = {',
+    '  alpha = { command = "node" },',
+    '  "beta.gamma" = { url = "http://127.0.0.1:9" }',
+    '}',
+    'projects."/repo".mcp_servers.dotted = { command = "node" }',
+    '[projects."/repo2".mcp_servers.proj_srv]',
+    'command = "npx"',
+  ].join('\n');
+  const parsed = parseCodexTomlSummary(toml);
+  assert.deepEqual(parsed.mcpServers.sort(), ['alpha', 'beta.gamma', 'dotted', 'proj_srv']);
+});
+
+test('open() disables MCP servers config/read still reports enabled, then fails closed', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-guard-'));
+  try {
+    const report = {
+      config: {
+        model_provider: 'openai', web_search: 'disabled',
+        mcp_servers: { hidden: { enabled: true }, off: { enabled: false } },
+      },
+    };
+    const sub = mockSubprocess(report);
+    const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const client = await open();
+    assert.equal(sub.specs.length, 2);
+    assert.ok(!sub.specs[0].argv.includes('mcp_servers.hidden.enabled=false'));
+    assert.ok(sub.specs[1].argv.includes('mcp_servers.hidden.enabled=false'));
+    assert.ok(!sub.specs[1].argv.includes('mcp_servers.off.enabled=false'));
+    await client.close();
+    await assert.rejects(stat(sub.specs[0].cwd));
+    await assert.rejects(stat(sub.specs[1].cwd));
+
+    // A Codex that ignores the retry overrides must not leave the server enabled for the turn.
+    const stubborn = mockSubprocess(report, { ignoreMcpDisableFlags: true });
+    const openStubborn = createOpen(stubborn, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const err = await openStubborn().catch(error => error);
+    assert.match(err.message, /独立文字聊天设置/);
+    assert.equal(err.code, 'CODEX_PROTOCOL_MISMATCH');
+    assert.equal(stubborn.specs.length, 2);
+    assert.ok(stubborn.specs[1].argv.includes('mcp_servers.hidden.enabled=false'));
+    await assert.rejects(stat(stubborn.specs[0].cwd));
+    await assert.rejects(stat(stubborn.specs[1].cwd));
   } finally {
     await rm(root, { recursive: true, force: true });
   }

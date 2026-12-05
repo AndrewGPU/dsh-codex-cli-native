@@ -29,7 +29,7 @@ const PLUGIN_VERSION = (() => {
 const DEFER_TOOL_NAME = 'defer_execute_tool';
 const MAX_SCHEMA_DEPTH = 32;
 const SCHEMA_MAP_KEYS = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
-const LITERAL_SCHEMA_KEYS = new Set(['enum', 'const', 'default', 'examples']);
+const LITERAL_SCHEMA_KEYS = new Set(['enum', 'const', 'default']); // 'examples' is metadata, see sanitizeSchemaNode
 
 const relayHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
 const relayHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16 });
@@ -187,7 +187,12 @@ function sanitizeSchemaNode(node, seen, depth) {
     }
     const out = {};
     for (const [k, v] of Object.entries(node)) {
-      if (k === '$schema' || k === 'title') continue; // strip redundant metadata keys at every level
+      // Redundant metadata keys only cost tokens and never affect validation. `examples` is
+      // stripped as metadata too; a property literally named `examples` survives because
+      // SCHEMA_MAP_KEYS recurses into its parent `properties` map.
+      if (k === '$schema' || k === 'title' || k === '$id' || k === '$comment' || k === 'examples') continue;
+      // OpenAPI 3.0 `nullable` is rejected by strict JSON Schema validators; normalize it below.
+      if (k === 'nullable') continue;
       if (k === 'items' && Array.isArray(v)) {
         // Tuple schemas (items: [...]) are not valid JSON Schema for Codex CLI and get silently
         // dropped; normalize them to a single schema so the tool stays advertised.
@@ -205,6 +210,10 @@ function sanitizeSchemaNode(node, seen, depth) {
       } else {
         out[k] = sanitizeSchemaNode(v, seen, depth + 1);
       }
+    }
+    if (node.nullable === true) {
+      if (typeof out.type === 'string' && out.type !== 'null') out.type = [out.type, 'null'];
+      else if (Array.isArray(out.type) && !out.type.includes('null')) out.type = [...out.type, 'null'];
     }
     if (out.type === 'array' && (out.items === undefined || out.items === null)) {
       out.items = {};
@@ -268,10 +277,15 @@ function buildInputSchema(params) {
       const required = Array.isArray(branch.required) ? branch.required : [];
       commonRequired = commonRequired === null ? required : commonRequired.filter(key => required.includes(key));
     }
+    // A union branch may require a key it never declares; a dangling `required` entry makes the
+    // flattened root schema invalid and gets the whole tool rejected, so drop those keys.
+    const validRequired = commonRequired
+      ? commonRequired.filter(key => Object.hasOwn(mergedProps, key))
+      : null;
     return {
       type: 'object',
       properties: mergedProps,
-      ...(commonRequired && commonRequired.length ? { required: commonRequired } : {}),
+      ...(validRequired && validRequired.length ? { required: validRequired } : {}),
       ...(typeof sanitized.description === 'string' ? { description: sanitized.description } : {}),
     };
   }
@@ -463,9 +477,12 @@ function isCapabilityNotSelected(err, messageText) {
   return typeof messageText === 'string' && messageText.includes(CAPABILITY_NOT_SELECTED_CODE);
 }
 
-function buildDeferActivateArgs(targetToolName, schemas) {
+function buildDeferActivateArgs(targetToolName, schemas, fallbackSchemas) {
   if (targetToolName === DEFER_TOOL_NAME) return null;
-  const deferTool = Array.isArray(schemas) ? schemas.find(s => s?.name === DEFER_TOOL_NAME) : null;
+  const findDeferTool = list => (Array.isArray(list) ? list.find(s => s?.name === DEFER_TOOL_NAME) : null);
+  // The live schema list may not have republished the defer tool yet; the bind-time route
+  // schemas still describe its argument contract, so deferred plugin tools can auto-activate.
+  const deferTool = findDeferTool(schemas) ?? findDeferTool(fallbackSchemas);
   if (!deferTool) return null;
   const props = deferTool.parameters?.properties;
   const key = props && typeof props === 'object'
@@ -485,6 +502,17 @@ function extractResultText(result) {
   }
   if (typeof result.text === 'string') return result.text;
   if (typeof result.output === 'string') return result.output;
+  // An MCP result may carry only `structuredContent` (often beside an empty `content` array).
+  // Serialize that value directly instead of stringifying the whole { content, structuredContent }
+  // wrapper, which keeps the payload compact.
+  if (result.structuredContent !== undefined && result.structuredContent !== null) {
+    if (typeof result.structuredContent === 'string') return result.structuredContent;
+    try {
+      return JSON.stringify(result.structuredContent);
+    } catch {
+      // Not serializable: fall through to whole-result serialization.
+    }
+  }
   try {
     return JSON.stringify(result);
   } catch {
@@ -875,7 +903,7 @@ export function createBridge({
           ? (attempt.err instanceof Error ? attempt.err.message : String(attempt.err))
           : extractResultText(attempt.settled);
         const deferArgs = isDeferredError(errObj, msg) && !signal.aborted
-          ? buildDeferActivateArgs(dshName, route.liveSchemas)
+          ? buildDeferActivateArgs(dshName, route.liveSchemas, route.schemas)
           : null;
         if (deferArgs) {
           const act = await invokeOnce(DEFER_TOOL_NAME, deferArgs);
@@ -884,8 +912,13 @@ export function createBridge({
           }
         }
       }
-      // After every tool call (e.g. ops_discover_tools), re-check live schemas and push list_changed if needed.
-      refreshRouteTools(route, { pushIfChanged: true });
+      // Discovery/activation can mutate existing schema objects in place, which the shallow
+      // snapshot cannot see: always force a digest check for those tools so a changed schema still
+      // pushes notifications/tools/list_changed. Ordinary calls keep the cheap fast path.
+      refreshRouteTools(route, {
+        pushIfChanged: true,
+        force: dshName === 'ops_discover_tools' || dshName === DEFER_TOOL_NAME,
+      });
       step?.onActivity?.();
       onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'end' });
 

@@ -917,6 +917,137 @@ test('bridge refreshRouteTools shallow snapshot short-circuits unchanged schemas
   }
 });
 
+test('bridge trims schema metadata, normalizes nullable, and drops dangling root-union required keys', async () => {
+  const liveTools = [{
+    name: 'schema_tool',
+    description: 'Schema edge cases',
+    parameters: {
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      title: 'Root',
+      $id: 'urn:example:root',
+      $comment: 'token noise',
+      examples: [{ a: 1 }],
+      type: 'object',
+      properties: {
+        examples: { type: 'string', title: 'Examples property', examples: ['x'] },
+        title: { type: 'string' },
+        maybe: { type: 'string', nullable: true },
+        maybeList: { type: ['string', 'number'], nullable: true },
+      },
+    },
+  }, {
+    name: 'union_tool',
+    description: 'Root union',
+    parameters: {
+      oneOf: [
+        { type: 'object', properties: { a: { type: 'string' } }, required: ['ghost', 'a'] },
+        { type: 'object', properties: { b: { type: 'string' } }, required: ['a', 'ghost'] },
+      ],
+    },
+  }];
+  const bridge = createBridge({ getTools: () => ({ schemas: () => liveTools }) });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, { schemas: liveTools });
+    const list = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    const schemaTool = list.json.result.tools.find(t => t.name === 'schema_tool').inputSchema;
+    for (const key of ['$schema', '$id', '$comment', 'examples', 'title', 'nullable']) {
+      assert.equal(schemaTool[key], undefined, `${key} metadata must be stripped at the root`);
+    }
+    assert.equal(schemaTool.properties.examples.type, 'string', 'a property named examples must survive');
+    assert.equal(schemaTool.properties.examples.title, undefined, 'title metadata is stripped inside a schema');
+    assert.equal(schemaTool.properties.examples.examples, undefined, 'examples keyword is stripped inside a schema');
+    assert.equal(schemaTool.properties.title.type, 'string', 'a property named title must survive');
+    assert.deepEqual(schemaTool.properties.maybe.type, ['string', 'null'], 'nullable:true widens a scalar type');
+    assert.equal(schemaTool.properties.maybe.nullable, undefined, 'raw nullable must not reach the published schema');
+    assert.deepEqual(schemaTool.properties.maybeList.type, ['string', 'number', 'null'], 'nullable:true appends to a type array');
+
+    const unionTool = list.json.result.tools.find(t => t.name === 'union_tool').inputSchema;
+    assert.deepEqual(unionTool, {
+      type: 'object',
+      properties: { a: { type: 'string' }, b: { type: 'string' } },
+      required: ['a'],
+    }, 'dangling required keys must be filtered while a common declared key survives');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge returns structuredContent directly instead of an empty content wrapper', async () => {
+  const liveTools = [
+    { name: 'structured_obj', description: 'Obj', parameters: { type: 'object', properties: {} } },
+    { name: 'structured_str', description: 'Str', parameters: { type: 'object', properties: {} } },
+  ];
+  const toolsService = {
+    schemas: () => liveTools,
+    async execute(input) {
+      const structuredContent = input.name === 'structured_str' ? 'plain text result' : { ok: true, count: 2 };
+      return { results: [{ callId: input.callId, result: { content: [], structuredContent } }] };
+    },
+  };
+  const bridge = createBridge({ getTools: () => toolsService });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: liveTools,
+      step: { agent: {}, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const obj = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'structured_obj', arguments: {} } });
+    assert.deepEqual(obj.json.result.content, [{ type: 'text', text: '{"ok":true,"count":2}' }]);
+    assert.ok(!obj.raw.includes('structuredContent'), 'the empty content/structuredContent wrapper must not leak');
+    const str = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'structured_str', arguments: {} } });
+    assert.deepEqual(str.json.result.content, [{ type: 'text', text: 'plain text result' }]);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge forces a schema refresh after ops_discover_tools mutates an existing schema in place', async () => {
+  const liveTools = [
+    { name: 'ops_discover_tools', description: 'Activate tools', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
+    { name: 'plugin_tool', description: 'Plugin tool', parameters: { type: 'object', properties: { a: { type: 'string' } } } },
+  ];
+  const toolsService = {
+    schemas: () => liveTools,
+    async execute(input) {
+      if (input.name === 'ops_discover_tools') {
+        // Same array length and element identity: only a forced rebuild can observe this mutation.
+        liveTools[1].parameters.properties.b = { type: 'number' };
+        return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'activated' }] } }] };
+      }
+      return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'ok' }] } }] };
+    },
+  };
+  const bridge = createBridge({ getTools: () => toolsService });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: liveTools,
+      step: { agent: {}, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const sseEvents = [];
+    const sseReq = http.get(route.mcpUrl);
+    await new Promise(resolve => {
+      sseReq.on('response', res => {
+        res.on('data', chunk => {
+          if (chunk.toString('utf8').includes('notifications/tools/list_changed')) sseEvents.push(chunk.toString('utf8'));
+        });
+        resolve();
+      });
+    });
+    const call = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ops_discover_tools', arguments: { query: 'plugin' } } });
+    assert.equal(call.json.result.content[0].text, 'activated');
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(sseEvents.length, 1, 'in-place schema mutation must push exactly one list_changed');
+    const list = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    const plugin = list.json.result.tools.find(t => t.name === 'plugin_tool');
+    assert.equal(plugin.inputSchema.properties.b.type, 'number', 'mutated property must be republished');
+    sseReq.destroy();
+  } finally {
+    await bridge.close();
+  }
+});
+
 test('bridge honors imageDetail low and renders file/binary additionalContexts without base64 leakage', async () => {
   const binaryPayload = 'QUJD'.repeat(2000);
   let targetSeen = null;

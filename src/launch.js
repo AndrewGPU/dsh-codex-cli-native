@@ -144,6 +144,11 @@ function tomlInlinePairs(body) {
   return pairs;
 }
 
+function tomlLeafName(path) {
+  const match = /^("(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)/.exec(path.trim());
+  return match ? unquoteTomlString(match[1]) : null;
+}
+
 export function parseCodexTomlSummary(content) {
   const summary = {
     modelProvider: null,
@@ -156,8 +161,18 @@ export function parseCodexTomlSummary(content) {
   let table = '';
   let curProvider = null;
   const mcpSet = new Set();
+  let pendingMcpInline = null; // { text, braceStart } when a top-level/profiles inline table spans lines.
   for (const rawLine of content.split(/\r?\n/)) {
     const line = rawLine.trim();
+    if (pendingMcpInline) {
+      pendingMcpInline.text += ` ${line}`;
+      const body = tomlInlineBody(pendingMcpInline.text, pendingMcpInline.braceStart);
+      if (body !== null) {
+        for (const pair of tomlInlinePairs(body)) if (pair.key) mcpSet.add(pair.key);
+        pendingMcpInline = null;
+      }
+      continue;
+    }
     if (!line || line.startsWith('#')) continue;
     const tableMatch = /^\[([^\]]+)\](?:\s*#.*)?$/.exec(line);
     if (tableMatch) {
@@ -175,6 +190,12 @@ export function parseCodexTomlSummary(content) {
         const segMatch = /^(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))/.exec(rest);
         if (segMatch) {
           const name = segMatch[1] !== undefined ? unquoteTomlString(`"${segMatch[1]}"`) : (segMatch[2] ?? segMatch[3]);
+          if (name) mcpSet.add(name);
+        }
+      } else if (table.startsWith('projects.')) {
+        const projMcpMatch = /^projects\s*\.\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)\s*\.\s*mcp_servers\s*\.\s*(.+)$/.exec(table);
+        if (projMcpMatch) {
+          const name = tomlLeafName(projMcpMatch[1]);
           if (name) mcpSet.add(name);
         }
       } else {
@@ -203,6 +224,16 @@ export function parseCodexTomlSummary(content) {
           for (const pair of tomlInlinePairs(body)) if (pair.key) mcpSet.add(pair.key);
           continue;
         }
+        pendingMcpInline = { text: line, braceStart: mcpInlineMatch[0].length - 1 };
+        continue;
+      }
+    }
+    if (table === '') {
+      const projMcpKeyMatch = /^projects\s*\.\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)\s*\.\s*mcp_servers\s*\.\s*(.+)$/.exec(line);
+      if (projMcpKeyMatch) {
+        const name = tomlLeafName(projMcpKeyMatch[1]);
+        if (name) mcpSet.add(name);
+        continue;
       }
     }
     if (table === '') {
@@ -333,9 +364,17 @@ function readToolUsageWaitMs(value) {
   return Math.min(MAX_TOOL_USAGE_WAIT_MS, Math.max(MIN_TOOL_USAGE_WAIT_MS, Math.round(num)));
 }
 
-function checkNativeConfig(result) {
+function unexpectedEnabledMcpServers(config, allowDshTools) {
+  const servers = config?.mcp_servers;
+  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return [];
+  return Object.keys(servers).filter(name =>
+    servers[name]?.enabled !== false && (!allowDshTools || name !== 'dsh_tools'));
+}
+
+function checkNativeConfig(result, options = {}) {
   const config = result?.config;
-  if (!config || config.web_search !== 'disabled') {
+  if (!config || config.web_search !== 'disabled'
+    || unexpectedEnabledMcpServers(config, Boolean(options.allowDshTools)).length > 0) {
     throw codedError('Codex 未采用独立文字聊天设置。请检查 Codex 版本或配置。', 'CODEX_PROTOCOL_MISMATCH');
   }
   return {
@@ -381,7 +420,7 @@ export function createOpen(subprocess, config, lifetime) {
     if (!home?.isDirectory()) {
       throw codedError('Codex 登录/配置目录不存在或不可用。请检查 codexHome 路径后再试。', 'CODEX_CONFIG_INVALID');
     }
-    const cwd = await mkdtemp(join(tmpdir(), 'dsh-codex-cli-'));
+    let cwd = await mkdtemp(join(tmpdir(), 'dsh-codex-cli-'));
     const { outputVerbosity, idleTimeoutMs } = readPreferences();
     // MCP tool calls must be able to run as long as the turn heartbeat allows, otherwise a
     // legitimately long tool is killed at 600 s even when idleTimeoutSec is larger. The
@@ -391,7 +430,7 @@ export function createOpen(subprocess, config, lifetime) {
     const biliRelayUrl = typeof options?.biliRelayUrl === 'string' && options.biliRelayUrl ? options.biliRelayUrl : '';
     const upstream = options?.upstream ?? null;
     const disableMcpServers = Array.isArray(options?.disableMcpServers) ? options.disableMcpServers : [];
-    const args = [path, 'app-server', '--listen', 'stdio://',
+    const buildArgs = (disableNames) => [path, 'app-server', '--listen', 'stdio://',
       '-c', 'web_search="disabled"',
       '-c', 'analytics.enabled=false',
       '-c', 'include_permissions_instructions=false',
@@ -407,8 +446,8 @@ export function createOpen(subprocess, config, lifetime) {
       ...(outputVerbosity !== 'default' ? ['-c', `model_verbosity="${outputVerbosity}"`] : []),
       ...DISABLE_FEATURES.flatMap(feature => ['-c', `features.${feature}=false`]),
       ...DISABLE_TOOLS.flatMap(setting => ['-c', setting]),
-      ...disableMcpServers
-        .filter(name => typeof name === 'string' && name && name !== 'dsh_tools')
+      ...disableNames
+        .filter(name => typeof name === 'string' && name && (!mcpBridgeUrl || name !== 'dsh_tools'))
         .flatMap(name => ['-c', `mcp_servers.${tomlKeySegment(name)}.enabled=false`]),
       ...(mcpBridgeUrl ? [
         '-c', `mcp_servers.dsh_tools.url=${JSON.stringify(mcpBridgeUrl)}`,
@@ -458,19 +497,38 @@ export function createOpen(subprocess, config, lifetime) {
     if (onStartupAbort) requestSignal.addEventListener('abort', onStartupAbort, { once: true });
     try {
       signal.throwIfAborted();
-      client = await connectCodex({
-        subprocess: startupSubprocess,
-        argv: args,
-        cwd,
-        env: childEnv,
-        signal: persistent ? lifetime : signal,
-        capabilities,
-      });
-      if (persistent && requestSignal?.aborted) {
+      let disableNames = disableMcpServers;
+      let nativeResult;
+      for (let attempt = 0; ; attempt++) {
+        client = await connectCodex({
+          subprocess: startupSubprocess,
+          argv: buildArgs(disableNames),
+          cwd,
+          env: childEnv,
+          signal: persistent ? lifetime : signal,
+          capabilities,
+        });
+        if (persistent && requestSignal?.aborted) {
+          await client.close();
+          requestSignal.throwIfAborted();
+        }
+        const result = await client.request('config/read', { includeLayers: false, cwd });
+        signal.throwIfAborted();
+        const unexpected = unexpectedEnabledMcpServers(result?.config, Boolean(mcpBridgeUrl));
+        if (!unexpected.length) {
+          nativeResult = result;
+          break;
+        }
+        // Servers the TOML pre-scan could not see: retry once with them disabled, then fail
+        // closed instead of leaving a foreign MCP server enabled for the turn.
         await client.close();
-        requestSignal.throwIfAborted();
+        client = null;
+        await discardCwd();
+        if (attempt > 0) throw codedError('Codex 未采用独立文字聊天设置。请检查 Codex 版本或配置。', 'CODEX_PROTOCOL_MISMATCH');
+        cwd = await mkdtemp(join(tmpdir(), 'dsh-codex-cli-'));
+        disableNames = [...new Set([...disableNames, ...unexpected])];
       }
-      const effectiveConfig = checkNativeConfig(await client.request('config/read', { includeLayers: false, cwd }));
+      const effectiveConfig = checkNativeConfig(nativeResult, { allowDshTools: Boolean(mcpBridgeUrl) });
       signal.throwIfAborted();
       return { ...client, executable: path, config: effectiveConfig, close: async () => { try { await client.close(); } finally { await discardCwd(); } } };
     } catch (error) {
