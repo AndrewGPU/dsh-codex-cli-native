@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createBridge, readBiliOriginSync } from '../src/bridge.js';
+
+const MAX_MCP_BODY_BYTES_EXPECTED = 8 * 1024 * 1024;
 
 function httpPostJson(url, body, headers = {}) {
   return new Promise((resolve, reject) => {
@@ -444,13 +447,12 @@ test('bridge scopes schemas via step.toolSet, normalizes nested/oneOf/array sche
       },
     });
     const unionTool = list1.json.result.tools.find(t => t.name === 'union_tool');
-    assert.equal(unionTool.inputSchema.type, undefined);
-    assert.equal(unionTool.inputSchema.properties, undefined);
-    assert.equal(unionTool.inputSchema.title, undefined);
-    assert.deepEqual(unionTool.inputSchema.oneOf, [
-      { type: 'object', properties: { a: { type: 'string' } } },
-      { type: 'object', properties: { b: { type: 'number' } } },
-    ]);
+    // Root oneOf/anyOf is flattened to a plain object schema: OpenAI /v1/responses rejects a
+    // top-level union without `type: "object"`.
+    assert.deepEqual(unionTool.inputSchema, {
+      type: 'object',
+      properties: { a: { type: 'string' }, b: { type: 'number' } },
+    });
 
     // tools/call resolves image attachments, handles offloaded fallback, appends additionalContexts, and calls onToolStart/onToolEnd.
     const callOk = await httpPostJson(activeRoute.mcpUrl, {
@@ -505,6 +507,314 @@ test('bridge scopes schemas via step.toolSet, normalizes nested/oneOf/array sche
     await new Promise(r => setTimeout(r, 30));
     assert.ok(sseEvents.length >= 1, 'expected notifyAllToolsChanged to push list_changed');
     sseReq.destroy();
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge normalizes tuple items, flattens root anyOf, and dedupes duplicate tool names', async () => {
+  const schemas = [
+    { name: 'dup_tool', description: 'first', parameters: { type: 'object', properties: { x: { type: 'string' } } } },
+    { name: 'dup_tool', description: 'second', parameters: { type: 'object', properties: { y: { type: 'string' } } } },
+    {
+      name: 'tuple_tool',
+      description: 'Tuple items',
+      parameters: {
+        type: 'object',
+        properties: {
+          list: { type: 'array', items: [{ type: 'string' }, { type: 'number' }] },
+          bare: { type: 'array', items: [] },
+          single: { type: 'array', items: [{ type: 'string' }] },
+        },
+      },
+    },
+    {
+      name: 'anyof_tool',
+      description: 'Root anyOf',
+      parameters: {
+        anyOf: [
+          { type: 'object', properties: { a: { type: 'string' } }, required: ['a'] },
+          { type: 'object', properties: { b: { type: 'number' } }, required: ['a'] },
+        ],
+        description: 'Root anyOf',
+      },
+    },
+  ];
+  const bridge = createBridge({ getTools: () => ({ schemas: () => schemas }) });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas,
+      step: { agent: { id: 'agent_1' }, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const list = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    const tools = list.json.result.tools;
+    assert.deepEqual(tools.map(t => t.name), ['dup_tool', 'tuple_tool', 'anyof_tool']);
+    assert.equal(tools[0].description, 'first', 'duplicate tool names keep the first declaration');
+
+    // Tuple `items` arrays make Codex CLI silently drop the tool, so they normalize to one schema.
+    const tupleProps = tools[1].inputSchema.properties;
+    assert.deepEqual(tupleProps.list.items, { anyOf: [{ type: 'string' }, { type: 'number' }] });
+    assert.deepEqual(tupleProps.bare.items, {});
+    assert.deepEqual(tupleProps.single.items, { type: 'string' });
+
+    // OpenAI /v1/responses rejects a top-level union without `type: "object"`.
+    assert.deepEqual(tools[2].inputSchema, {
+      type: 'object',
+      properties: { a: { type: 'string' }, b: { type: 'number' } },
+      required: ['a'],
+      description: 'Root anyOf',
+    });
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge prefers live tools service schemas when the step has no toolSet', async () => {
+  const liveTools = [{ name: 'live_one', description: 'Live one', parameters: { type: 'object', properties: {} } }];
+  const staleTools = [{ name: 'stale_tool', description: 'Bind-time', parameters: { type: 'object', properties: {} } }];
+  const toolsService = { schemas: () => liveTools };
+  const bridge = createBridge({ getTools: () => toolsService });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: staleTools,
+      step: { agent: { id: 'agent_1' }, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const list1 = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    assert.deepEqual(list1.json.result.tools.map(t => t.name), ['live_one'], 'live schemas beat bind-time schemas');
+
+    // Dynamic additions must reach Codex without a toolSet (tools/change path).
+    liveTools.push({ name: 'live_two', description: 'Live two', parameters: { type: 'object', properties: {} } });
+    bridge.notifyToolsChanged(route.token);
+    const list2 = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    assert.deepEqual(list2.json.result.tools.map(t => t.name), ['live_one', 'live_two']);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge formats file blocks, remote image URLs, offloaded image paths, and never leaks binary base64', async () => {
+  const binaryPayload = 'QUJD'.repeat(2000);
+  const toolsService = {
+    schemas: () => [{ name: 'content_tool', description: 'Content', parameters: { type: 'object', properties: {} } }],
+    async execute(input) {
+      return {
+        results: [{
+          callId: input.callId,
+          result: {
+            content: [
+              { type: 'file', attachment: { name: 'report.pdf', bytes: 2048 } },
+              { type: 'image', url: 'https://example.test/pic.png' },
+              { type: 'image', attachment: { attachmentId: 'att_known', name: 'shot.png' }, offloaded: true },
+              { type: 'image', attachment: { attachmentId: 'att_unknown' }, offloaded: true },
+              { type: 'audio', data: binaryPayload },
+              { type: 'blob', data: binaryPayload },
+            ],
+          },
+        }],
+      };
+    },
+  };
+  const attachments = {
+    imageHostPath: ref => (ref?.attachmentId === 'att_known' ? '/tmp/readonly-shot.png' : undefined),
+    async readImageRequest() { throw new Error('must not be called for offloaded images'); },
+  };
+  const bridge = createBridge({ getTools: () => toolsService, getAttachments: () => attachments });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: toolsService.schemas(),
+      step: { agent: { id: 'agent_1' }, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const call = await httpPostJson(route.mcpUrl, {
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'content_tool', arguments: {} },
+    });
+    assert.deepEqual(call.json.result.content, [
+      { type: 'text', text: '[File "report.pdf" (2048 bytes)]' },
+      { type: 'text', text: '[Image URL: https://example.test/pic.png]' },
+      { type: 'text', text: '[Image "shot.png" offloaded; read-only copy at "/tmp/readonly-shot.png"]' },
+      { type: 'text', text: '[image unavailable]' },
+      { type: 'text', text: '[audio content omitted]' },
+      { type: 'text', text: '[blob content omitted]' },
+    ]);
+    // A JSON.stringify fallback would push the whole base64 payload into the model context.
+    assert.ok(!call.raw.includes('QUJDQUJD'), 'binary payload must not leak into the tool result');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge fires onToolEnd after unbindStep removes the step mid-call', async () => {
+  let release;
+  const released = new Promise(resolve => { release = resolve; });
+  const events = [];
+  const toolsService = {
+    schemas: () => [{ name: 'slow_tool', description: 'Slow', parameters: { type: 'object', properties: {} } }],
+    async execute(input) {
+      await released;
+      return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'done' }] } }] };
+    },
+  };
+  const bridge = createBridge({ getTools: () => toolsService });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: toolsService.schemas(),
+      step: {
+        agent: { id: 'agent_1' },
+        signal: new AbortController().signal,
+        runInInitiator: fn => fn(),
+        onToolStart: () => events.push('start'),
+        onToolEnd: () => events.push('end'),
+      },
+    });
+    const pending = httpPostJson(route.mcpUrl, {
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'slow_tool', arguments: {} },
+    });
+    for (let i = 0; i < 100 && events.length === 0; i++) await new Promise(r => setTimeout(r, 5));
+    assert.deepEqual(events, ['start'], 'call must be in flight before unbindStep');
+    bridge.unbindStep(route.token);
+    release();
+    const res = await pending;
+    assert.equal(res.json.result.content[0].text, 'done');
+    assert.deepEqual(events, ['start', 'end'], 'onToolEnd must still fire so active tool calls reach zero');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge aborts an in-flight tool call on notifications/cancelled', async () => {
+  let startedResolve;
+  const started = new Promise(resolve => { startedResolve = resolve; });
+  let capturedSignal;
+  const toolsService = {
+    schemas: () => [{ name: 'slow_tool', description: 'Slow', parameters: { type: 'object', properties: {} } }],
+    execute(input) {
+      capturedSignal = input.signal;
+      startedResolve();
+      return new Promise((resolve, reject) => {
+        input.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    },
+  };
+  const bridge = createBridge({ getTools: () => toolsService });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: toolsService.schemas(),
+      step: { agent: { id: 'agent_1' }, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const pending = httpPostJson(route.mcpUrl, {
+      jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'slow_tool', arguments: {} },
+    });
+    await started;
+    const cancel = await httpPostJson(route.mcpUrl, {
+      jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 7 },
+    });
+    assert.equal(cancel.status, 202);
+    const res = await pending;
+    assert.equal(res.json.result.isError, true);
+    assert.equal(res.json.result.content[0].text, 'aborted');
+    assert.equal(capturedSignal.aborted, true, 'cancelled call must abort the request-scoped signal');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge appends a next-turn hint when a tool reports CAPABILITY_NOT_SELECTED', async () => {
+  const hint = '(Newly discovered dsh-ops tools become callable on the next host turn; finish this turn before invoking them.)';
+  const toolsService = {
+    schemas: () => [{ name: 'cap_tool', description: 'Cap', parameters: { type: 'object', properties: {} } }],
+    async execute(input) {
+      if (input.arguments?.mode === 'throw') throw new Error('CAPABILITY_NOT_SELECTED: tool not available');
+      return {
+        results: [{
+          callId: input.callId,
+          result: { isError: true, code: 'CAPABILITY_NOT_SELECTED', content: [{ type: 'text', text: 'tool not selected' }] },
+        }],
+      };
+    },
+  };
+  const bridge = createBridge({ getTools: () => toolsService });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: toolsService.schemas(),
+      step: { agent: { id: 'agent_1' }, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const settled = await httpPostJson(route.mcpUrl, {
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'cap_tool', arguments: {} },
+    });
+    assert.equal(settled.json.result.isError, true);
+    const texts = settled.json.result.content.filter(c => c.type === 'text').map(c => c.text);
+    assert.ok(texts.some(t => t.endsWith(hint)), 'hint must be appended to the model-visible error text');
+
+    const thrown = await httpPostJson(route.mcpUrl, {
+      jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'cap_tool', arguments: { mode: 'throw' } },
+    });
+    assert.equal(thrown.json.result.isError, true);
+    assert.ok(thrown.json.result.content[0].text.endsWith(hint));
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge.createRoute rejects when close() races the pending listen', async () => {
+  const bridge = createBridge({ getTools: () => ({ schemas: () => [], execute: async () => ({ results: [] }) }) });
+  const pending = bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+  await bridge.close();
+  await assert.rejects(pending, /Bridge has been closed/);
+  assert.equal(bridge.status().listening, false, 'a raced close() must not resurrect the bridge');
+});
+
+test('bridge rejects oversized MCP bodies immediately and closes the connection', async () => {
+  const bridge = createBridge({ getTools: () => ({ schemas: () => [], execute: async () => ({ results: [] }) }) });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    const u = new URL(route.mcpUrl);
+    // Raw socket: the bridge must answer before the declared 20MB body arrives, so the HTTP client's
+    // own EPIPE/RST handling would race the response. Here we stop writing right at the 8MB limit.
+    const res = await new Promise((resolve, reject) => {
+      let settled = false;
+      const sock = net.connect({ host: u.hostname, port: Number(u.port) }, () => {
+        sock.write(`POST ${u.pathname} HTTP/1.1\r\nHost: ${u.hostname}:${u.port}\r\nContent-Type: application/json\r\nContent-Length: ${20 * 1024 * 1024}\r\nConnection: keep-alive\r\n\r\n`);
+        const chunk = Buffer.alloc(1024 * 1024, 'x');
+        for (let i = 0; i < 8; i++) sock.write(chunk);
+        sock.write('x'); // one byte past the 8MB limit
+      });
+      sock.setEncoding('utf8');
+      let raw = '';
+      const finish = (value, err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) { sock.destroy(); reject(err); return; }
+        sock.destroy();
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(null, new Error('413 was not sent before the slow body finished')), 5000);
+      sock.on('data', chunk => {
+        raw += chunk;
+        const headEnd = raw.indexOf('\r\n\r\n');
+        if (headEnd === -1) return;
+        const head = raw.slice(0, headEnd).split('\r\n');
+        const status = Number(head[0].split(' ')[1]);
+        const headers = {};
+        for (const line of head.slice(1)) {
+          const idx = line.indexOf(':');
+          if (idx > 0) headers[line.slice(0, idx).toLowerCase()] = line.slice(idx + 1).trim();
+        }
+        const body = raw.slice(headEnd + 4);
+        const expected = Number(headers['content-length'] || 0);
+        if (body.length >= expected) finish({ status, headers, body });
+      });
+      sock.on('error', () => { finish(null, new Error('connection errored before the 413 response')); });
+      sock.on('close', () => finish(null, new Error('connection closed without a 413 response')));
+    });
+    assert.equal(res.status, 413);
+    assert.equal(res.headers.connection, 'close');
+    assert.deepEqual(JSON.parse(res.body), { error: 'request body too large' });
   } finally {
     await bridge.close();
   }

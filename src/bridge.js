@@ -32,6 +32,10 @@ const DEFERRED_ERROR_PATTERNS = [
   /\bdeferred\s+and\s+not\s+yet\s+loaded\b/i,
   /\bnot\s+yet\s+loaded\b[\s\S]*\bdefer_execute_tool\b/i,
 ];
+const CAPABILITY_NOT_SELECTED_CODE = 'CAPABILITY_NOT_SELECTED';
+// Newly discovered dsh-ops tools only become callable on the next host turn; tell the model so it
+// finishes this Codex turn instead of retrying the same call in a loop and burning tokens.
+const CAPABILITY_NOT_SELECTED_HINT = '\n(Newly discovered dsh-ops tools become callable on the next host turn; finish this turn before invoking them.)';
 const DENIED_ERROR_CODES = new Set([
   'PERMISSION_DENIED',
   'E_PERMISSION_DENIED',
@@ -172,7 +176,13 @@ function sanitizeSchemaNode(node, seen, depth) {
     const out = {};
     for (const [k, v] of Object.entries(node)) {
       if (k === '$schema' || k === 'title') continue; // strip redundant metadata keys at every level
-      if (SCHEMA_MAP_KEYS.has(k) && v && typeof v === 'object' && !Array.isArray(v)) {
+      if (k === 'items' && Array.isArray(v)) {
+        // Tuple schemas (items: [...]) are not valid JSON Schema for Codex CLI and get silently
+        // dropped; normalize them to a single schema so the tool stays advertised.
+        if (v.length === 0) out.items = {};
+        else if (v.length === 1) out.items = sanitizeSchemaNode(v[0], seen, depth + 1);
+        else out.items = { anyOf: v.map(item => sanitizeSchemaNode(item, seen, depth + 1)) };
+      } else if (SCHEMA_MAP_KEYS.has(k) && v && typeof v === 'object' && !Array.isArray(v)) {
         const mapped = {};
         for (const [propKey, propVal] of Object.entries(v)) {
           mapped[propKey] = sanitizeSchemaNode(propVal, seen, depth + 1);
@@ -199,7 +209,30 @@ function buildInputSchema(params) {
   }
   const sanitized = sanitizeSchemaNode(params, new Set(), 0);
   if ((Array.isArray(sanitized.oneOf) || Array.isArray(sanitized.anyOf)) && typeof sanitized.type !== 'string') {
-    return sanitized;
+    // OpenAI /v1/responses rejects a root schema that carries oneOf/anyOf without a top-level
+    // type: "object", so flatten object branches instead of dropping the tool with a 400.
+    const branches = [
+      ...(Array.isArray(sanitized.oneOf) ? sanitized.oneOf : []),
+      ...(Array.isArray(sanitized.anyOf) ? sanitized.anyOf : []),
+    ];
+    const objectBranches = branches.filter(branch => branch && typeof branch === 'object' && !Array.isArray(branch)
+      && (branch.type === 'object' || (branch.properties && typeof branch.properties === 'object')));
+    const mergedProps = {};
+    for (const branch of objectBranches) {
+      const props = branch.properties;
+      if (props && typeof props === 'object' && !Array.isArray(props)) Object.assign(mergedProps, props);
+    }
+    let commonRequired = null;
+    for (const branch of objectBranches) {
+      const required = Array.isArray(branch.required) ? branch.required : [];
+      commonRequired = commonRequired === null ? required : commonRequired.filter(key => required.includes(key));
+    }
+    return {
+      type: 'object',
+      properties: mergedProps,
+      ...(commonRequired && commonRequired.length ? { required: commonRequired } : {}),
+      ...(typeof sanitized.description === 'string' ? { description: sanitized.description } : {}),
+    };
   }
   return {
     ...sanitized,
@@ -212,11 +245,14 @@ function buildInputSchema(params) {
 
 function buildToolEntries(schemas) {
   const used = new Set();
+  const seenDsh = new Set();
   const entries = [];
   const nameToDsh = new Map();
   if (!Array.isArray(schemas)) return { entries, nameToDsh };
   for (const tool of schemas) {
     if (!text(tool?.name)) continue;
+    if (seenDsh.has(tool.name)) continue; // first occurrence wins, matching adapter.js
+    seenDsh.add(tool.name);
     const base = shortenMcpToolName(sanitizeMcpToolName(tool.name) || 'tool', tool.name);
     let mcpName = base;
     for (let suffix = 2; used.has(mcpName); suffix++) {
@@ -274,8 +310,12 @@ function readRequestBody(req, maxBytes) {
       if (tooLarge) return;
       total += chunk.length;
       if (total > maxBytes) {
+        // Fail fast: stop consuming and release the request instead of letting a slow oversized
+        // body pin the loopback connection while it streams the rest of its payload.
         tooLarge = true;
         chunks.length = 0;
+        req.pause();
+        settle(() => resolve({ tooLarge: true, buffer: Buffer.alloc(0) }));
         return;
       }
       chunks.push(chunk);
@@ -356,6 +396,19 @@ function isDeferredError(err, messageText) {
   return DEFERRED_ERROR_PATTERNS.some(re => re.test(messageText));
 }
 
+function isCapabilityNotSelected(err, messageText) {
+  for (const node of errorChain(err)) {
+    if (
+      upperString(node.code) === CAPABILITY_NOT_SELECTED_CODE
+      || upperString(node.errorCode) === CAPABILITY_NOT_SELECTED_CODE
+      || upperString(node.reason) === CAPABILITY_NOT_SELECTED_CODE
+    ) {
+      return true;
+    }
+  }
+  return typeof messageText === 'string' && messageText.includes(CAPABILITY_NOT_SELECTED_CODE);
+}
+
 function buildDeferActivateArgs(targetToolName, schemas) {
   if (targetToolName === DEFER_TOOL_NAME) return null;
   const deferTool = Array.isArray(schemas) ? schemas.find(s => s?.name === DEFER_TOOL_NAME) : null;
@@ -405,7 +458,21 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
       if (!block || typeof block !== 'object') continue;
       if (block.type === 'text' && typeof block.text === 'string') {
         items.push({ type: 'text', text: block.text });
+      } else if (block.type === 'file') {
+        items.push({ type: 'text', text: `[File "${block.attachment?.name || 'file'}" (${block.attachment?.bytes ?? 0} bytes)]` });
       } else if (block.type === 'image') {
+        if (block.offloaded === true) {
+          const hostPath = block.attachment && typeof attachments?.imageHostPath === 'function'
+            ? attachments.imageHostPath(block.attachment)
+            : undefined;
+          items.push({
+            type: 'text',
+            text: text(hostPath)
+              ? `[Image "${block.attachment?.name || 'image'}" offloaded; read-only copy at "${hostPath}"]`
+              : '[image unavailable]',
+          });
+          continue;
+        }
         let data = typeof block.data === 'string' && block.data.length > 0 ? block.data : '';
         let mimeType = text(block.mimeType) ? block.mimeType : (text(block.mediaType) ? block.mediaType : 'image/png');
         if (!data && typeof block.url === 'string') {
@@ -418,8 +485,11 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
         }
         if (data) {
           pushImage(data, mimeType);
+        } else if (typeof block.url === 'string' && block.url.length > 0 && !/^data:/i.test(block.url)) {
+          // Remote image URLs cannot be inlined; surface the URL instead of silently dropping it.
+          items.push({ type: 'text', text: `[Image URL: ${block.url}]` });
         } else if (!block.url && block.attachment) {
-          if (block.offloaded === true || typeof attachments?.readImageRequest !== 'function') {
+          if (typeof attachments?.readImageRequest !== 'function') {
             items.push({ type: 'text', text: '[image unavailable]' });
           } else if (imageBytes >= MAX_MCP_INLINE_IMAGE_BYTES) {
             items.push({ type: 'text', text: '[image omitted: inline size budget exceeded]' });
@@ -440,6 +510,14 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
             }
           }
         }
+      } else if (
+        typeof block.data === 'string'
+        || block.type === 'audio'
+        || block.type === 'blob'
+        || block.type === 'resource'
+      ) {
+        // Never fall through to extractResultText(result) JSON: raw binary/base64 would flood context.
+        items.push({ type: 'text', text: `[${String(block.type || 'binary')} content omitted]` });
       }
     }
   }
@@ -603,16 +681,19 @@ export function createBridge({
         // Fall back to step/options schemas.
       }
     }
-    if (Array.isArray(route.schemas) && route.schemas.length > 0) {
-      return route.schemas;
-    }
-    if (toolsSvc && typeof toolsSvc.schemas === 'function') {
+    // No strict toolSet gate: prefer the live tool service so tools added mid-turn
+    // (tools/change, dynamic discovery) reach Codex via notifications/tools/list_changed,
+    // then fall back to the schemas captured at bind time.
+    if (route.step && toolsSvc && typeof toolsSvc.schemas === 'function') {
       try {
         const live = toolsSvc.schemas(agent);
         if (Array.isArray(live) && live.length > 0) return live;
       } catch {
-        // Fall back to empty list.
+        // Fall back to bind-time schemas.
       }
+    }
+    if (Array.isArray(route.schemas) && route.schemas.length > 0) {
+      return route.schemas;
     }
     return [];
   }
@@ -708,12 +789,20 @@ export function createBridge({
       }
       // After every tool call (e.g. ops_discover_tools), re-check live schemas and push list_changed if needed.
       refreshRouteTools(route, { pushIfChanged: true });
-      route.step?.onActivity?.();
+      step?.onActivity?.();
       onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'end' });
 
       if (attempt.err !== undefined) {
         const message = attempt.err instanceof Error ? attempt.err.message : String(attempt.err);
-        return { content: [{ type: 'text', text: message || 'Tool execution failed.' }], isError: true };
+        const errorText = message || 'Tool execution failed.';
+        return {
+          content: [{
+            type: 'text',
+            text: errorText
+              + (isCapabilityNotSelected(attempt.err, errorText) ? CAPABILITY_NOT_SELECTED_HINT : ''),
+          }],
+          isError: true,
+        };
       }
       const isError = attempt.settled?.isError === true;
       const content = await formatMcpContent(attempt.settled, {
@@ -721,13 +810,30 @@ export function createBridge({
         signal,
         additionalContexts: attempt.additionalContexts,
       });
+      if (isError && isCapabilityNotSelected(attempt.settled, extractResultText(attempt.settled))) {
+        const hintText = CAPABILITY_NOT_SELECTED_HINT.trim();
+        const settledText = extractResultText(attempt.settled);
+        let appended = typeof settledText === 'string' && settledText.includes(hintText);
+        for (let i = content.length - 1; i >= 0 && !appended; i--) {
+          if (content[i]?.type === 'text' && typeof content[i].text === 'string') {
+            if (content[i].text.includes(hintText)) {
+              appended = true;
+              break;
+            }
+            content[i] = { ...content[i], text: content[i].text + CAPABILITY_NOT_SELECTED_HINT };
+            appended = true;
+            break;
+          }
+        }
+        if (!appended) content.push({ type: 'text', text: CAPABILITY_NOT_SELECTED_HINT.slice(1) });
+      }
       return { content, ...(isError ? { isError: true } : {}) };
     } catch (err) {
       onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'end' });
       const message = err instanceof Error ? err.message : String(err);
       return { content: [{ type: 'text', text: message || 'Tool execution failed.' }], isError: true };
     } finally {
-      route.step?.onToolEnd?.();
+      step?.onToolEnd?.();
     }
   }
 
@@ -737,6 +843,14 @@ export function createBridge({
     }
     const hasId = Object.hasOwn(msg, 'id');
     const method = msg.method;
+    if (method === 'notifications/cancelled') {
+      const requestId = msg.params?.requestId;
+      if (requestId !== undefined) {
+        // Stop the in-flight tool execution so a cancelled call cannot keep billing/generating.
+        route.inFlightCalls.get(String(requestId))?.abort();
+      }
+      return null;
+    }
     if (!hasId) return null; // JSON-RPC notification -> 202
     if (method === 'initialize') {
       return {
@@ -757,8 +871,19 @@ export function createBridge({
       return { jsonrpc: '2.0', id: msg.id, result: { tools: entries } };
     }
     if (method === 'tools/call') {
-      const result = await handleMcpToolCall(route, msg.params, reqAbortSignal);
-      return { jsonrpc: '2.0', id: msg.id, result };
+      const callAbort = new AbortController();
+      const callKey = String(msg.id);
+      route.inFlightCalls.set(callKey, callAbort);
+      try {
+        const callSignal = reqAbortSignal
+          ? AbortSignal.any([callAbort.signal, reqAbortSignal])
+          : callAbort.signal;
+        const result = await handleMcpToolCall(route, msg.params, callSignal);
+        return { jsonrpc: '2.0', id: msg.id, result };
+      } finally {
+        // A duplicate msg.id may have replaced this controller; only remove our own entry.
+        if (route.inFlightCalls.get(callKey) === callAbort) route.inFlightCalls.delete(callKey);
+      }
     }
     if (method === 'resources/list') {
       return { jsonrpc: '2.0', id: msg.id, result: { resources: [] } };
@@ -808,7 +933,7 @@ export function createBridge({
     }
     const { tooLarge, buffer } = await readRequestBody(req, MAX_MCP_BODY_BYTES);
     if (tooLarge) {
-      writeJson(res, 413, { error: 'request body too large' });
+      writeJson(res, 413, { error: 'request body too large' }, { Connection: 'close' });
       return;
     }
     let parsed;
@@ -829,6 +954,7 @@ export function createBridge({
           const reply = await handleMcpRpcMessage(route, msg, abortController.signal);
           if (reply) responses.push(reply);
         }
+        if (res.writableEnded || res.destroyed) return; // client disappeared while the call ran
         if (!responses.length) {
           res.writeHead(202, { 'Mcp-Session-Id': route.token });
           res.end();
@@ -838,6 +964,7 @@ export function createBridge({
         return;
       }
       const reply = await handleMcpRpcMessage(route, parsed, abortController.signal);
+      if (res.writableEnded || res.destroyed) return; // write-back after disconnect throws on dead sockets
       if (!reply) {
         res.writeHead(202, { 'Mcp-Session-Id': route.token });
         res.end();
@@ -857,7 +984,7 @@ export function createBridge({
     }
     const { tooLarge, buffer } = await readRequestBody(req, MAX_RELAY_BODY_BYTES);
     if (tooLarge) {
-      writeJson(res, 413, { error: 'request body too large' });
+      writeJson(res, 413, { error: 'request body too large' }, { Connection: 'close' });
       return;
     }
     const base = route.upstreamBaseUrl.replace(/\/+$/, '');
@@ -1016,6 +1143,13 @@ export function createBridge({
           reject(err);
         });
         srv.listen(0, '127.0.0.1', () => {
+          if (closed) {
+            // close() ran while the listen was pending: drop the socket instead of resurrecting
+            // a bridge the caller already tore down.
+            try { srv.close(); srv.closeAllConnections?.(); } catch { /* ignore */ }
+            reject(new Error('Bridge has been closed'));
+            return;
+          }
           srv.unref?.();
           server = srv;
           const addr = srv.address();
@@ -1029,6 +1163,7 @@ export function createBridge({
 
   async function createRoute({ upstreamBaseUrl = '', useBili = true, biliOriginOverride = '' } = {}) {
     const boundPort = await ensureStarted();
+    if (closed) throw new Error('Bridge has been closed');
     const token = randomBytes(24).toString('hex');
     const route = {
       token,
@@ -1047,6 +1182,7 @@ export function createBridge({
       toolsDigest: null,
       step: null,
       sseClients: new Set(),
+      inFlightCalls: new Map(),
     };
     routes.set(token, route);
     return {
@@ -1086,6 +1222,10 @@ export function createBridge({
     const route = routes.get(token);
     if (!route) return;
     routes.delete(token);
+    for (const controller of route.inFlightCalls.values()) {
+      try { controller.abort(); } catch { /* ignore */ }
+    }
+    route.inFlightCalls.clear();
     for (const sseRes of route.sseClients) {
       try { sseRes.end(); } catch { /* ignore */ }
     }

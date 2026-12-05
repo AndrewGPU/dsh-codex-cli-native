@@ -4176,3 +4176,127 @@ test('active MCP tool call pauses idleTimer via onToolStart/onToolEnd', async ()
   assert.equal(chunks.find(c => c.type === 'text-delta')?.text, 'ok');
   assert.equal(chunks.at(-1).reason.kind, 'stop');
 });
+
+test('prefix digests ignore host metadata that serialize never sends', async () => {
+  const mocks = [];
+  const open = async () => {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'one' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [{ id: 'm1', type: 'agentMessage', text: 'one', phase: 'final_answer' }] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const first = baseOptions().messages;
+  const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_meta', messages: first })));
+  assert.equal(step1.at(-1).reason.kind, 'stop');
+
+  // The host adds source/timestamp/meta that serialize() never consumes; the prefix
+  // digest must stay identical so the parked thread is reused instead of replayed.
+  const second = [
+    { ...first[0], source: 'dsh', timestamp: 123, meta: { host: true } },
+    { role: 'assistant', content: [{ type: 'text', text: 'one' }] },
+    { role: 'user', content: [{ type: 'text', text: 'again' }] },
+  ];
+  const step2 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_meta', messages: second })));
+  assert.equal(step2.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 1, 'metadata-only prefix change must reuse the parked thread');
+  assert.equal(mocks[0].requests.filter(r => r.method === 'thread/start').length, 1);
+  await adapter.dispose();
+});
+
+test('dynamicTools dedupe and sort by name regardless of input order', async () => {
+  const mocks = [];
+  const open = async () => {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [{ id: 'm1', type: 'agentMessage', text: 'ok', phase: 'final_answer' }] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const step1 = await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_sort',
+    tools: [toolSchema('run_cmd', { deferLoading: true }), toolSchema('read_file'), toolSchema('run_cmd')],
+  })));
+  assert.equal(step1.at(-1).reason.kind, 'stop');
+  assert.deepEqual(
+    mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools.map(t => t.name),
+    ['read_file', 'run_cmd'],
+  );
+
+  // Same tool set in a different input order must keep the same toolsDigest and thread.
+  const step2 = await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_sort',
+    tools: [toolSchema('read_file'), toolSchema('run_cmd', { deferLoading: true })],
+    messages: [
+      ...baseOptions().messages,
+      { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+      { role: 'user', content: [{ type: 'text', text: 'next' }] },
+    ],
+  })));
+  assert.equal(step2.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 1, 'reordered tool set must reuse the parked thread');
+  await adapter.dispose();
+});
+
+test('MCP tool-call payloads are dropped before they can exceed the 16 MB stream buffer', async () => {
+  const huge = 'x'.repeat(9 * 1024 * 1024);
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      // Pre-ack: turnId is not bound yet; dsh_tools items are safe to drop, and
+      // turn/completed keeps the MCP entry only as a small routing record.
+      mock.emit({
+        method: 'item/completed',
+        params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'mc1', type: 'mcpToolCall', server: 'dsh_tools', tool: 'bash', status: 'completed', result: huge } },
+      });
+      mock.emit({
+        method: 'turn/completed',
+        params: {
+          threadId: 'thr_1',
+          turn: {
+            id: 'turn_1',
+            status: 'completed',
+            items: [
+              { id: 'mc1', type: 'mcpToolCall', server: 'dsh_tools', status: 'completed', result: huge, arguments: { cmd: 'x' } },
+              { id: 'm1', type: 'agentMessage', text: 'done', phase: 'final_answer' },
+            ],
+          },
+        },
+      });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const open = Object.assign(async () => mock.client, {
+    bridgePreferences: () => ({ mcpBridge: true, billionContext: true, billionContextOrigin: '' }),
+    inspectCodexHome: async () => ({ upstream: { baseUrl: 'https://up.example/v1' }, mcpServers: [] }),
+  });
+  const bridge = {
+    hasTools: () => true,
+    resolveBiliOrigin: () => undefined,
+    async createRoute() { return { token: 'rt_big', mcpUrl: 'http://127.0.0.1:50000/mcp/rt_big' }; },
+    bindRoute() {},
+    unbindStep() {},
+    deleteRoute() {},
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge });
+  const chunks = await collect(adapter.stream(baseOptions({ tools: [toolSchema('bash')] })));
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  assert.equal(chunks.find(c => c.type === 'text-delta')?.text, 'done');
+  await adapter.dispose();
+});

@@ -288,7 +288,11 @@ export function createOpen(subprocess, config, lifetime) {
       throw codedError('Codex 登录/配置目录不存在或不可用。请检查 codexHome 路径后再试。', 'CODEX_CONFIG_INVALID');
     }
     const cwd = await mkdtemp(join(tmpdir(), 'dsh-codex-cli-'));
-    const { outputVerbosity } = readPreferences();
+    const { outputVerbosity, idleTimeoutMs } = readPreferences();
+    // MCP tool calls must be able to run as long as the turn heartbeat allows, otherwise a
+    // legitimately long tool is killed at 600 s even when idleTimeoutSec is larger. The
+    // 600 s floor keeps the historical default (idleTimeoutSec=600) byte-for-byte identical.
+    const toolTimeoutSec = Math.max(600, Math.round(idleTimeoutMs / 1000));
     const mcpBridgeUrl = typeof options?.mcpBridgeUrl === 'string' && options.mcpBridgeUrl ? options.mcpBridgeUrl : '';
     const biliRelayUrl = typeof options?.biliRelayUrl === 'string' && options.biliRelayUrl ? options.biliRelayUrl : '';
     const upstream = options?.upstream ?? null;
@@ -315,7 +319,7 @@ export function createOpen(subprocess, config, lifetime) {
       ...(mcpBridgeUrl ? [
         '-c', `mcp_servers.dsh_tools.url=${JSON.stringify(mcpBridgeUrl)}`,
         '-c', 'mcp_servers.dsh_tools.enabled=true',
-        '-c', 'mcp_servers.dsh_tools.tool_timeout_sec=600',
+        '-c', `mcp_servers.dsh_tools.tool_timeout_sec=${toolTimeoutSec}`,
         '-c', 'features.mcp_tool_list_changed=true',
         '-c', 'features.non_prefixed_mcp_tool_names=true',
       ] : []),

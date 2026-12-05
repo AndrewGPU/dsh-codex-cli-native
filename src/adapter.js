@@ -448,42 +448,88 @@ function sanitizeToolName(name, used) {
   return candidate;
 }
 
-function normalizeToolSchema(schema, isRoot = true) {
+const MAX_SCHEMA_DEPTH = 32;
+
+function normalizeToolSchema(schema, isRoot = true, seen = new Set(), depth = 0) {
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
     return isRoot ? { type: 'object', properties: {} } : schema;
   }
-  const out = {};
-  for (const [key, val] of Object.entries(schema)) {
-    if (key === '$schema' || key === 'title') continue;
-    if ((key === 'properties' || key === '$defs' || key === 'definitions') && val && typeof val === 'object' && !Array.isArray(val)) {
-      const mapped = {};
-      for (const [subKey, subVal] of Object.entries(val)) mapped[subKey] = normalizeToolSchema(subVal, false);
-      out[key] = mapped;
-    } else if (key === 'items') {
-      if (Array.isArray(val)) out.items = val.map(v => normalizeToolSchema(v, false));
-      else if (val && typeof val === 'object') out.items = normalizeToolSchema(val, false);
-      else out.items = val;
-    } else if (key === 'additionalProperties' && val && typeof val === 'object' && !Array.isArray(val)) {
-      out.additionalProperties = normalizeToolSchema(val, false);
-    } else if ((key === 'anyOf' || key === 'oneOf' || key === 'allOf') && Array.isArray(val)) {
-      out[key] = val.map(v => normalizeToolSchema(v, false));
-    } else {
-      out[key] = val;
+  // Cyclic or absurdly deep tool schemas must not hang normalization; fail closed to an
+  // empty schema instead of overflowing the stack or emitting a non-serializable object.
+  if (depth >= MAX_SCHEMA_DEPTH || seen.has(schema)) return {};
+  seen.add(schema);
+  try {
+    const out = {};
+    for (const [key, val] of Object.entries(schema)) {
+      if (key === '$schema' || key === 'title') continue;
+      if ((key === 'properties' || key === '$defs' || key === 'definitions' || key === 'patternProperties' || key === 'dependentSchemas') && val && typeof val === 'object' && !Array.isArray(val)) {
+        const mapped = {};
+        for (const [subKey, subVal] of Object.entries(val)) mapped[subKey] = normalizeToolSchema(subVal, false, seen, depth + 1);
+        out[key] = mapped;
+      } else if (key === 'items') {
+        if (Array.isArray(val)) {
+          // Tuple schemas are not accepted by OpenAI tool schemas; fold them into anyOf.
+          const mapped = val.map(v => normalizeToolSchema(v, false, seen, depth + 1));
+          if (mapped.length <= 1) out.items = mapped.length ? mapped[0] : {};
+          else out.items = { anyOf: mapped };
+        } else if (val && typeof val === 'object') out.items = normalizeToolSchema(val, false, seen, depth + 1);
+        else out.items = val;
+      } else if (key === 'additionalProperties' && val && typeof val === 'object' && !Array.isArray(val)) {
+        out.additionalProperties = normalizeToolSchema(val, false, seen, depth + 1);
+      } else if ((key === 'anyOf' || key === 'oneOf' || key === 'allOf') && Array.isArray(val)) {
+        out[key] = val.map(v => normalizeToolSchema(v, false, seen, depth + 1));
+      } else {
+        out[key] = val;
+      }
     }
+    if (out.type === 'array' && (out.items === undefined || out.items === null)) out.items = {};
+    if (isRoot && out.type === undefined) {
+      // OpenAI rejects a root schema without an explicit object type but accepts a root
+      // union; flatten the object branches and keep only their common required keys.
+      // A branch counts as an object when it declares type object OR carries properties.
+      const variants = [];
+      if (Array.isArray(out.oneOf)) variants.push(...out.oneOf);
+      if (Array.isArray(out.anyOf)) variants.push(...out.anyOf);
+      const objects = variants.filter(v => v && typeof v === 'object' && !Array.isArray(v)
+        && (v.type === 'object' || (v.properties && typeof v.properties === 'object' && !Array.isArray(v.properties))));
+      if (objects.length) {
+        const properties = {};
+        let commonRequired;
+        for (const variant of objects) {
+          Object.assign(properties, variant.properties ?? {});
+          const required = Array.isArray(variant.required) ? variant.required : [];
+          commonRequired = commonRequired === undefined ? required : commonRequired.filter(key => required.includes(key));
+        }
+        return {
+          type: 'object',
+          properties,
+          ...(commonRequired?.length ? { required: commonRequired } : {}),
+          ...(typeof out.description === 'string' ? { description: out.description } : {}),
+        };
+      }
+    }
+    if (isRoot && out.type === undefined && !Array.isArray(out.oneOf) && !Array.isArray(out.anyOf)) {
+      out.type = 'object';
+    }
+    return out;
+  } finally {
+    seen.delete(schema);
   }
-  if (out.type === 'array' && out.items === undefined) out.items = {};
-  if (isRoot && out.type === undefined && !Array.isArray(out.oneOf) && !Array.isArray(out.anyOf)) {
-    out.type = 'object';
-  }
-  return out;
 }
 
 function buildDynamicTools(tools) {
   if (!Array.isArray(tools) || !tools.length) return { tools: [], wireToDsh: new Map() };
-  const seen = new Set(), usedWire = new Set(), result = [], wireToDsh = new Map();
+  // Dedupe first (keeping the first occurrence), then sort by DSH name so a harmless
+  // reordering of the same tool set cannot change toolsDigest and rebuild a thread.
+  const seen = new Set(), unique = [];
   for (const t of tools) {
     if (!text(t?.name) || seen.has(t.name)) continue;
     seen.add(t.name);
+    unique.push(t);
+  }
+  unique.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const usedWire = new Set(), result = [], wireToDsh = new Map();
+  for (const t of unique) {
     const wireName = sanitizeToolName(t.name, usedWire);
     usedWire.add(wireName);
     wireToDsh.set(wireName, t.name);
@@ -593,6 +639,22 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     onActivity?.();
     // Native hidden reasoning and MCP progress updates are neither retained nor sent to DSH.
     if (method.startsWith('item/reasoning/') || method.startsWith('rawResponse') || method === 'item/mcpToolCall/progress') return;
+    // MCP tool-call items were validated by guard() (post-ack) or will be validated by
+    // bind() fail-closed (pre-ack, foreign server); their payload is never consumed
+    // downstream, so do not buffer multi-MB base64 results.
+    if (allowMcpTools && (method === 'item/started' || method === 'item/completed') && params?.item?.type === 'mcpToolCall') {
+      if (turnId || params.item.server === 'dsh_tools') return;
+    }
+    // `turn/completed` replays its item list after the per-item events already arrived;
+    // keep MCP entries (with server, so bind()'s checkAction stays strict) but drop the
+    // huge result/arguments payloads that would otherwise blow the 16 MB stream cap.
+    if (allowMcpTools && method === 'turn/completed' && Array.isArray(params?.turn?.items) && params.turn.items.some(it => it?.type === 'mcpToolCall')) {
+      const items = params.turn.items.map(it => it?.type === 'mcpToolCall'
+        ? { type: it.type, server: it.server, id: it.id, status: it.status }
+        : it);
+      enqueue({ ...event, params: { ...params, turn: { ...params.turn, items } } });
+      return;
+    }
     enqueue(event);
   });
   if (allowDynamicTools) {
@@ -1037,6 +1099,16 @@ function isFrozenMessage(msg) {
   if (!Array.isArray(msg.content)) return true;
   return Object.isFrozen(msg.content) && msg.content.every(b => !b || typeof b !== 'object' || Object.isFrozen(b));
 }
+function digestBlock(block) {
+  if (!block || typeof block !== 'object') return block;
+  switch (block.type) {
+    case 'text': return { type: 'text', text: block.text };
+    case 'file': return { type: 'file', name: block.attachment?.name, bytes: block.attachment?.bytes };
+    case 'image': return { type: 'image', offloaded: block.offloaded === true, url: block.url, attachment: block.attachment };
+    case 'tool-call': return { type: 'tool-call', name: block.name, id: block.id, arguments: block.arguments };
+    default: return block;
+  }
+}
 function digestMessage(message) {
   if (!message || typeof message !== 'object') return sha256(stableJson(message));
   const cacheable = isFrozenMessage(message);
@@ -1044,13 +1116,18 @@ function digestMessage(message) {
     const h = messageDigestCache.get(message);
     if (h !== undefined) return h;
   }
-  const content = message.content;
-  let stripped = message;
-  if (Array.isArray(content)) {
-    const filtered = content.filter(block => !IGNORED_BLOCK_TYPES.has(block?.type));
-    if (filtered.length !== content.length) stripped = { ...message, content: filtered };
+  // Project onto the fields `serialize` actually consumes: host metadata such as source,
+  // timestamp, or meta would otherwise change the digest without changing the wire text.
+  const projected = { role: message.role };
+  if (message.role === 'tool') {
+    projected.toolCallId = message.toolCallId;
+    if (message.isError === true) projected.isError = true;
   }
-  const h = sha256(stableJson(stripped));
+  const content = message.content;
+  projected.content = Array.isArray(content)
+    ? content.filter(block => !IGNORED_BLOCK_TYPES.has(block?.type)).map(digestBlock)
+    : content;
+  const h = sha256(stableJson(projected));
   if (cacheable) messageDigestCache.set(message, h);
   return h;
 }
@@ -1187,8 +1264,8 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
   let disposed = false;
   const parked = new Map();
   const currentKey = () => typeof open.cacheKey === 'function' ? open.cacheKey() : '';
-  function buildWarmKey(cacheKey, outputVerbosity, experimentalApi, toolMode = 'none', useBiliRelay = false, biliOrigin = '') {
-    return `${cacheKey}\0${outputVerbosity}\0${experimentalApi ? '1' : '0'}\0${toolMode}\0${useBiliRelay ? '1' : '0'}\0${biliOrigin}`;
+  function buildWarmKey(cacheKey, outputVerbosity, experimentalApi, toolMode = 'none', useBiliRelay = false, biliOrigin = '', configSignature = '') {
+    return `${cacheKey}\0${outputVerbosity}\0${experimentalApi ? '1' : '0'}\0${toolMode}\0${useBiliRelay ? '1' : '0'}\0${biliOrigin}\0${configSignature}`;
   }
 
   // Warm client pool for ephemeral turns. Keys include open.cacheKey(), outputVerbosity,
@@ -1471,15 +1548,19 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             });
       };
 
-      const openClientWithBridge = async (openSignal, openOpts) => {
+      const openClientWithBridge = async (openSignal, openOpts, prefetchedCodexInfo) => {
         const hasInspect = typeof open.inspectCodexHome === 'function';
+        const readCodexInfo = async () => {
+          if (prefetchedCodexInfo !== undefined) return prefetchedCodexInfo;
+          return hasInspect ? await open.inspectCodexHome() : null;
+        };
         if (!bridge || (!useMcpBridge && !useBiliRelay)) {
-          if (!hasInspect) return openOpts ? open(openSignal, openOpts) : open(openSignal);
-          const codexInfo = await open.inspectCodexHome();
+          if (!hasInspect && prefetchedCodexInfo === undefined) return openOpts ? open(openSignal, openOpts) : open(openSignal);
+          const codexInfo = await readCodexInfo();
           const mergedOpts = { ...(openOpts || {}), disableMcpServers: codexInfo?.mcpServers ?? [] };
           return open(openSignal, mergedOpts);
         }
-        const codexInfo = hasInspect ? await open.inspectCodexHome() : null;
+        const codexInfo = await readCodexInfo();
         const upstreamBaseUrl = codexInfo?.upstream?.baseUrl || '';
         const routeInfo = await bridge.createRoute({
           upstreamBaseUrl,
@@ -1686,14 +1767,23 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           signal.throwIfAborted();
           const needExperimentalApi = allowDynamicTools || useMcpBridge;
           let warmHit = false;
+          let warmCodexInfo;
           if (warmPath) {
-            // outputVerbosity and bridge flags are baked into the CLI argv at spawn, so they belong in the pool key.
-            const key = buildWarmKey(currentKey(), prefs.outputVerbosity, needExperimentalApi, toolMode, useBiliRelay, biliOrigin);
+            // outputVerbosity, bridge flags, and Codex's config.toml (upstream + MCP servers)
+            // are baked into the CLI argv at spawn, so they belong in the pool key; otherwise
+            // editing config.toml could keep hitting a warm CLI with stale argv for 90 s.
+            warmCodexInfo = typeof open.inspectCodexHome === 'function' ? await open.inspectCodexHome() : undefined;
+            signal.throwIfAborted();
+            const toolTimeoutSignature = toolMode === 'mcp' ? Math.max(600, Math.round(prefs.idleTimeoutMs / 1000)) : '';
+            const configSignature = warmCodexInfo
+              ? `${warmCodexInfo.upstream?.baseUrl ?? ''}|${[...(warmCodexInfo.mcpServers ?? [])].sort().join(',')}|${toolTimeoutSignature}`
+              : '';
+            const key = buildWarmKey(currentKey(), prefs.outputVerbosity, needExperimentalApi, toolMode, useBiliRelay, biliOrigin, configSignature);
             client = takeWarm(key);
             if (client) {
               warmHit = true;
             } else {
-              client = await raceOpen(openClientWithBridge(undefined, { persistent: true, experimentalApi: needExperimentalApi }), signal);
+              client = await raceOpen(openClientWithBridge(undefined, { persistent: true, experimentalApi: needExperimentalApi }, warmCodexInfo), signal);
             }
             warmClient = client;
             warmClientKey = key;

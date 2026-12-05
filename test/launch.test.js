@@ -454,6 +454,38 @@ test('parseCodexTomlSummary tolerates trailing comments on table headers and ins
   }
 });
 
+test('dsh_tools tool_timeout_sec scales with idleTimeoutSec and keeps 600s floor', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-timeout-'));
+  try {
+    let idleTimeoutSec = 1200;
+    const sub = mockSubprocess({ config: { model_provider: 'openai', model: 'gpt-5.4', web_search: 'disabled' } });
+    const open = createOpen(sub, {
+      executable: '/bin/codex',
+      codexHome: root,
+      idleTimeoutSec: { get: () => idleTimeoutSec },
+    }, new AbortController().signal);
+    const client = await open(undefined, { mcpBridgeUrl: 'http://127.0.0.1:50000/mcp/tok' });
+    assert.ok(sub.specs[0].argv.includes('mcp_servers.dsh_tools.tool_timeout_sec=1200'));
+    await client.close();
+
+    // Values below the 600 s floor (and the invalid/absent default) stay at 600.
+    for (const value of [30, undefined]) {
+      idleTimeoutSec = value;
+      const fallbackSub = mockSubprocess({ config: { model_provider: 'openai', model: 'gpt-5.4', web_search: 'disabled' } });
+      const fallbackOpen = createOpen(fallbackSub, {
+        executable: '/bin/codex',
+        codexHome: root,
+        idleTimeoutSec: { get: () => idleTimeoutSec },
+      }, new AbortController().signal);
+      const fallbackClient = await fallbackOpen(undefined, { mcpBridgeUrl: 'http://127.0.0.1:50000/mcp/tok' });
+      assert.ok(fallbackSub.specs[0].argv.includes('mcp_servers.dsh_tools.tool_timeout_sec=600'));
+      await fallbackClient.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('parseCodexTomlSummary, inspectCodexHome defaults, unconditional disableMcpServers, openai provider websockets, and serviceTier', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-codex-p0-'));
   try {
