@@ -160,11 +160,13 @@ async function readModels(client, config, fallbackModels, codexHome = '') {
   const models = new Map(), cursors = new Set();
   const configuredModel = text(config?.model) ? config.model : null;
   let degraded = false;
+  let sawRows = 0;
   let cursor;
   try {
     do {
       const page = await client.request('model/list', { ...(cursor ? { cursor } : {}), limit: 100, includeHidden: true });
       if (!Array.isArray(page?.data)) throw codedError('Codex returned an invalid model list.', 'CODEX_PROTOCOL_MISMATCH');
+      sawRows += page.data.length;
       for (const row of page.data) {
         if (!text(row?.model) || models.has(row.model)) continue;
         const modalities = row.inputModalities === undefined ? ['text', 'image'] : row.inputModalities;
@@ -191,6 +193,10 @@ async function readModels(client, config, fallbackModels, codexHome = '') {
       if (cursor != null && (!text(cursor) || cursors.has(cursor) || cursors.size >= 64)) throw codedError('Codex returned invalid model pagination.', 'CODEX_PROTOCOL_MISMATCH');
       cursors.add(cursor);
     } while (cursor != null);
+    // A non-empty list where every row lacks a usable model slug is a protocol drift, never an empty catalog.
+    if (!isCustomProvider(config) && sawRows > 0 && models.size === 0) {
+      throw codedError('Codex returned an unrecognized model list format.', 'CODEX_PROTOCOL_MISMATCH');
+    }
     const visibleModels = [...models.values()].filter(m => m.hidden !== true).length;
     // A custom provider that only echoed the configured model is the CLI's degraded signature, not a real catalog.
     const onlyConfigured = models.size === 1 && configuredModel !== null && models.has(configuredModel);
@@ -1545,6 +1551,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               step: makeStepCallbacks(),
               useBili: useBiliRelay,
               biliOriginOverride: bridgePrefs.billionContextOrigin,
+              imageDetail: prefs.imageDetail,
             });
       };
 
@@ -1577,6 +1584,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           step: makeStepCallbacks(),
           useBili: useBiliRelay,
           biliOriginOverride: bridgePrefs.billionContextOrigin,
+          imageDetail: prefs.imageDetail,
         });
         const mergedOpts = {
           ...(openOpts || {}),

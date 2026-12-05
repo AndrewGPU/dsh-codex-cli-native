@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
@@ -817,5 +818,190 @@ test('bridge rejects oversized MCP bodies immediately and closes the connection'
     assert.deepEqual(JSON.parse(res.body), { error: 'request body too large' });
   } finally {
     await bridge.close();
+  }
+});
+
+test('bridge toolSet scoped failure falls back to bind-time schemas without leaking unscoped tools', async () => {
+  const hidden = [{ name: 'gated_secret', description: 'gated', parameters: { type: 'object', properties: {} } }];
+  const fallback = [{ name: 'fallback_tool', description: 'fallback', parameters: { type: 'object', properties: {} } }];
+  const stepToolSet = { id: 'ts_failing' };
+  let scopedBehavior = 'throw';
+  const schemaCalls = [];
+  const toolsService = {
+    schemas(agent, toolSet) {
+      schemaCalls.push(toolSet);
+      if (!toolSet) return hidden;
+      if (scopedBehavior === 'throw') throw new Error('scoped lookup failed');
+      return { not: 'an array' };
+    },
+  };
+  const bridge = createBridge({ getTools: () => toolsService });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: fallback,
+      step: { agent: {}, toolSet: stepToolSet, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const list = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    assert.deepEqual(list.json.result.tools.map(t => t.name), ['fallback_tool']);
+
+    scopedBehavior = 'non-array';
+    const list2 = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    assert.deepEqual(list2.json.result.tools.map(t => t.name), ['fallback_tool']);
+    assert.ok(schemaCalls.every(toolSet => toolSet === stepToolSet), 'failed scoped queries must never call the unscoped live schema list');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge negotiates MCP protocolVersion against a whitelist and reports the package version', async () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const bridge = createBridge({ getTools: () => ({ schemas: () => [], execute: async () => ({ results: [] }) }) });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    const cases = [
+      ['2025-06-18', '2025-06-18'],
+      ['2024-11-05', '2024-11-05'],
+      ['2099-01-01', '2025-03-26'],
+      [undefined, '2025-03-26'],
+    ];
+    for (const [index, [requested, expected]] of cases.entries()) {
+      const init = await httpPostJson(route.mcpUrl, {
+        jsonrpc: '2.0',
+        id: index + 1,
+        method: 'initialize',
+        params: requested === undefined ? {} : { protocolVersion: requested },
+      });
+      assert.equal(init.json.result.protocolVersion, expected, `protocolVersion for ${requested}`);
+      assert.equal(init.json.result.serverInfo.version, pkg.version, 'serverInfo.version must track package.json');
+    }
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge refreshRouteTools shallow snapshot short-circuits unchanged schemas but still detects in-place push', async () => {
+  const liveTools = [{ name: 'one', description: 'One', parameters: { type: 'object', properties: {} } }];
+  const bridge = createBridge({ getTools: () => ({ schemas: () => liveTools }) });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: liveTools,
+      step: { agent: {}, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const sseEvents = [];
+    const sseReq = http.get(route.mcpUrl);
+    await new Promise(resolve => {
+      sseReq.on('response', res => {
+        res.on('data', chunk => {
+          if (chunk.toString('utf8').includes('notifications/tools/list_changed')) sseEvents.push(chunk.toString('utf8'));
+        });
+        resolve();
+      });
+    });
+
+    bridge.notifyToolsChanged(route.token);
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(sseEvents.length, 0, 'unchanged schemas must short-circuit without a bogus list_changed');
+
+    liveTools.push({ name: 'two', description: 'Two', parameters: { type: 'object', properties: {} } });
+    bridge.notifyToolsChanged(route.token);
+    await new Promise(r => setTimeout(r, 30));
+    assert.ok(sseEvents.length >= 1, 'an in-place push must still push list_changed');
+    const list = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    assert.ok(list.json.result.tools.some(t => t.name === 'two'));
+    sseReq.destroy();
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge honors imageDetail low and renders file/binary additionalContexts without base64 leakage', async () => {
+  const binaryPayload = 'QUJD'.repeat(2000);
+  let targetSeen = null;
+  const attachments = {
+    async readImageRequest(ref, target) {
+      targetSeen = target;
+      return { mediaType: 'image/webp', data: new Uint8Array([1, 2, 3]) };
+    },
+  };
+  const toolsService = {
+    schemas: () => [{ name: 'img_ctx', description: 'Img', parameters: { type: 'object', properties: {} } }],
+    async execute(input) {
+      return {
+        results: [{
+          callId: input.callId,
+          result: {
+            content: [
+              { type: 'text', text: 'ok' },
+              { type: 'image', attachment: { attachmentId: 'att_low' } },
+            ],
+          },
+        }],
+        additionalContexts: [
+          { role: 'user', content: [{ type: 'text', text: 'ctx text' }, { type: 'file', attachment: { name: 'report.bin', bytes: 4096 } }] },
+          { type: 'blob', data: binaryPayload },
+        ],
+      };
+    },
+  };
+  const bridge = createBridge({ getTools: () => toolsService, getAttachments: () => attachments });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      imageDetail: 'low',
+      schemas: toolsService.schemas(),
+      step: { agent: {}, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const call = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'img_ctx', arguments: {} } });
+    assert.deepEqual(targetSeen, { width: 512, height: 512, maxBytes: 262_144 });
+    assert.deepEqual(call.json.result.content, [
+      { type: 'text', text: 'ok' },
+      { type: 'image', data: Buffer.from([1, 2, 3]).toString('base64'), mimeType: 'image/webp' },
+      { type: 'text', text: 'ctx text\n[File "report.bin" (4096 bytes)]' },
+      { type: 'text', text: '[blob content omitted]' },
+    ]);
+    assert.ok(!call.raw.includes('QUJDQUJD'), 'binary additionalContexts must not leak base64');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge relays x-bili-plugin-compression only when the route lacks a compress tool', async () => {
+  const received = [];
+  const biliServer = http.createServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => {
+      received.push(req.headers);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  await new Promise(r => biliServer.listen(0, '127.0.0.1', r));
+  const bridge = createBridge({ discoverBiliOrigin: () => `http://127.0.0.1:${biliServer.address().port}` });
+  try {
+    const plain = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: true });
+    const withCompress = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: true });
+    bridge.bindRoute(plain.token, {
+      sessionId: 'sess_plain',
+      schemas: [{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }],
+    });
+    bridge.bindRoute(withCompress.token, {
+      sessionId: 'sess_compress',
+      schemas: [
+        { name: 'compress', description: 'Compress', parameters: { type: 'object', properties: {} } },
+        { name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } },
+      ],
+    });
+
+    await httpPostJson(`${plain.relayBaseUrl}/responses`, { input: [] });
+    await httpPostJson(`${withCompress.relayBaseUrl}/responses`, { input: [] });
+    assert.equal(received[0]['x-bili-plugin-compression'], 'proxy');
+    assert.equal(received[1]['x-bili-plugin-conversation'], 'sess_compress');
+    assert.equal(received[1]['x-bili-plugin-compression'], undefined);
+  } finally {
+    await bridge.close();
+    biliServer.closeAllConnections?.();
+    await new Promise(r => biliServer.close(r));
   }
 });

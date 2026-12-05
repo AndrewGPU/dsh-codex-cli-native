@@ -1,4 +1,12 @@
 // Minimal JSONL transport for the stable Codex app-server protocol.
+import { readFileSync } from 'node:fs';
+
+// Keep the advertised client version in lock-step with the package manifest; fall back when unreadable.
+let PLUGIN_VERSION = '0.2.3';
+try {
+  PLUGIN_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '0.2.3';
+} catch { /* keep fallback */ }
+
 const MAX_LINE = 24 * 1024 * 1024;
 const MAX_PENDING = 256;
 const MAX_QUEUED_NOTIFICATIONS = 1024;
@@ -145,7 +153,8 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
             toolCallHandler({ id: msg.id, params: msg.params, reply });
             return;
           } catch {
-            if (!replied && !stopped) {
+            if (replied) return;
+            if (!stopped) {
               try { write({ id: msg.id, error: { code: -32601, message: 'Request denied' } }); } catch { /* already closed */ }
             }
             stop('Codex requested an unsupported interactive action', 'CODEX_NATIVE_ACTION');
@@ -265,7 +274,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) onAbort();
   try {
-    await request('initialize', { clientInfo: { name: 'dsh_codex_cli_native', title: 'DSH Codex CLI Native', version: '0.2.3' }, capabilities });
+    await request('initialize', { clientInfo: { name: 'dsh_codex_cli_native', title: 'DSH Codex CLI Native', version: PLUGIN_VERSION }, capabilities });
     write({ method: 'initialized' });
   } catch (error) {
     await close();

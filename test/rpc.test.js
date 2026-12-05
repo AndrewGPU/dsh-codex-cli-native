@@ -277,6 +277,23 @@ test('throwing toolCallHandler and non-tool server requests still fail closed', 
   g.stdout.write(JSON.stringify({ method: 'item/commandExecution/requestApproval', id: 'srv-1', params: {} }) + '\n');
   assert.match((await client2.closed).message, /unsupported interactive action/);
   assert.equal(g.sent.find(m => m.id === 'srv-1').error.code, -32601);
+
+  // A handler that replies and then throws must not kill the transport.
+  const h = fixture((message, stdout) => {
+    init(message, stdout);
+    if (message.method === 'still-alive') stdout.write(JSON.stringify({ id: message.id, result: { alive: true } }) + '\n');
+  });
+  const client3 = await connectCodex({
+    subprocess: h.subprocess,
+    argv: ['codex', 'app-server'],
+    cwd: '/',
+    env: {},
+    onToolCall: ({ reply }) => { reply({ ok: true }); throw new Error('after reply'); },
+  });
+  h.stdout.write(JSON.stringify({ method: 'item/tool/call', id: 'tc-after', params: {} }) + '\n');
+  assert.deepEqual(h.sent.find(m => m.id === 'tc-after').result, { ok: true });
+  assert.deepEqual(await client3.request('still-alive'), { alive: true });
+  await client3.close();
 });
 
 test('reply() fails closed on undefined, non-serializable, and oversized results', async () => {

@@ -347,6 +347,7 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
     assert.match(resOk.text, /推理摘要：concise/);
     assert.match(resOk.text, /图片细节：high/);
     assert.match(resOk.text, /空闲超时：300 秒/);
+    assert.match(resOk.text, /CLI 路径：\/bin\/codex/);
     assert.equal(subOk.terminates, 1);
     assert.deepEqual(envOk.emitted, [['llm/models-updated', 'codex-cli-native']]);
     envOk.dispose();

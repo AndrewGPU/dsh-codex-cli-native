@@ -14,6 +14,17 @@ const MAX_RELAY_BODY_BYTES = 32 * 1024 * 1024;
 const BILI_DISCOVERY_TTL_MS = 5_000;
 const BILI_UNREACHABLE_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOENT']);
 const MCP_PROTOCOL_FALLBACK = '2025-03-26';
+// Only echo an MCP protocol revision this bridge actually implements; a client asking for a
+// future (unknown) revision gets the fallback instead of an unverifiable version claim.
+const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
+const PLUGIN_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    return text(pkg?.version) ? pkg.version : '0.2.3';
+  } catch {
+    return '0.2.3';
+  }
+})();
 const DEFER_TOOL_NAME = 'defer_execute_tool';
 const MAX_SCHEMA_DEPTH = 32;
 const SCHEMA_MAP_KEYS = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
@@ -440,7 +451,7 @@ function extractResultText(result) {
 
 const DATA_URL_IMAGE_PATTERN = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s;
 
-async function formatMcpContent(result, { attachments, signal, additionalContexts } = {}) {
+async function formatMcpContent(result, { attachments, signal, additionalContexts, imageDetail } = {}) {
   const items = [];
   let imageBytes = 0;
   const pushImage = (data, mimeType) => {
@@ -497,7 +508,9 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
             try {
               const req = await attachments.readImageRequest(
                 block.attachment,
-                { width: 2048, height: 2048, maxBytes: 1_048_576 },
+                imageDetail === 'low'
+                  ? { width: 512, height: 512, maxBytes: 262_144 }
+                  : { width: 2048, height: 2048, maxBytes: 1_048_576 },
                 signal,
               );
               const resolvedData = req?.data ? Buffer.from(req.data).toString('base64') : '';
@@ -534,8 +547,12 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
         const parts = [];
         for (const block of ctxBlock.content) {
           if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text);
+          else if (block?.type === 'file') parts.push(`[File "${block.attachment?.name || 'file'}" (${block.attachment?.bytes ?? 0} bytes)]`);
         }
         extraText = parts.join('\n');
+      } else if (typeof ctxBlock.data === 'string' && ctxBlock.type && ctxBlock.type !== 'text') {
+        // A bare binary/base64 context block must never fall into JSON.stringify and flood context.
+        extraText = `[${String(ctxBlock.type)} content omitted]`;
       } else {
         extraText = extractResultText(ctxBlock);
       }
@@ -681,10 +698,10 @@ export function createBridge({
         // Fall back to step/options schemas.
       }
     }
-    // No strict toolSet gate: prefer the live tool service so tools added mid-turn
-    // (tools/change, dynamic discovery) reach Codex via notifications/tools/list_changed,
-    // then fall back to the schemas captured at bind time.
-    if (route.step && toolsSvc && typeof toolsSvc.schemas === 'function') {
+    // A gated toolSet must never widen: if the scoped query fails or returns a non-array, only the
+    // bind-time schemas are a safe fallback. Falling back to the unscoped live list would leak
+    // tools the step explicitly gated out.
+    if (!route.step?.toolSet && route.step && toolsSvc && typeof toolsSvc.schemas === 'function') {
       try {
         const live = toolsSvc.schemas(agent);
         if (Array.isArray(live) && live.length > 0) return live;
@@ -700,12 +717,24 @@ export function createBridge({
 
   function refreshRouteTools(route, { pushIfChanged = false } = {}) {
     const schemas = resolveLiveSchemas(route);
+    // Hot path: identical schema elements cannot change tool entries, so skip buildToolEntries and
+    // the SHA-256 digest. The snapshot is a shallow copy so an in-place push/pop on the live
+    // schema array is still caught by the length mismatch.
+    if (
+      route.toolsDigest !== null
+      && Array.isArray(route.liveSchemasSnapshot)
+      && schemas.length === route.liveSchemasSnapshot.length
+      && schemas.every((s, i) => s === route.liveSchemasSnapshot[i])
+    ) {
+      return { entries: route.toolEntries, changed: false };
+    }
     const { entries, nameToDsh } = buildToolEntries(schemas);
     const digest = digestToolEntries(entries);
     const changed = route.toolsDigest !== null && route.toolsDigest !== digest;
     route.toolEntries = entries;
     route.nameToDsh = nameToDsh;
     route.liveSchemas = schemas;
+    route.liveSchemasSnapshot = [...schemas];
     route.toolsDigest = digest;
     if (pushIfChanged && changed) pushToolsListChanged(route);
     return { entries, changed };
@@ -738,7 +767,9 @@ export function createBridge({
     if (!toolsSvc || typeof toolsSvc.execute !== 'function') {
       return { content: [{ type: 'text', text: 'DSH tools service is unavailable.' }], isError: true };
     }
-    refreshRouteTools(route, { pushIfChanged: false });
+    // The bind-time refresh already populated the tool map; only a route that lost it (e.g. a
+    // manual reset) needs a rebuild here, so the hot path stays cheap until the call completes.
+    if (route.toolsDigest === null) refreshRouteTools(route, { pushIfChanged: false });
     const requestedName = typeof params?.name === 'string' ? params.name : '';
     const dshName = route.nameToDsh.get(requestedName) || requestedName;
     if (!text(dshName)) {
@@ -809,6 +840,7 @@ export function createBridge({
         attachments: getAttachments?.(),
         signal,
         additionalContexts: attempt.additionalContexts,
+        imageDetail: route.imageDetail,
       });
       if (isError && isCapabilityNotSelected(attempt.settled, extractResultText(attempt.settled))) {
         const hintText = CAPABILITY_NOT_SELECTED_HINT.trim();
@@ -857,9 +889,12 @@ export function createBridge({
         jsonrpc: '2.0',
         id: msg.id,
         result: {
-          protocolVersion: text(msg.params?.protocolVersion) ? msg.params.protocolVersion : MCP_PROTOCOL_FALLBACK,
+          protocolVersion: text(msg.params?.protocolVersion)
+            && SUPPORTED_MCP_PROTOCOL_VERSIONS.has(msg.params.protocolVersion)
+            ? msg.params.protocolVersion
+            : MCP_PROTOCOL_FALLBACK,
           capabilities: { tools: { listChanged: true } },
-          serverInfo: { name: 'dsh-codex-cli-native', version: '0.3.0' },
+          serverInfo: { name: 'dsh-codex-cli-native', version: PLUGIN_VERSION },
         },
       };
     }
@@ -1005,6 +1040,11 @@ export function createBridge({
         extra['x-bili-plugin-conversation'] = sid;
         const purpose = asciiHeader(route.purpose || 'conversation');
         if (purpose) extra['x-bili-plugin-purpose'] = purpose;
+        // Only bare text sessions without a compress tool need proxy-side compression; a session
+        // that already exposes `compress` would otherwise run two competing compress tools.
+        const hasCompressTool = route.toolEntries.some(e => e.name === 'compress' || e.name === 'mcp__bili__compress')
+          || [...route.nameToDsh.values()].some(name => name === 'compress' || name === 'mcp__bili__compress');
+        if (!hasCompressTool) extra['x-bili-plugin-compression'] = 'proxy';
       }
       const model = asciiHeader(route.model);
       if (model) extra['x-bili-plugin-model'] = model;
@@ -1175,8 +1215,10 @@ export function createBridge({
       contextWindow: null,
       maxOutputTokens: null,
       purpose: 'conversation',
+      imageDetail: 'auto',
       schemas: [],
       liveSchemas: [],
+      liveSchemasSnapshot: null,
       toolEntries: [],
       nameToDsh: new Map(),
       toolsDigest: null,
@@ -1203,6 +1245,7 @@ export function createBridge({
     if (patch.contextWindow !== undefined) route.contextWindow = patch.contextWindow ?? null;
     if (patch.maxOutputTokens !== undefined) route.maxOutputTokens = patch.maxOutputTokens ?? null;
     if (patch.purpose !== undefined) route.purpose = patch.purpose || 'conversation';
+    if (patch.imageDetail !== undefined) route.imageDetail = patch.imageDetail || 'auto';
     if (patch.schemas !== undefined) route.schemas = Array.isArray(patch.schemas) ? patch.schemas : [];
     if (patch.step !== undefined) route.step = patch.step;
     // Metadata-only updates (model/contextWindow) must not rebuild and re-hash every tool schema.

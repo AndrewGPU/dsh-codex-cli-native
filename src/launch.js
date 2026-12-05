@@ -82,6 +82,68 @@ function unquoteTomlString(raw) {
   return trimmed;
 }
 
+const TOML_INLINE_KEY_RE = /^(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))\s*=\s*(.+)$/;
+
+function unquoteTomlKey(match) {
+  if (match[1] !== undefined) return unquoteTomlString(`"${match[1]}"`);
+  return match[2] ?? match[3];
+}
+
+function tomlStringValue(raw) {
+  const match = /^(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/.exec(raw);
+  if (!match) return null;
+  return match[1] !== undefined ? unquoteTomlString(`"${match[1]}"`) : match[2];
+}
+
+// Returns the text between the opening "{" at braceStart and its matching "}" on the same line,
+// skipping braces/commas that live inside quoted strings. Null when the brace never closes.
+function tomlInlineBody(line, braceStart) {
+  let depth = 0;
+  for (let i = braceStart; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      for (i++; i < line.length; i++) {
+        if (quote === '"' && line[i] === '\\') { i++; continue; }
+        if (line[i] === quote) break;
+      }
+      if (i >= line.length) return null;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') { depth--; if (depth === 0) return line.slice(braceStart + 1, i); }
+  }
+  return null;
+}
+
+function splitTomlTopLevel(body) {
+  const parts = [];
+  let depth = 0, quote = null, start = 0;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '{' || ch === '[') depth++;
+    else if (ch === '}' || ch === ']') depth--;
+    else if (ch === ',' && depth === 0) { parts.push(body.slice(start, i)); start = i + 1; }
+  }
+  parts.push(body.slice(start));
+  return parts;
+}
+
+function tomlInlinePairs(body) {
+  const pairs = [];
+  for (const part of splitTomlTopLevel(body)) {
+    const match = TOML_INLINE_KEY_RE.exec(part.trim());
+    if (match) pairs.push({ key: unquoteTomlKey(match), value: match[4].trim() });
+  }
+  return pairs;
+}
+
 export function parseCodexTomlSummary(content) {
   const summary = {
     modelProvider: null,
@@ -134,11 +196,43 @@ export function parseCodexTomlSummary(content) {
         if (name) mcpSet.add(name);
         continue;
       }
+      const mcpInlineMatch = /^(?:profiles\s*\.\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)\s*\.\s*)?mcp_servers\s*=\s*\{/.exec(line);
+      if (mcpInlineMatch) {
+        const body = tomlInlineBody(line, mcpInlineMatch[0].length - 1);
+        if (body !== null) {
+          for (const pair of tomlInlinePairs(body)) if (pair.key) mcpSet.add(pair.key);
+          continue;
+        }
+      }
     }
-    const kvMatch = /^([A-Za-z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/.exec(line);
+    if (table === '') {
+      const dottedProviderMatch = /^model_providers\s*\.\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))\s*\.\s*(?:base_url|"base_url"|'base_url')\s*=\s*(.+)$/.exec(line);
+      if (dottedProviderMatch) {
+        const name = dottedProviderMatch[1] !== undefined ? unquoteTomlString(`"${dottedProviderMatch[1]}"`) : (dottedProviderMatch[2] ?? dottedProviderMatch[3]);
+        const val = tomlStringValue(dottedProviderMatch[4]);
+        if (name && val) summary.providers[name] = { ...summary.providers[name], baseUrl: val };
+        continue;
+      }
+      const inlineProviderMatch = /^model_providers\s*\.\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))\s*=\s*\{/.exec(line);
+      if (inlineProviderMatch) {
+        const name = inlineProviderMatch[1] !== undefined ? unquoteTomlString(`"${inlineProviderMatch[1]}"`) : (inlineProviderMatch[2] ?? inlineProviderMatch[3]);
+        const body = tomlInlineBody(line, inlineProviderMatch[0].length - 1);
+        if (name && body !== null) {
+          summary.providers[name] ??= {};
+          for (const pair of tomlInlinePairs(body)) {
+            if (pair.key === 'base_url') {
+              const val = tomlStringValue(pair.value);
+              if (val) summary.providers[name].baseUrl = val;
+            }
+          }
+          continue;
+        }
+      }
+    }
+    const kvMatch = /^(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/.exec(line);
     if (!kvMatch) continue;
-    const key = kvMatch[1];
-    const val = kvMatch[2] !== undefined ? unquoteTomlString(`"${kvMatch[2]}"`) : kvMatch[3];
+    const key = kvMatch[1] !== undefined ? unquoteTomlString(`"${kvMatch[1]}"`) : (kvMatch[2] ?? kvMatch[3]);
+    const val = kvMatch[4] !== undefined ? unquoteTomlString(`"${kvMatch[4]}"`) : kvMatch[5];
     if (table === '') {
       if (key === 'model_provider' && val) summary.modelProvider = val;
       else if (key === 'openai_base_url' && val) summary.openaiBaseUrl = val;
@@ -378,7 +472,7 @@ export function createOpen(subprocess, config, lifetime) {
       }
       const effectiveConfig = checkNativeConfig(await client.request('config/read', { includeLayers: false, cwd }));
       signal.throwIfAborted();
-      return { ...client, config: effectiveConfig, close: async () => { try { await client.close(); } finally { await discardCwd(); } } };
+      return { ...client, executable: path, config: effectiveConfig, close: async () => { try { await client.close(); } finally { await discardCwd(); } } };
     } catch (error) {
       await client?.close();
       await discardCwd();

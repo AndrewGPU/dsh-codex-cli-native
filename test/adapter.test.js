@@ -3467,6 +3467,7 @@ test('MCP bridge mode keeps thread alive across tool-set changes, allows dsh_too
     return mock.client;
   };
   open.bridgePreferences = () => ({ mcpBridge: true, billionContext: true, billionContextOrigin: '' });
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'low', idleTimeoutMs: 60000 });
   open.inspectCodexHome = async () => ({
     upstream: { kind: 'provider', provider: 'OpenAI', baseUrl: 'https://team.params.tech/v1' },
     mcpServers: ['bili'],
@@ -3498,6 +3499,7 @@ test('MCP bridge mode keeps thread alive across tool-set changes, allows dsh_too
   assert.equal(mocks[0].requests.filter(r => r.method === 'thread/start').length, 1);
   assert.equal(mocks[0].requests.filter(r => r.method === 'turn/start').length, 2);
   assert.equal(boundCalls.at(-1).patch.schemas.length, 2);
+  assert.equal(boundCalls.at(-1).patch.imageDetail, 'low');
 
   // Foreign MCP server call must still fail closed with CODEX_NATIVE_ACTION.
   emitForeignMcp = true;
@@ -4299,4 +4301,33 @@ test('MCP tool-call payloads are dropped before they can exceed the 16 MB stream
   assert.equal(chunks.at(-1).reason.kind, 'stop');
   assert.equal(chunks.find(c => c.type === 'text-delta')?.text, 'done');
   await adapter.dispose();
+});
+
+test('official provider treats a non-empty unrecognized model list as protocol drift and keeps lastGood', async () => {
+  let mode = 'healthy';
+  let calls = 0;
+  const adapter = createAdapter(FakeLlmAdapter, {
+    async open() {
+      return mockClient({
+        account: { type: 'apiKey' },
+        config: { modelProvider: 'openai', model: 'gpt-6-astra' },
+        onRequest(method) {
+          if (method !== 'model/list') return;
+          calls++;
+          if (mode === 'healthy') return { data: [{ model: 'gpt-6.2-sol', inputModalities: ['text', 'image'] }], nextCursor: null };
+          return { data: [{ inputModalities: ['text'] }], nextCursor: null };
+        },
+      }).client;
+    },
+  });
+  const initial = await adapter.listModels();
+  assert.deepEqual(initial.map(m => m.id), ['gpt-6.2-sol', 'gpt-6-astra']);
+
+  mode = 'bad';
+  await assert.rejects(
+    adapter.catalog(undefined, { force: true }),
+    err => err.code === 'CODEX_PROTOCOL_MISMATCH',
+  );
+  assert.deepEqual((await adapter.listModels()).map(m => m.id), ['gpt-6.2-sol', 'gpt-6-astra']);
+  assert.equal(calls, 2);
 });

@@ -552,3 +552,35 @@ test('parseCodexTomlSummary, inspectCodexHome defaults, unconditional disableMcp
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('parseCodexTomlSummary accepts quoted keys, dotted/inline model_providers and inline mcp_servers', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-inline-'));
+  try {
+    const toml = [
+      '"model_provider" = "vendor"',
+      "'openai_base_url' = \"https://openai.example/v1\"",
+      "\"chatgpt_base_url\" = \"https://chatgpt.example/backend\"",
+      'model_providers.vendor = { base_url = "https://vendor.example/v1", wire_api = "responses" }',
+      'model_providers.v2.base_url = "https://v2.example/v1"',
+      'mcp_servers = { a = { command = "node" }, "b.c" = { url = "http://127.0.0.1:9" } }',
+    ].join('\n');
+    const parsed = parseCodexTomlSummary(toml);
+    assert.equal(parsed.modelProvider, 'vendor');
+    assert.equal(parsed.openaiBaseUrl, 'https://openai.example/v1');
+    assert.equal(parsed.chatgptBaseUrl, 'https://chatgpt.example/backend');
+    assert.deepEqual(parsed.providers, {
+      vendor: { baseUrl: 'https://vendor.example/v1' },
+      v2: { baseUrl: 'https://v2.example/v1' },
+    });
+    assert.deepEqual(parsed.mcpServers.sort(), ['a', 'b.c']);
+
+    await writeFile(join(root, 'config.toml'), toml);
+    const sub = mockSubprocess({ config: { model_provider: 'vendor', web_search: 'disabled' } });
+    const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const client = await open(undefined, { disableMcpServers: ['a', 'b.c'] });
+    assert.equal(client.executable, '/bin/codex');
+    await client.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

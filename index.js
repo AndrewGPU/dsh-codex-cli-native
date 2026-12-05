@@ -49,6 +49,7 @@ async function status(open, signal, refreshModels, bridge) {
       return { kind: 'success', text: '当前 CODEX_HOME 尚未检测到可用登录或第三方配置。请在终端完成 codex login 或配置 config.toml / API Key 后重试。' };
     }
     const lines = [summary];
+    if (typeof client.executable === 'string' && client.executable) lines.push(`CLI 路径：${client.executable}`);
     if (client.config?.model) lines.push(`默认模型：${client.config.model}`);
     const prefs = open.preferences?.();
     const speedMode = prefs?.speedMode ?? open.speedMode?.();
@@ -124,11 +125,14 @@ function createStepTracker(ctx) {
     return agents.get(sessionId) ?? (!sessionId.startsWith('session-') ? agents.get(`session-${sessionId}`) : undefined);
   }
 
-  function enterStep({ sessionId, signal }) {
+  function enterStep({ sessionId, signal, options }) {
     const agents = ctx.get?.('agents');
     const agent = resolveAgentBySession(sessionId);
     const captured = agent ? assemblies.get(agent) : undefined;
-    const validCaptured = captured && (!captured.signal || !captured.signal.aborted) ? captured : undefined;
+    const stepSignal = options?.signal;
+    const validCaptured = captured && (!captured.signal || !captured.signal.aborted) && (!stepSignal || !captured.signal || captured.signal === stepSignal)
+      ? captured
+      : undefined;
     let runInInitiator;
     if (agents && agent && typeof agents.withInitiator === 'function') {
       const matchesInitiator = () => {
