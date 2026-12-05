@@ -12,7 +12,7 @@ const retryPolicy = Object.freeze({ mode: 'normal', maxRetries: 0, retryableCode
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 // Upper bound of the configured wait for a step's usage notification (see toolUsageWaitMs).
 const MAX_TOOL_USAGE_WAIT_MS = 1_500;
-const CATALOG_TTL_MS = 60_000;
+const CATALOG_TTL_MS = 300_000;
 const DEGRADED_CACHE_TTL_MS = 60_000;
 const MAX_PARKED = 8;
 const PARK_TTL_MS = 15 * 60_000;
@@ -1547,14 +1547,18 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       const bridgePrefs = bridge && typeof open.bridgePreferences === 'function'
         ? open.bridgePreferences()
         : { mcpBridge: Boolean(bridge), billionContext: Boolean(bridge), billionContextOrigin: '' };
-      const { tools: dynamicTools, wireToDsh } = buildDynamicTools(options.tools);
-      const hasTools = dynamicTools.length > 0;
+      const hasTools = Array.isArray(options.tools) && options.tools.some(t => text(t?.name));
       const useMcpBridge = Boolean(bridge && bridge.hasTools?.() !== false && bridgePrefs.mcpBridge && hasTools);
       const useBiliRelay = Boolean(bridge && bridgePrefs.billionContext && Boolean(bridge.resolveBiliOrigin?.(bridgePrefs.billionContextOrigin)));
       const biliOrigin = useBiliRelay ? (bridgePrefs.billionContextOrigin || '') : '';
       const allowDynamicTools = hasTools && !useMcpBridge;
       const allowMcpTools = useMcpBridge;
       const toolMode = useMcpBridge ? 'mcp' : (allowDynamicTools ? 'dynamic' : 'none');
+      // MCP bridge mode forwards schemas over the bridge, so the deep schema normalization
+      // in buildDynamicTools would be discarded work (and can mutate/validate hostile schemas).
+      const { tools: dynamicTools, wireToDsh } = allowDynamicTools
+        ? buildDynamicTools(options.tools)
+        : { tools: [], wireToDsh: null };
       const allowedToolNames = new Set(dynamicTools.map(t => t.name));
       const sessionId = text(options.sessionId) ? options.sessionId : null;
       const warmPath = typeof open.cacheKey === 'function';

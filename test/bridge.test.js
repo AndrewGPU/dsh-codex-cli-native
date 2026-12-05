@@ -468,7 +468,9 @@ test('bridge scopes schemas via step.toolSet, normalizes nested/oneOf/array sche
       { type: 'text', text: '[image unavailable]' },
       { type: 'text', text: 'extra context note' },
       { type: 'text', text: 'plain context string' },
-      { type: 'text', text: 'user msg context' },
+      // Image context blocks are marked by name only (an image-only context never becomes a no-op).
+      { type: 'text', text: '[Image "image"]' },
+      { type: 'text', text: 'user msg context\n[Image "image"]' },
     ]);
     assert.deepEqual(events, ['start', 'end']);
 
@@ -1341,6 +1343,198 @@ test('bridge accepts an authoritative empty live schema list and only falls back
     live = { not: 'an array' };
     const fallback = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} });
     assert.deepEqual(fallback.json.result.tools.map(t => t.name), ['stale_tool'], 'non-array live schemas keep the existing fallback');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge trims empty schema bloat, flattens root allOf with a required union, and filters dangling required', async () => {
+  const tools = [
+    {
+      name: 'trim_tool',
+      description: 'Trim',
+      parameters: {
+        type: 'object',
+        description: '',
+        additionalProperties: true,
+        required: [],
+        properties: {
+          description: { type: 'string', description: '' },
+          additionalProperties: { type: 'string' },
+          required: { type: 'array', items: { type: 'string' } },
+          strict: { type: 'object', additionalProperties: false, properties: { inner: { type: 'string' } } },
+          open: { type: 'object', additionalProperties: { type: 'string' } },
+          plain: { type: 'string', description: 'kept description' },
+        },
+      },
+    },
+    {
+      name: 'intersect_tool',
+      description: 'Intersect',
+      parameters: {
+        allOf: [
+          { type: 'object', properties: { a: { type: 'string' }, shared: { type: 'string' } }, required: ['a', 'ghost'] },
+          { type: 'object', properties: { b: { type: 'number' }, shared: { type: 'string' } }, required: ['a', 'b', 'ghost'] },
+        ],
+      },
+    },
+    {
+      name: 'dangling_tool',
+      description: 'Dangling',
+      parameters: { type: 'object', properties: { a: { type: 'string' } }, required: ['a', 'ghost'] },
+    },
+    {
+      name: 'all_dangling_tool',
+      description: 'All dangling',
+      parameters: { type: 'object', properties: { b: { type: 'string' } }, required: ['ghost'] },
+    },
+  ];
+  const bridge = createBridge({ getTools: () => ({ schemas: () => tools }) });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, { schemas: tools });
+    const list = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    const byName = new Map(list.json.result.tools.map(t => [t.name, t.inputSchema]));
+
+    // Zero-semantic keys are dropped; named properties and real object constraints survive.
+    const trim = byName.get('trim_tool');
+    assert.deepEqual(trim, {
+      type: 'object',
+      properties: {
+        description: { type: 'string' },
+        additionalProperties: { type: 'string' },
+        required: { type: 'array', items: { type: 'string' } },
+        strict: { type: 'object', additionalProperties: false, properties: { inner: { type: 'string' } } },
+        open: { type: 'object', additionalProperties: { type: 'string' } },
+        plain: { type: 'string', description: 'kept description' },
+      },
+    });
+    for (const key of ['description', 'additionalProperties', 'required']) {
+      assert.equal(Object.hasOwn(trim, key), false, `${key} bloat must be stripped at the schema node level`);
+    }
+
+    // Zod `.and()` / intersection roots flatten to one object schema with the union of requirements.
+    assert.deepEqual(byName.get('intersect_tool'), {
+      type: 'object',
+      properties: {
+        a: { type: 'string' },
+        shared: { type: 'string' },
+        b: { type: 'number' },
+      },
+      required: ['a', 'b'],
+    });
+    // A dangling root `required` entry is filtered; an entirely dangling list is omitted.
+    assert.deepEqual(byName.get('dangling_tool'), {
+      type: 'object',
+      properties: { a: { type: 'string' } },
+      required: ['a'],
+    });
+    assert.deepEqual(byName.get('all_dangling_tool'), {
+      type: 'object',
+      properties: { b: { type: 'string' } },
+    });
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge surfaces structuredContent beside empty text and marks additionalContexts images without base64', async () => {
+  const imagePayload = 'QUJD'.repeat(64);
+  const liveTools = [{ name: 'empty_text_tool', description: 'Empty', parameters: { type: 'object', properties: {} } }];
+  const toolsService = {
+    schemas: () => liveTools,
+    async execute(input) {
+      return {
+        results: [{ callId: input.callId, result: { content: [{ type: 'text', text: '' }], structuredContent: { ok: 1 } } }],
+        additionalContexts: [{ role: 'user', content: [{ type: 'image', attachment: { name: 'diagram.png' }, data: imagePayload }] }],
+      };
+    },
+  };
+  const bridge = createBridge({ getTools: () => toolsService });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: liveTools,
+      step: { agent: {}, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const call = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'empty_text_tool', arguments: {} } });
+    assert.deepEqual(call.json.result.content, [
+      { type: 'text', text: '{"ok":1}' },
+      { type: 'text', text: '[Image "diagram.png"]' },
+    ]);
+    assert.ok(!call.raw.includes(imagePayload), 'additionalContexts image base64 must never leak');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge resolves a hot-added live tool before tools/list refresh and defer activation forces list_changed on in-place mutation', async () => {
+  const liveTools = [
+    { name: 'defer_execute_tool', description: 'Activate deferred tool', parameters: { type: 'object', properties: { name: { type: 'string' } } } },
+    { name: 'plugin_tool', description: 'Deferred plugin tool', parameters: { type: 'object', properties: { a: { type: 'string' } } } },
+  ];
+  let deferredActivated = false;
+  const toolsService = {
+    schemas: () => liveTools,
+    async execute(input) {
+      if (input.name === 'defer_execute_tool') {
+        deferredActivated = true;
+        // Same array length and element identity as the bind-time snapshot: only a forced rebuild
+        // can observe this in-place schema mutation.
+        liveTools[1].parameters.properties.b = { type: 'number' };
+        return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'activated' }] } }] };
+      }
+      if (input.name === 'plugin_tool' && !deferredActivated) {
+        return { results: [{ callId: input.callId, result: { isError: true, code: 'TOOL_DEFERRED', content: [{ type: 'text', text: 'tool is deferred and not yet loaded' }] } }] };
+      }
+      if (input.name === 'plugin_tool') {
+        return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'plugin ok' }] } }] };
+      }
+      return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'hot ok' }] } }] };
+    },
+  };
+  const bridge = createBridge({ getTools: () => toolsService });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: liveTools,
+      step: { agent: {}, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+
+    // SSE must be listening before the hot call so the on-demand refresh's list_changed is observed.
+    const sseEvents = [];
+    const sseReq = http.get(route.mcpUrl);
+    await new Promise(resolve => {
+      sseReq.on('response', res => {
+        res.on('data', chunk => {
+          if (chunk.toString('utf8').includes('notifications/tools/list_changed')) sseEvents.push(chunk.toString('utf8'));
+        });
+        resolve();
+      });
+    });
+
+    // A plugin hot-loads a tool after tools/list was published; the call still resolves on demand
+    // and must announce the newly published tool instead of letting the post-call refresh swallow it.
+    liveTools.push({ name: 'hot_tool', description: 'Hot added', parameters: { type: 'object', properties: {} } });
+    const hot = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'hot_tool', arguments: {} } });
+    assert.equal(hot.json.result.isError, undefined, 'hot-added tool must execute before tools/list is re-fetched');
+    assert.equal(hot.json.result.content[0].text, 'hot ok');
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(sseEvents.length, 1, 'the on-demand refresh must push list_changed for the hot-added tool');
+    const listed = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    assert.ok(listed.json.result.tools.some(t => t.name === 'hot_tool'), 'the on-demand refresh publishes the new tool');
+
+    // Transparent defer activation mutates plugin_tool's schema in place; the retry must force a
+    // digest rebuild that pushes notifications/tools/list_changed.
+    const deferred = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'plugin_tool', arguments: {} } });
+    assert.equal(deferred.json.result.isError, undefined, 'the deferred tool call is retried after activation');
+    assert.equal(deferred.json.result.content[0].text, 'plugin ok');
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(sseEvents.length, 2, 'defer auto-activation must push exactly one more list_changed');
+    const after = (await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} })).json.result.tools;
+    const plugin = after.find(t => t.name === 'plugin_tool');
+    assert.equal(plugin.inputSchema.properties.b.type, 'number', 'the in-place schema mutation must be republished');
+    sseReq.destroy();
   } finally {
     await bridge.close();
   }

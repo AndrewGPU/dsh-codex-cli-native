@@ -191,6 +191,14 @@ function sanitizeSchemaNode(node, seen, depth) {
       // stripped as metadata too; a property literally named `examples` survives because
       // SCHEMA_MAP_KEYS recurses into its parent `properties` map.
       if (k === '$schema' || k === 'title' || k === '$id' || k === '$comment' || k === 'examples') continue;
+      // Zero-semantic bloat: an empty description, a permissive `additionalProperties: true` and
+      // an empty `required` never constrain validation. Only the boolean `true` form is dropped;
+      // `additionalProperties: false` and object-valued forms are real constraints and survive.
+      // Properties literally named description/additionalProperties/required still survive because
+      // SCHEMA_MAP_KEYS recurses into their parent `properties` map.
+      if (k === 'description' && v === '') continue;
+      if (k === 'additionalProperties' && v === true) continue;
+      if (k === 'required' && Array.isArray(v) && v.length === 0) continue;
       // OpenAPI 3.0 `nullable` is rejected by strict JSON Schema validators; normalize it below.
       if (k === 'nullable') continue;
       if (k === 'items' && Array.isArray(v)) {
@@ -248,11 +256,50 @@ function mergePropertyAlternatives(existing, incoming) {
   return alternatives.length === 1 ? alternatives[0] : { anyOf: alternatives };
 }
 
+// Root union/intersection flattening shares this step: each object branch's properties are
+// merged, conflicting declarations kept as alternatives rather than overwritten.
+function mergeBranchProperties(objectBranches) {
+  const merged = {};
+  for (const branch of objectBranches) {
+    const props = branch?.properties;
+    if (!props || typeof props !== 'object' || Array.isArray(props)) continue;
+    for (const [propKey, propSchema] of Object.entries(props)) {
+      merged[propKey] = Object.hasOwn(merged, propKey)
+        ? mergePropertyAlternatives(merged[propKey], propSchema)
+        : propSchema;
+    }
+  }
+  return merged;
+}
+
 function buildInputSchema(params) {
   if (!params || typeof params !== 'object' || Array.isArray(params)) {
     return { type: 'object', properties: {} };
   }
   const sanitized = sanitizeSchemaNode(params, new Set(), 0);
+  if (typeof sanitized.type !== 'string' && Array.isArray(sanitized.allOf)) {
+    // Zod `.and()` / intersection tool schemas publish a root `allOf` without a top-level type,
+    // which OpenAI /v1/responses rejects. Flatten the object branches into one object schema;
+    // an intersection requires every branch's keys, so `required` is the union (unlike oneOf).
+    const objectBranches = sanitized.allOf.filter(branch => branch && typeof branch === 'object' && !Array.isArray(branch)
+      && (branch.type === 'object' || (branch.properties && typeof branch.properties === 'object')));
+    const mergedProps = mergeBranchProperties(objectBranches);
+    const requiredKeys = new Set();
+    for (const branch of objectBranches) {
+      if (Array.isArray(branch.required)) {
+        for (const key of branch.required) requiredKeys.add(key);
+      }
+    }
+    // A branch may require a key it never declares; a dangling `required` entry makes the
+    // flattened root schema invalid and gets the whole tool rejected, so drop those keys.
+    const validRequired = [...requiredKeys].filter(key => Object.hasOwn(mergedProps, key));
+    return {
+      type: 'object',
+      properties: mergedProps,
+      ...(validRequired.length ? { required: validRequired } : {}),
+      ...(typeof sanitized.description === 'string' && sanitized.description ? { description: sanitized.description } : {}),
+    };
+  }
   if ((Array.isArray(sanitized.oneOf) || Array.isArray(sanitized.anyOf)) && typeof sanitized.type !== 'string') {
     // OpenAI /v1/responses rejects a root schema that carries oneOf/anyOf without a top-level
     // type: "object", so flatten object branches instead of dropping the tool with a 400.
@@ -262,16 +309,7 @@ function buildInputSchema(params) {
     ];
     const objectBranches = branches.filter(branch => branch && typeof branch === 'object' && !Array.isArray(branch)
       && (branch.type === 'object' || (branch.properties && typeof branch.properties === 'object')));
-    const mergedProps = {};
-    for (const branch of objectBranches) {
-      const props = branch.properties;
-      if (!props || typeof props !== 'object' || Array.isArray(props)) continue;
-      for (const [propKey, propSchema] of Object.entries(props)) {
-        mergedProps[propKey] = Object.hasOwn(mergedProps, propKey)
-          ? mergePropertyAlternatives(mergedProps[propKey], propSchema)
-          : propSchema;
-      }
-    }
+    const mergedProps = mergeBranchProperties(objectBranches);
     let commonRequired = null;
     for (const branch of objectBranches) {
       const required = Array.isArray(branch.required) ? branch.required : [];
@@ -289,13 +327,24 @@ function buildInputSchema(params) {
       ...(typeof sanitized.description === 'string' ? { description: sanitized.description } : {}),
     };
   }
-  return {
-    ...sanitized,
+  const props = sanitized.properties && typeof sanitized.properties === 'object' && !Array.isArray(sanitized.properties)
+    ? sanitized.properties
+    : {};
+  const { required, ...rest } = sanitized;
+  // A declared property may be dropped during sanitization, leaving `required` dangling; such a
+  // schema is invalid for strict validators, so filter to declared keys and omit it when empty.
+  const validRequired = Array.isArray(required)
+    ? required.filter(key => Object.hasOwn(props, key))
+    : required;
+  const out = {
+    ...rest,
     type: typeof sanitized.type === 'string' ? sanitized.type : 'object',
-    properties: sanitized.properties && typeof sanitized.properties === 'object' && !Array.isArray(sanitized.properties)
-      ? sanitized.properties
-      : {},
+    properties: props,
   };
+  if (validRequired !== undefined && (!Array.isArray(validRequired) || validRequired.length > 0)) {
+    out.required = validRequired;
+  }
+  return out;
 }
 
 function buildToolEntries(schemas, aliasState) {
@@ -605,6 +654,20 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
       }
     }
   }
+  // Some tools publish their payload only in `structuredContent` beside empty `text: ''` blocks;
+  // replace those no-op items so the value is not swallowed by the placeholder content.
+  if (
+    result?.structuredContent !== undefined
+    && result?.structuredContent !== null
+    && items.every(it => it.type === 'text' && it.text === '')
+  ) {
+    items.splice(0, items.length, {
+      type: 'text',
+      text: typeof result.structuredContent === 'string'
+        ? result.structuredContent
+        : extractResultText({ structuredContent: result.structuredContent }),
+    });
+  }
   if (!items.length) {
     items.push({ type: 'text', text: extractResultText(result) });
   }
@@ -619,6 +682,8 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
         for (const block of ctxBlock.content) {
           if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text);
           else if (block?.type === 'file') parts.push(`[File "${block.attachment?.name || 'file'}" (${block.attachment?.bytes ?? 0} bytes)]`);
+          // Mark the image's presence without ever inlining its data (base64 would flood context).
+          else if (block?.type === 'image') parts.push(`[Image "${block.attachment?.name || 'image'}"]`);
         }
         extraText = parts.join('\n');
       } else if (typeof ctxBlock.data === 'string' && ctxBlock.type && ctxBlock.type !== 'text') {
@@ -853,8 +918,18 @@ export function createBridge({
     // An alias allocated earlier in this route but no longer published (its tool was revoked) is
     // retired: fail closed instead of letting a || requestedName fallback execute a real tool
     // whose original name happens to equal the retired alias.
-    const retiredAlias = !route.nameToDsh.has(requestedName)
+    let retiredAlias = !route.nameToDsh.has(requestedName)
       && Boolean(route.toolAliasState?.used?.has(requestedName));
+    if (!retiredAlias && !route.nameToDsh.has(requestedName)) {
+      // A plugin can hot-load or defer-load a tool after this route published tools/list; resolve
+      // it on demand from live schemas so a call made before the next tools/list re-fetch works.
+      // Pushing here matters: the forced rebuild advances the digest, so the post-call refresh would
+      // otherwise see `changed === false` and swallow the list_changed Codex needs to re-fetch.
+      refreshRouteTools(route, { pushIfChanged: true, force: true });
+      // Aliases whose tool vanished must still fail closed after the rebuild.
+      retiredAlias = !route.nameToDsh.has(requestedName)
+        && Boolean(route.toolAliasState?.used?.has(requestedName));
+    }
     const dshName = retiredAlias
       ? null
       : (route.nameToDsh.get(requestedName) ?? requestedName);
@@ -897,6 +972,7 @@ export function createBridge({
 
     try {
       let attempt = await invokeOnce(dshName, args);
+      let didDeferActivate = false;
       if (attempt.err !== undefined || attempt.settled?.isError === true) {
         const errObj = attempt.settled ?? attempt.err;
         const msg = attempt.settled === undefined
@@ -908,6 +984,7 @@ export function createBridge({
         if (deferArgs) {
           const act = await invokeOnce(DEFER_TOOL_NAME, deferArgs);
           if (act.err === undefined && act.settled?.isError !== true && !signal.aborted) {
+            didDeferActivate = true;
             attempt = await invokeOnce(dshName, args);
           }
         }
@@ -917,7 +994,7 @@ export function createBridge({
       // pushes notifications/tools/list_changed. Ordinary calls keep the cheap fast path.
       refreshRouteTools(route, {
         pushIfChanged: true,
-        force: dshName === 'ops_discover_tools' || dshName === DEFER_TOOL_NAME,
+        force: didDeferActivate || dshName === 'ops_discover_tools' || dshName === DEFER_TOOL_NAME,
       });
       step?.onActivity?.();
       onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'end' });

@@ -4957,3 +4957,83 @@ test('official provider treats a non-empty unrecognized model list as protocol d
   assert.deepEqual((await adapter.listModels()).map(m => m.id), ['gpt-6.2-sol', 'gpt-6-astra']);
   assert.equal(calls, 2);
 });
+
+test('MCP bridge mode skips buildDynamicTools normalization and the healthy catalog cache outlives 60s', async t => {
+  // (a) MCP bridge mode forwards raw schemas over the bridge, so buildDynamicTools must not
+  // walk (and normalize) hostile/cyclic schemas that are never sent to Codex.
+  let schemaReads = 0;
+  const cyclic = { type: 'object' };
+  Object.defineProperty(cyclic, 'properties', {
+    enumerable: true,
+    get() {
+      schemaReads++;
+      return { self: cyclic };
+    },
+  });
+  const tools = [
+    { name: 'bridge_tool', description: 'forwarded over mcp', parameters: cyclic },
+    toolSchema('read_file'),
+  ];
+  let turnStarts = 0;
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      turnStarts++;
+      queueMicrotask(() => {
+        mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+        mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [{ id: 'm1', type: 'agentMessage', text: 'ok', phase: 'final_answer' }] } } });
+      });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const boundPatches = [];
+  const open = Object.assign(async () => mock.client, {
+    bridgePreferences: () => ({ mcpBridge: true, billionContext: false, billionContextOrigin: '' }),
+  });
+  const bridge = {
+    hasTools: () => true,
+    resolveBiliOrigin: () => undefined,
+    async createRoute() { return { token: 'rt_norm', mcpUrl: 'http://127.0.0.1:50000/mcp/rt_norm' }; },
+    bindRoute(_token, patch) { boundPatches.push(patch); },
+    unbindStep() {},
+    deleteRoute() {},
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge });
+  const chunks = await collect(adapter.stream(baseOptions({ tools })));
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  assert.equal(turnStarts, 1);
+  assert.equal(schemaReads, 0, 'MCP bridge mode must not normalize dynamic tool schemas');
+  const bridged = boundPatches.find(p => p.schemas);
+  assert.equal(bridged.schemas, tools, 'bridge receives the original schema array, not normalized copies');
+  assert.equal(bridged.schemas[0].parameters, cyclic);
+  assert.equal(mock.requests.find(r => r.method === 'thread/start').params.dynamicTools, undefined);
+  await adapter.dispose();
+
+  // (b) The healthy catalog cache is reused past 60s and refetched only after the 300s TTL.
+  t.mock.timers.enable({ apis: ['Date'] });
+  let openCalls = 0;
+  let modelListCalls = 0;
+  const cacheAdapter = createAdapter(FakeLlmAdapter, {
+    async open() {
+      openCalls++;
+      return mockClient({
+        onRequest(method) {
+          if (method === 'model/list') modelListCalls++;
+        },
+      }).client;
+    },
+  });
+  const listed = await cacheAdapter.listModels();
+  assert.equal(openCalls, 1);
+  assert.equal(modelListCalls, 1);
+  t.mock.timers.tick(61_000);
+  assert.deepEqual(await cacheAdapter.listModels(), listed, 'catalog is still cached 61s later');
+  await cacheAdapter.resolveModel(PROVIDER, 'gpt-5-codex');
+  assert.equal(openCalls, 1, 'listModels/resolveModel reuse the healthy cache past 60s');
+  assert.equal(modelListCalls, 1);
+  t.mock.timers.tick(240_000); // 61s + 240s = 301s > 300s TTL
+  await cacheAdapter.listModels();
+  assert.equal(openCalls, 2, 'catalog is refetched once the 300s healthy TTL expires');
+  assert.equal(modelListCalls, 2);
+  await cacheAdapter.dispose();
+});
