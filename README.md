@@ -16,7 +16,7 @@
 2. 打开 **插件** → **原生 Codex CLI** 配置页（均支持保存后立即生效，无需重启）：
    - `executable`：Codex CLI 路径（留空在 macOS 优先用 `ChatGPT.app` 内置 CLI，否则找 PATH 中的 `codex`）。
    - `codexHome`：`CODEX_HOME` 绝对路径（留空用 `~/.codex`，不可写 `~`）。
-   - `speedMode`：速度模式（`standard` / `fast`，选中模型后也可点输入框旁闪电按钮切换）。这是配置偏好，仅对之后新发起的 stream/新 turn 生效，不回溯活跃 turn；后端实际档位是否采用未证实。
+   - `speedMode`：速度模式（`standard` / `fast`，选中模型后也可点输入框旁闪电按钮切换）。这是配置偏好，仅对之后新发起的 stream/新 turn 生效，不回溯活跃 turn；Fast 会为所有 Codex CLI 模型请求 `priority` serviceTier，后端实际是否采用取决于该服务端。
    - `outputVerbosity`：输出详略度（`default` / `low` / `medium` / `high`）。
    - `reasoningSummary`：推理摘要模式（`auto` / `concise` / `detailed` / `none`）。
    - `imageDetail`：图片细节度（`auto` / `low` / `high` / `original`）。

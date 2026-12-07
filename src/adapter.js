@@ -51,6 +51,18 @@ function validContextWindow(value) {
   return Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
+// Codex CLI's Fast tier is the `priority` service tier. Catalog rows sometimes advertise it
+// explicitly (`serviceTiers` or the snake_case cache field), but every native Codex model accepts
+// requesting `priority` even when a row omits the field.
+export function extractFastTier(row, { snakeCase = false } = {}) {
+  const tierList = snakeCase ? row?.service_tiers : row?.serviceTiers;
+  if (Array.isArray(tierList)) {
+    const fastEntry = tierList.find(tier => tier?.id === 'priority' || tier?.id === 'fast');
+    if (fastEntry) return fastEntry.id;
+  }
+  return 'priority';
+}
+
 function fallbackModel(id, config) {
   const cw = validContextWindow(config?.modelContextWindow);
   return {
@@ -58,6 +70,7 @@ function fallbackModel(id, config) {
     id,
     name: id,
     inputModalities: ['text', 'image'],
+    fastTier: 'priority',
     ...(cw ? { context: { contextWindow: cw } } : {}),
     reasoning: { efforts: FALLBACK_REASONING_EFFORTS },
   };
@@ -123,6 +136,7 @@ export async function readCodexModelsCache(codexHome) {
     const modalities = Array.isArray(row.input_modalities) ? row.input_modalities : ['text', 'image'];
     if (!modalities.includes('text')) continue;
     const model = { provider: PROVIDER, id, name: text(row.display_name) ? row.display_name : id, inputModalities: modalities.includes('image') ? ['text', 'image'] : ['text'] };
+    model.fastTier = extractFastTier(row, { snakeCase: true });
     if (row.visibility === 'hidden') model.hidden = true;
     if (text(row.description)) model.description = row.description;
     const cw = validContextWindow(row.context_window ?? row.max_context_window);
@@ -178,7 +192,7 @@ function catalogFallbackForProvider(fallbackModels, config, fallbackConfig) {
 
 // model is the slug passed to thread/start; id is a catalog entry identifier.
 async function readModels(client, config, fallbackModels, codexHome = '', fallbackConfig = null) {
-  const models = new Map(), cursors = new Set(), tierAbsent = [];
+  const models = new Map(), cursors = new Set();
   const fallback = catalogFallbackForProvider(fallbackModels, config, fallbackConfig);
   const configuredModel = text(config?.model) ? config.model : null;
   let degraded = false;
@@ -205,14 +219,7 @@ async function readModels(client, config, fallbackModels, codexHome = '', fallba
         const cw = validContextWindow(row.contextWindow ?? row.context_window ?? (row.model === config?.model ? config?.modelContextWindow : undefined));
         if (cw) model.context = { contextWindow: cw };
         if (efforts.size) model.reasoning = { efforts: [...efforts.values()], ...(efforts.has(row.defaultReasoningEffort) ? { defaultEffort: row.defaultReasoningEffort } : {}) };
-        const tierList = Array.isArray(row.serviceTiers) ? row.serviceTiers : [];
-        const fastEntry = tierList.find(tier => tier?.id === 'priority' || tier?.id === 'fast')
-          ?? (Array.isArray(row.additionalSpeedTiers) && row.additionalSpeedTiers.includes('fast') ? { id: 'priority' } : null);
-        if (fastEntry) model.fastTier = fastEntry.id;
-        // Only a live row that is itself silent about service tiers may get a tier backfilled
-        // from the last healthy catalog; any explicit []/null/unknown field settles the answer.
-        if (!fastEntry && !Object.prototype.hasOwnProperty.call(row, 'serviceTiers')
-          && !Object.prototype.hasOwnProperty.call(row, 'additionalSpeedTiers')) tierAbsent.push(model);
+        model.fastTier = extractFastTier(row);
         models.set(row.model, model);
       }
       cursor = page.nextCursor;
@@ -234,18 +241,9 @@ async function readModels(client, config, fallbackModels, codexHome = '', fallba
     if (isCustomProvider(config) && error?.code === 'CODEX_REQUEST_REJECTED') {
       degraded = true;
       models.clear();
-      // A later page failed: the rows collected so far are a partial catalog, so they must not
-      // be re-injected over the fuller healthy fallback entries merged below.
-      tierAbsent.length = 0;
       await mergeCachedModels(models, fallback, codexHome);
     } else {
       throw error;
-    }
-  }
-  if (degraded && tierAbsent.length && fallback instanceof Map) {
-    for (const model of tierAbsent) {
-      const previousTier = fallback.get(model.id)?.fastTier;
-      if (text(previousTier)) models.set(model.id, { ...model, fastTier: previousTier });
     }
   }
   if (configuredModel && !models.has(configuredModel)) {
@@ -1335,6 +1333,18 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
   return responses;
 }
 
+// A relay route is needed when the bridge's bili relay is on, or when Fast mode must reach a
+// custom provider upstream so bridge.js can inject `"service_tier": "priority"` itself. The
+// bridge has no route at all when neither condition holds (no forced MCP relay).
+function shouldRelayUpstream(codexInfo, useBiliRelay, speedMode) {
+  return Boolean(codexInfo?.upstream?.baseUrl)
+    && (useBiliRelay
+      || (speedMode === 'fast'
+        && codexInfo.upstream.kind === 'provider'
+        && Boolean(codexInfo.upstream.provider)
+        && codexInfo.upstream.provider !== 'openai'));
+}
+
 export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null, enterStep = null, toolBatchSettleMs = 40, toolBatchMaxMs = 300, toolUsageWaitMs = 0 }) {
   let cache, lastGood, shared, sharedKey; // Only successful metadata, never authority to generate.
   let catalogEpoch = 0;
@@ -1617,7 +1627,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           ?? null;
         const maxOutputTokens = validContextWindow(info?.context?.maxOutputTokens) ?? null;
         bridge.bindRoute(targetClient.routeToken, metadataOnly
-          ? { model, contextWindow, maxOutputTokens }
+          ? { model, contextWindow, maxOutputTokens, serviceTier: prefs.speedMode === 'fast' ? 'priority' : null }
           : {
               sessionId,
               model,
@@ -1628,6 +1638,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               useBili: useBiliRelay,
               biliOriginOverride: bridgePrefs.billionContextOrigin,
               imageDetail: prefs.imageDetail,
+              serviceTier: prefs.speedMode === 'fast' ? 'priority' : null,
             });
       };
 
@@ -1637,13 +1648,23 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           if (prefetchedCodexInfo !== undefined) return prefetchedCodexInfo;
           return hasInspect ? await open.inspectCodexHome() : null;
         };
-        if (!bridge || (!useMcpBridge && !useBiliRelay)) {
+        // Without a bridge nothing can be relayed: inspect only when `disableMcpServers` needs
+        // the home, otherwise open immediately without paying for an inspection.
+        if (!bridge) {
           if (!hasInspect && prefetchedCodexInfo === undefined) return openOpts ? open(openSignal, openOpts) : open(openSignal);
           const codexInfo = await readCodexInfo();
           const mergedOpts = { ...(openOpts || {}), disableMcpServers: codexInfo?.mcpServers ?? [] };
           return open(openSignal, mergedOpts);
         }
         const codexInfo = await readCodexInfo();
+        // Fast mode against a non-OpenAI provider upstream needs the bridge relay so bridge.js
+        // can add `"service_tier": "priority"` to /responses POSTs when Codex omits it.
+        const relayUpstream = shouldRelayUpstream(codexInfo, useBiliRelay, prefs.speedMode);
+        if (!useMcpBridge && !relayUpstream) {
+          if (!hasInspect && prefetchedCodexInfo === undefined) return openOpts ? open(openSignal, openOpts) : open(openSignal);
+          const mergedOpts = { ...(openOpts || {}), disableMcpServers: codexInfo?.mcpServers ?? [] };
+          return open(openSignal, mergedOpts);
+        }
         const upstreamBaseUrl = codexInfo?.upstream?.baseUrl || '';
         const routeInfo = await bridge.createRoute({
           upstreamBaseUrl,
@@ -1661,12 +1682,13 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           useBili: useBiliRelay,
           biliOriginOverride: bridgePrefs.billionContextOrigin,
           imageDetail: prefs.imageDetail,
+          serviceTier: prefs.speedMode === 'fast' ? 'priority' : null,
         });
         const mergedOpts = {
           ...(openOpts || {}),
           ...(useMcpBridge ? { mcpBridgeUrl: routeInfo.mcpUrl } : {}),
           ...(useMcpBridge || hasInspect ? { disableMcpServers: codexInfo?.mcpServers ?? [] } : {}),
-          ...(useBiliRelay && upstreamBaseUrl ? {
+          ...(relayUpstream && upstreamBaseUrl ? {
             biliRelayUrl: routeInfo.relayBaseUrl,
             upstream: codexInfo.upstream,
           } : {}),
@@ -1877,7 +1899,10 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             const configSignature = warmCodexInfo
               ? `${warmCodexInfo.upstream?.baseUrl ?? ''}|${[...(warmCodexInfo.mcpServers ?? [])].sort().join(',')}|${toolTimeoutSignature}`
               : '';
-            const key = buildWarmKey(currentKey(), prefs.outputVerbosity, needExperimentalApi, toolMode, useBiliRelay, biliOrigin, configSignature);
+            // A relay route changes the spawned CLI argv, so warm clients with and without a
+            // relay must never be pooled under the same key.
+            const useWarmRelay = Boolean(bridge) && shouldRelayUpstream(warmCodexInfo, useBiliRelay, prefs.speedMode);
+            const key = buildWarmKey(currentKey(), prefs.outputVerbosity, needExperimentalApi, toolMode, useWarmRelay, biliOrigin, configSignature);
             client = takeWarm(key);
             if (client) {
               warmHit = true;
@@ -1930,12 +1955,11 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           bindClientRoute(client, info, { metadataOnly: true });
           signal.throwIfAborted();
           const expectedProvider = client.config?.modelProvider ?? null;
-          // Fast is an explicit preference: never downgrade it to a silent Standard turn.
-          if (prefs.speedMode === 'fast' && !info.fastTier) {
-            throw codedError('Fast mode was not requested: this catalog reported no recognizable Fast tier for the model, so no thread or turn was started. Refresh the native model list and retry, or switch Speed to Standard.', 'CODEX_FAST_TIER_MISSING');
-          }
+          // Fast requests the `priority` service tier for every native Codex model. A catalog row
+          // may advertise `fast` instead, and a row that omits the field must not downgrade a
+          // Fast request to a silent Standard turn.
           const serviceTier = prefs.speedMode === 'fast'
-            ? info.fastTier
+            ? (info.fastTier || 'priority')
             : (client.config?.serviceTier && client.config.serviceTier !== 'default'
               ? null
               : undefined);
@@ -1950,9 +1974,13 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             ...(allowDynamicTools ? { dynamicTools } : {}),
           });
           threadId = checkThread(r, model, expectedProvider, true);
-          // A default/missing tier is an explicit failure, not permission to continue silently
-          // in Standard; the turn was never started, so this must not trigger a replay.
-          if (prefs.speedMode === 'fast' && r?.serviceTier !== serviceTier) {
+          // Codex may echo `priority` or normalize `fast` to `priority`, and it returns null/omits
+          // the field when its internal ModelsManager has no service_tiers for this model or when
+          // model_catalog_url fails. Only an explicitly conflicting non-default tier means Fast
+          // was refused; the turn has not started yet, so this must not trigger a replay.
+          if (prefs.speedMode === 'fast' && text(r?.serviceTier)
+            && r.serviceTier !== serviceTier && r.serviceTier !== 'priority'
+            && r.serviceTier !== 'fast' && r.serviceTier !== 'default') {
             throw codedError('Codex did not confirm the requested Fast tier for this thread, so no turn was started. Refresh the native model list and retry, or switch Speed to Standard.', 'CODEX_FAST_TIER_UNCONFIRMED');
           }
           priorBlocks = new Map();

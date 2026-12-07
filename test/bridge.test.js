@@ -10,6 +10,31 @@ import { createBridge, readBiliOriginSync } from '../src/bridge.js';
 
 const MAX_MCP_BODY_BYTES_EXPECTED = 8 * 1024 * 1024;
 
+function httpSend(url, { method = 'POST', body = '', headers = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const data = Buffer.isBuffer(body) ? body : Buffer.from(body, 'utf8');
+    const req = http.request({
+      hostname: u.hostname,
+      port: u.port,
+      path: `${u.pathname}${u.search}`,
+      method,
+      headers: { 'Content-Length': data.length, ...headers },
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(raw); } catch { /* non-json */ }
+        resolve({ status: res.statusCode, headers: res.headers, raw, json });
+      });
+    });
+    req.on('error', reject);
+    req.end(data);
+  });
+}
+
 function httpPostJson(url, body, headers = {}) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
@@ -1537,5 +1562,210 @@ test('bridge resolves a hot-added live tool before tools/list refresh and defer 
     sseReq.destroy();
   } finally {
     await bridge.close();
+  }
+});
+
+test('bridge bili-relay injects Fast service_tier into relayed JSON turns in bili-proxy mode', async () => {
+  const received = [];
+  const biliServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      received.push({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  await new Promise(r => biliServer.listen(0, '127.0.0.1', r));
+  const biliOrigin = `http://127.0.0.1:${biliServer.address().port}`;
+  const bridge = createBridge({ discoverBiliOrigin: () => biliOrigin });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: true });
+    bridge.bindRoute(route.token, { serviceTier: 'priority', sessionId: 'sess-fast-tier' });
+    const last = () => received.at(-1);
+    const sendJson = (path, bodyText, headers = {}) => httpSend(`${route.relayBaseUrl}${path}`, {
+      body: bodyText,
+      headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers },
+    });
+    const assertInjected = (entry, sent, message) => {
+      assert.equal(entry.method, 'POST');
+      const parsed = JSON.parse(entry.body);
+      assert.equal(parsed.service_tier, 'priority', message || 'missing service_tier must be injected');
+      assert.deepEqual(parsed, { ...JSON.parse(sent), service_tier: 'priority' }, 'only service_tier may change');
+      assert.equal(Number(entry.headers['content-length']), Buffer.byteLength(entry.body), 'content-length must match the rewritten body');
+    };
+    const assertUnchanged = (entry, sent) => {
+      assert.equal(entry.body, sent, 'body must be forwarded byte-for-byte');
+      assert.equal(Number(entry.headers['content-length']), Buffer.byteLength(sent), 'content-length must match the forwarded body');
+    };
+
+    // Absent/null/default service_tier gets the Fast tier, including query-string paths.
+    let sent = JSON.stringify({ model: 'gpt-6-astra', input: [] });
+    await sendJson('/responses?stream=true', sent);
+    assertInjected(last(), sent, 'absent service_tier on /responses must be injected');
+    sent = JSON.stringify({ model: 'gpt-6-astra', input: [], service_tier: null });
+    await sendJson('/responses', sent);
+    assertInjected(last(), sent);
+    sent = JSON.stringify({ model: 'gpt-6-astra', input: [], service_tier: 'default' });
+    await sendJson('/responses', sent);
+    assertInjected(last(), sent);
+    sent = JSON.stringify({ model: 'gpt-6-astra', messages: [{ role: 'user', content: 'hi' }] });
+    await sendJson('/chat/completions', sent);
+    assertInjected(last(), sent, 'absent service_tier on /chat/completions must be injected');
+
+    // An absent content-type is accepted (only a present, non-JSON type blocks injection).
+    sent = JSON.stringify({ model: 'gpt-6-astra', input: [] });
+    await httpSend(`${route.relayBaseUrl}/responses`, { body: sent });
+    assertInjected(last(), sent);
+
+    // An explicit non-default service_tier is never overwritten.
+    sent = JSON.stringify({ model: 'gpt-6-astra', input: [], service_tier: 'ultrafast' });
+    await sendJson('/responses', sent);
+    assertUnchanged(last(), sent);
+    sent = JSON.stringify({ model: 'gpt-6-astra', input: [], service_tier: 'priority' });
+    await sendJson('/responses', sent);
+    assertUnchanged(last(), sent);
+
+    // Other endpoints, non-POST methods, non-JSON payloads, and encoded bodies stay untouched.
+    sent = JSON.stringify({ model: 'gpt-6-astra' });
+    await sendJson('/models', sent);
+    assertUnchanged(last(), sent);
+    sent = JSON.stringify({ model: 'gpt-6-astra', input: [], service_tier: null });
+    await sendJson('/responses/compact', sent);
+    assertUnchanged(last(), sent);
+    sent = JSON.stringify({ model: 'gpt-6-astra', input: [] });
+    await httpSend(`${route.relayBaseUrl}/responses`, { method: 'PUT', body: sent, headers: { 'Content-Type': 'application/json' } });
+    assertUnchanged(last(), sent);
+    sent = JSON.stringify({ model: 'gpt-6-astra', input: [] });
+    await httpSend(`${route.relayBaseUrl}/responses`, { body: sent, headers: { 'Content-Type': 'text/plain' } });
+    assertUnchanged(last(), sent);
+    sent = JSON.stringify({ model: 'gpt-6-astra', input: [] });
+    await httpSend(`${route.relayBaseUrl}/responses`, { body: sent, headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' } });
+    assertUnchanged(last(), sent);
+    sent = '[]';
+    await sendJson('/responses', sent);
+    assertUnchanged(last(), sent);
+    sent = '{';
+    await sendJson('/responses', sent);
+    assertUnchanged(last(), sent);
+
+    // `fast` normalizes to `priority`; unknown values clear the tier.
+    const fastRoute = await bridge.createRoute({ upstreamBaseUrl: 'https://fast.test/v1', useBili: true });
+    bridge.bindRoute(fastRoute.token, { serviceTier: 'fast' });
+    sent = JSON.stringify({ model: 'gpt-6-astra', input: [] });
+    await httpSend(`${fastRoute.relayBaseUrl}/responses`, { body: sent, headers: { 'Content-Type': 'application/json' } });
+    assertInjected(last(), sent, "'fast' must normalize to priority");
+
+    bridge.bindRoute(fastRoute.token, { serviceTier: 'turbo' });
+    sent = JSON.stringify({ model: 'gpt-6-astra', input: [] });
+    await httpSend(`${fastRoute.relayBaseUrl}/responses`, { body: sent, headers: { 'Content-Type': 'application/json' } });
+    assertUnchanged(last(), sent);
+
+    bridge.bindRoute(fastRoute.token, { serviceTier: 'priority' });
+    bridge.unbindStep(fastRoute.token);
+    sent = JSON.stringify({ model: 'gpt-6-astra', input: [] });
+    await httpSend(`${fastRoute.relayBaseUrl}/responses`, { body: sent, headers: { 'Content-Type': 'application/json' } });
+    assertUnchanged(last(), sent, 'unbindStep must clear the service tier');
+
+    bridge.bindRoute(fastRoute.token, { serviceTier: 'priority' });
+    bridge.bindRoute(fastRoute.token, { serviceTier: null });
+    sent = JSON.stringify({ model: 'gpt-6-astra', input: [] });
+    await httpSend(`${fastRoute.relayBaseUrl}/responses`, { body: sent, headers: { 'Content-Type': 'application/json' } });
+    assertUnchanged(last(), sent, 'serviceTier: null must disable injection');
+  } finally {
+    await bridge.close();
+    biliServer.closeAllConnections?.();
+    await new Promise(r => biliServer.close(r));
+  }
+});
+
+test('bridge bili-relay keeps Fast service_tier injection through direct upstream fallback', async () => {
+  const directReceived = [];
+  const directServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      directReceived.push({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  await new Promise(r => directServer.listen(0, '127.0.0.1', r));
+  // Reserve a loopback port and free it again so the bili origin is guaranteed unreachable.
+  const deadServer = http.createServer();
+  await new Promise(r => deadServer.listen(0, '127.0.0.1', r));
+  const deadPort = deadServer.address().port;
+  await new Promise(r => deadServer.close(r));
+
+  const bridge = createBridge({ discoverBiliOrigin: () => `http://127.0.0.1:${deadPort}` });
+  try {
+    const route = await bridge.createRoute({
+      upstreamBaseUrl: `http://127.0.0.1:${directServer.address().port}/v1`,
+      useBili: true,
+    });
+    bridge.bindRoute(route.token, { serviceTier: 'priority' });
+    const last = () => directReceived.at(-1);
+    const sendJson = (path, bodyText) => httpSend(`${route.relayBaseUrl}${path}`, {
+      body: bodyText,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+    const injected = JSON.stringify({ model: 'gpt-6-astra', input: [] });
+    await sendJson('/responses', injected);
+    assert.equal(last().url, '/v1/responses', 'traffic must actually fall back to the direct upstream');
+    assert.deepEqual(JSON.parse(last().body), { ...JSON.parse(injected), service_tier: 'priority' });
+
+    const explicit = JSON.stringify({ model: 'gpt-6-astra', input: [], service_tier: 'ultrafast' });
+    await sendJson('/responses', explicit);
+    assert.equal(last().body, explicit, 'an explicit tier must be forwarded byte-for-byte');
+
+    const stats = bridge.status().stats;
+    assert.ok(stats.biliFallbacks >= 1, 'each request must have exercised the bili fallback path');
+    assert.equal(stats.directRequests, directReceived.length);
+  } finally {
+    await bridge.close();
+    directServer.closeAllConnections?.();
+    await new Promise(r => directServer.close(r));
+  }
+});
+
+test('createRoute with useBili false still injects the Fast tier on the direct upstream', async () => {
+  const received = [];
+  const directServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      received.push({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  await new Promise(r => directServer.listen(0, '127.0.0.1', r));
+
+  const bridge = createBridge();
+  try {
+    const route = await bridge.createRoute({
+      upstreamBaseUrl: `http://127.0.0.1:${directServer.address().port}/v1`,
+      useBili: false,
+    });
+    bridge.bindRoute(route.token, { serviceTier: 'priority' });
+    const sendJson = bodyText => httpSend(`${route.relayBaseUrl}/responses`, {
+      body: bodyText,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+    const injected = JSON.stringify({ model: 'gpt-5.4', input: [] });
+    await sendJson(injected);
+    assert.equal(received.at(-1).url, '/v1/responses');
+    assert.deepEqual(JSON.parse(received.at(-1).body), { model: 'gpt-5.4', input: [], service_tier: 'priority' });
+
+    const explicit = JSON.stringify({ model: 'gpt-5.4', input: [], service_tier: 'ultrafast' });
+    await sendJson(explicit);
+    assert.equal(received.at(-1).body, explicit);
+    assert.equal(bridge.status().stats.directRequests, received.length);
+  } finally {
+    await bridge.close();
+    directServer.closeAllConnections?.();
+    await new Promise(r => directServer.close(r));
   }
 });

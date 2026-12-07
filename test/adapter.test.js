@@ -1459,41 +1459,89 @@ test('stream serializes history roles cleanly and handles protocol/account/pagin
   assert.equal(fastMock.requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
 });
 
-test('fast speedMode fails explicitly before starting a thread when the model has no fastTier', async () => {
-  const noTierMock = mockClient({
-    async onRequest(method) {
-      if (method === 'model/list') return { data: [{ model: 'gpt-5-codex', displayName: 'GPT-5 Codex', inputModalities: ['text'] }], nextCursor: null };
-    },
-  });
-  const noTierOpen = async () => noTierMock.client;
-  noTierOpen.speedMode = () => 'fast';
-  const noTierAdapter = createAdapter(FakeLlmAdapter, { open: noTierOpen });
-  await assert.rejects(collect(noTierAdapter.stream(baseOptions())), err => {
-    assert.equal(err.code, 'CODEX_FAST_TIER_MISSING');
-    assert.match(err.message, /no recognizable Fast tier/);
-    assert.match(err.message, /Refresh the native model list/);
-    assert.match(err.message, /switch Speed to Standard/);
-    return true;
-  });
-  assert.equal(noTierMock.requests.filter(r => r.method === 'thread/start').length, 0, 'no thread may start for an unavailable Fast tier');
-  assert.equal(noTierMock.requests.filter(r => r.method === 'turn/start').length, 0, 'no turn may start for an unavailable Fast tier');
+test('Fast mode requests priority for every model whose catalog omits a recognized Fast tier', async () => {
+  const row = extra => ({ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'], ...extra });
+  const cases = [
+    { name: 'omitted serviceTiers', page: { data: [row()], nextCursor: null } },
+    { name: 'empty serviceTiers array', page: { data: [row({ serviceTiers: [] })], nextCursor: null } },
+    { name: 'null serviceTiers', page: { data: [row({ serviceTiers: null })], nextCursor: null } },
+    { name: 'unrecognized tier id', page: { data: [row({ serviceTiers: [{ id: 'flex', name: 'Flex' }] })], nextCursor: null } },
+    { name: 'additionalSpeedTiers without fast', page: { data: [row({ additionalSpeedTiers: ['standard'] })], nextCursor: null } },
+    { name: 'malformed serviceTiers shape', page: { data: [row({ serviceTiers: 'priority' })], nextCursor: null } },
+    { name: 'empty catalog falls back to fallbackModel', page: { data: [], nextCursor: null } },
+  ];
+  for (const c of cases) {
+    let mock;
+    const open = async () => {
+      mock = mockClient({
+        account: null,
+        config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+        onRequest(method) {
+          if (method === 'model/list') return c.page;
+          if (method !== 'turn/start') return;
+          queueMicrotask(() => {
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'default priority' } });
+            mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+          });
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        },
+      });
+      return mock.client;
+    };
+    open.preferences = () => ({ speedMode: 'fast', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+    const adapter = createAdapter(FakeLlmAdapter, { open });
+    const chunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+    assert.equal(chunks.find(chunk => chunk.type === 'text-delta').text, 'default priority', c.name);
+    assert.equal(mock.requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority', c.name);
+    assert.equal(mock.requests.filter(r => r.method === 'turn/start').length, 1, c.name);
+    await adapter.dispose();
+  }
 });
 
-test('degraded catalog backfills a missing fast tier only for the same provider, key, and tier-silent row', async () => {
+test('Fast mode serves a model merged from models_cache.json without service_tiers as priority', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-fast-cache-'));
+  try {
+    await writeFile(join(dir, 'models_cache.json'), JSON.stringify({
+      models: [{ slug: 'gpt-6-cache', display_name: 'GPT-6 Cache', input_modalities: ['text'] }],
+    }));
+    let mock;
+    const open = async () => {
+      mock = mockClient({
+        account: null,
+        config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+        onRequest(method) {
+          if (method === 'model/list') return { data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'] }], nextCursor: null };
+          if (method !== 'turn/start') return;
+          queueMicrotask(() => {
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'cache fast' } });
+            mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+          });
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        },
+      });
+      return mock.client;
+    };
+    open.codexHome = () => dir;
+    open.preferences = () => ({ speedMode: 'fast', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+    const adapter = createAdapter(FakeLlmAdapter, { open });
+    const info = (await adapter.catalog()).models.get('gpt-6-cache');
+    assert.equal(info.fastTier, 'priority', 'the cache row must default to the priority tier');
+    const chunks = await collect(adapter.stream(baseOptions({ model: 'gpt-6-cache' })));
+    assert.equal(chunks.find(chunk => chunk.type === 'text-delta').text, 'cache fast');
+    assert.equal(mock.requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
+    await adapter.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('degraded and provider-changing catalogs still serve Fast with priority', async () => {
   const row = extra => ({ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'], ...extra });
   const only = extra => ({ data: [row(extra)], nextCursor: null });
-  const healthyRows = () => ({ data: [row(), { model: 'gpt-6.2-sol', inputModalities: ['text'] }], nextCursor: null });
   const cases = [
-    { name: 'same provider/key tier-silent row backfills', page: only(), fast: true },
-    { name: 'explicit empty serviceTiers is not backfilled', page: only({ serviceTiers: [] }) },
-    { name: 'explicit null serviceTiers is not backfilled', page: only({ serviceTiers: null }) },
-    { name: 'explicit unknown tier id is not backfilled', page: only({ serviceTiers: [{ id: 'flex', name: 'Flex' }] }) },
-    { name: 'explicit additionalSpeedTiers without fast is not backfilled', page: only({ additionalSpeedTiers: ['standard'] }) },
-    { name: 'malformed serviceTiers shape is not backfilled', page: only({ serviceTiers: 'priority' }) },
-    { name: 'different effective provider is not backfilled', secondProvider: 'azure', page: only() },
-    { name: 'different effective provider does not inherit missing-ID tiers', secondProvider: 'azure', page: { data: [], nextCursor: null } },
-    { name: 'different catalog key is not backfilled', secondKey: 'k2', page: only() },
-    { name: 'healthy refresh is never backfilled', page: healthyRows() },
+    { name: 'tier-silent row serves priority', page: only() },
+    { name: 'explicit empty serviceTiers serves priority', page: only({ serviceTiers: [] }) },
+    { name: 'different effective provider serves priority', secondProvider: 'azure', page: only() },
   ];
   for (const c of cases) {
     let phase = 'first';
@@ -1534,19 +1582,10 @@ test('degraded catalog backfills a missing fast tier only for the same provider,
     phase = 'second';
     adapter.invalidateCatalog();
     speed = 'fast';
-    if (c.fast) {
-      const chunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
-      assert.equal(chunks.find(chunk => chunk.type === 'text-delta').text, 'confirmed fast', c.name);
-      assert.equal(mocks[1].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority', c.name);
-    } else {
-      await assert.rejects(collect(adapter.stream(baseOptions({ model: 'gpt-5.4' }))), err => {
-        assert.equal(err.code, 'CODEX_FAST_TIER_MISSING', c.name);
-        assert.match(err.message, /no recognizable Fast tier/, c.name);
-        return true;
-      });
-      assert.equal(mocks[1].requests.filter(r => r.method === 'thread/start').length, 0, c.name);
-      assert.equal(mocks[1].requests.filter(r => r.method === 'turn/start').length, 0, c.name);
-    }
+    const chunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+    assert.equal(chunks.find(chunk => chunk.type === 'text-delta').text, 'confirmed fast', c.name);
+    assert.equal(mocks[1].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority', c.name);
+    assert.equal(mocks[1].requests.filter(r => r.method === 'turn/start').length, 1, c.name);
     await adapter.dispose();
   }
 });
@@ -1557,10 +1596,9 @@ test('Fast stream re-reads the catalog when a cached key is reused by a differen
   const catalogA = { data: [row('gpt-5.4', priority), row('gpt-5.4-other')], nextCursor: null };
   const cases = [
     {
-      name: 'a different provider without a recognized tier fails before starting anything',
+      name: 'a different provider without a recognized tier still serves Fast with priority',
       catalog: { data: [row('gpt-5.4'), row('gpt-5.4-other')], nextCursor: null },
       switchProvider: true,
-      missing: true,
     },
     {
       name: 'a different provider advertising priority starts a priority turn',
@@ -1605,18 +1643,10 @@ test('Fast stream re-reads the catalog when a cached key is reused by a differen
     const threadStarts = streamRequests.filter(r => r.method === 'thread/start');
     const turnStarts = streamRequests.filter(r => r.method === 'turn/start');
     assert.equal(opened.length, 2, c.name);
-    if (c.missing) {
-      assert.equal(chunks.code, 'CODEX_FAST_TIER_MISSING', c.name);
-      assert.match(chunks.message, /no recognizable Fast tier/, c.name);
-      assert.equal(modelListCalls, 1, `${c.name}: the second provider's catalog must be read`);
-      assert.equal(threadStarts.length, 0, `${c.name}: no thread may start for an unavailable Fast tier`);
-      assert.equal(turnStarts.length, 0, `${c.name}: no turn may start for an unavailable Fast tier`);
-    } else {
-      assert.equal(chunks.find(chunk => chunk.type === 'text-delta')?.text, 'tier ok', c.name);
-      assert.equal(modelListCalls, c.switchProvider ? 1 : 0, c.name);
-      assert.equal(threadStarts[0]?.params.serviceTier, 'priority', c.name);
-      assert.equal(turnStarts.length, 1, c.name);
-    }
+    assert.equal(chunks.find(chunk => chunk.type === 'text-delta')?.text, 'tier ok', c.name);
+    assert.equal(modelListCalls, c.switchProvider ? 1 : 0, c.name);
+    assert.equal(threadStarts[0]?.params.serviceTier, 'priority', c.name);
+    assert.equal(turnStarts.length, 1, c.name);
     assert.deepEqual(first.models.get('gpt-5.4'), before, `${c.name}: the first provider's catalog entry must stay unchanged`);
     await adapter.dispose();
   }
@@ -1685,7 +1715,7 @@ test('partial paginated rows are discarded when a later page fails, preserving t
   await adapter.dispose();
 });
 
-test('Fast thread/start must echo the exact requested tier, and missing/default/other tiers fail before any turn', async () => {
+test('Fast thread/start accepts priority, fast, missing, null, or default tiers, and only a conflicting tier fails before any turn', async () => {
   const OMIT = Symbol('omit');
   const tierRow = kind => ({ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'], ...kind });
   const priorityRow = tierRow({ serviceTiers: [{ id: 'priority', name: 'Fast' }] });
@@ -1703,9 +1733,9 @@ test('Fast thread/start must echo the exact requested tier, and missing/default/
     { name: 'priority tier is confirmed', row: priorityRow, reply: 'priority', expected: 'priority', ok: true },
     { name: 'fast tier id is confirmed', row: fastRow, reply: 'fast', expected: 'fast', ok: true },
     { name: 'legacy additionalSpeedTiers maps to priority', row: legacyRow, reply: 'priority', expected: 'priority', ok: true },
-    { name: 'missing response tier fails', row: priorityRow, reply: OMIT, expected: 'priority' },
-    { name: 'null response tier fails', row: priorityRow, reply: null, expected: 'priority' },
-    { name: 'default response tier fails', row: priorityRow, reply: 'default', expected: 'priority' },
+    { name: 'missing response tier still succeeds', row: priorityRow, reply: OMIT, expected: 'priority', ok: true },
+    { name: 'null response tier still succeeds', row: priorityRow, reply: null, expected: 'priority', ok: true },
+    { name: 'default response tier still succeeds', row: priorityRow, reply: 'default', expected: 'priority', ok: true },
     { name: 'other response tier fails', row: priorityRow, reply: 'flex', expected: 'priority' },
   ];
   for (const c of cases) {
@@ -1733,6 +1763,8 @@ test('Fast thread/start must echo the exact requested tier, and missing/default/
       const chunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
       assert.equal(chunks.find(chunk => chunk.type === 'text-delta').text, 'fast ok', c.name);
       assert.equal(mock.requests.find(r => r.method === 'thread/start').params.serviceTier, c.expected, c.name);
+      assert.equal(mock.requests.filter(r => r.method === 'turn/start').length, 1, c.name);
+      await adapter.dispose();
     } else {
       await assert.rejects(collect(adapter.stream(baseOptions({ model: 'gpt-5.4' }))), err => {
         assert.equal(err.code, 'CODEX_FAST_TIER_UNCONFIRMED', c.name);
@@ -1748,8 +1780,7 @@ test('Fast thread/start must echo the exact requested tier, and missing/default/
   }
 });
 
-test('a Fast capability failure starts nothing, then a restored priority tier serves main and child sessions and reuses the main thread incrementally', async () => {
-  let mode = 'missing';
+test('Fast mode serves main and child sessions with priority even when the catalog omits tiers, and reuses the main thread incrementally', async () => {
   let turnCount = 0;
   const mocks = [];
   const open = async () => {
@@ -1758,10 +1789,7 @@ test('a Fast capability failure starts nothing, then a restored priority tier se
       config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
       onRequest(method) {
         if (method === 'model/list') {
-          return {
-            data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'], ...(mode === 'priority' ? { serviceTiers: [{ id: 'priority', name: 'Fast' }] } : {}) }],
-            nextCursor: null,
-          };
+          return { data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'] }], nextCursor: null };
         }
         if (method !== 'turn/start') return;
         const myTurn = ++turnCount;
@@ -1777,25 +1805,15 @@ test('a Fast capability failure starts nothing, then a restored priority tier se
   };
   open.preferences = () => ({ speedMode: 'fast', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
   const adapter = createAdapter(FakeLlmAdapter, { open });
-  await assert.rejects(collect(adapter.stream(baseOptions({ model: 'gpt-5.4', sessionId: 'sess_main' }))), err => {
-    assert.equal(err.code, 'CODEX_FAST_TIER_MISSING');
-    return true;
-  });
-  assert.equal(mocks.length, 1, 'the failed Fast turn must not spawn or park a thread');
-  assert.equal(mocks[0].requests.filter(r => r.method === 'thread/start').length, 0);
-  assert.equal(mocks[0].requests.filter(r => r.method === 'turn/start').length, 0);
-  assert.equal(mocks[0].closeCalls, 1, 'the failed Fast turn must clean up its client instead of parking it');
 
-  mode = 'priority';
-  adapter.invalidateCatalog();
   const main1 = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4', sessionId: 'sess_main' })));
   assert.equal(main1.find(chunk => chunk.type === 'text-delta').text, 'answer 1');
-  assert.equal(mocks[1].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
-  assert.equal(mocks[1].requests.filter(r => r.method === 'turn/start').length, 1);
+  assert.equal(mocks[0].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
+  assert.equal(mocks[0].requests.filter(r => r.method === 'turn/start').length, 1);
 
   const child = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4', sessionId: 'sess_child' })));
   assert.equal(child.find(chunk => chunk.type === 'text-delta').text, 'answer 2');
-  assert.equal(mocks[2].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority', 'child sessions confirm Fast on their own thread');
+  assert.equal(mocks[1].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority', 'child sessions confirm Fast on their own thread');
 
   const followUpMessages = [
     ...baseOptions().messages,
@@ -1804,10 +1822,10 @@ test('a Fast capability failure starts nothing, then a restored priority tier se
   ];
   const main2 = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4', sessionId: 'sess_main', messages: followUpMessages })));
   assert.equal(main2.find(chunk => chunk.type === 'text-delta').text, 'answer 3');
-  assert.equal(mocks.length, 3, 'the main follow-up must reuse its parked Fast thread');
-  assert.equal(mocks[1].requests.filter(r => r.method === 'thread/start').length, 1);
-  assert.equal(mocks[1].requests.filter(r => r.method === 'turn/start').length, 2);
-  const secondStart = mocks[1].requests.filter(r => r.method === 'turn/start')[1];
+  assert.equal(mocks.length, 2, 'the main follow-up must reuse its parked Fast thread');
+  assert.equal(mocks[0].requests.filter(r => r.method === 'thread/start').length, 1);
+  assert.equal(mocks[0].requests.filter(r => r.method === 'turn/start').length, 2);
+  const secondStart = mocks[0].requests.filter(r => r.method === 'turn/start')[1];
   assert.deepEqual(secondStart.params.input, [{ type: 'text', text: 'second', text_elements: [] }], 'the follow-up must send only its incremental input');
   assert.equal('serviceTier' in secondStart.params, false, 'Fast tier belongs to thread/start only, never a reused turn/start');
   await adapter.dispose();
@@ -2984,16 +3002,20 @@ test('readCodexModelsCache parses the CLI catalog cache', async () => {
           visibility: 'list',
         },
         { slug: 'gpt-6-fat', display_name: 'FAT', input_modalities: ['text'], visibility: 'hidden' },
+        { slug: 'gpt-6-snake-priority', display_name: 'Snake Priority', input_modalities: ['text'], service_tiers: [{ id: 'priority', name: 'Fast' }] },
+        { slug: 'gpt-6-snake-fast', display_name: 'Snake Fast', input_modalities: ['text'], service_tiers: [{ id: 'fast', name: 'Fast' }] },
+        { slug: 'gpt-6-standard-only', display_name: 'Standard Only', input_modalities: ['text'], service_tiers: [{ id: 'standard', name: 'Standard' }] },
       ],
     }));
     const models = await readCodexModelsCache(dir);
-    assert.equal(models.size, 2);
+    assert.equal(models.size, 5);
     assert.deepEqual(models.get('gpt-6.2-sol'), {
       provider: PROVIDER,
       id: 'gpt-6.2-sol',
       name: 'GPT-6.2 Sol',
       description: 'Strong',
       inputModalities: ['text', 'image'],
+      fastTier: 'priority',
       context: { contextWindow: 400000 },
       reasoning: {
         efforts: [
@@ -3004,6 +3026,9 @@ test('readCodexModelsCache parses the CLI catalog cache', async () => {
       },
     });
     assert.equal(models.get('gpt-6-fat').hidden, true);
+    assert.equal(models.get('gpt-6-snake-priority').fastTier, 'priority');
+    assert.equal(models.get('gpt-6-snake-fast').fastTier, 'fast');
+    assert.equal(models.get('gpt-6-standard-only').fastTier, 'priority', 'rows without a Fast tier still request priority');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -3971,6 +3996,7 @@ test('MCP bridge mode keeps thread alive across tool-set changes, allows dsh_too
   assert.equal(mocks[0].requests.filter(r => r.method === 'turn/start').length, 2);
   assert.equal(boundCalls.at(-1).patch.schemas.length, 2);
   assert.equal(boundCalls.at(-1).patch.imageDetail, 'low');
+  assert.equal(boundCalls.at(-1).patch.serviceTier, null, 'Standard mode clears the service tier for the bridge');
 
   // Foreign MCP server call must still fail closed with CODEX_NATIVE_ACTION.
   emitForeignMcp = true;
@@ -3990,6 +4016,385 @@ test('MCP bridge mode keeps thread alive across tool-set changes, allows dsh_too
   assert.doesNotMatch(foreignError.message, /no DSH tool was invoked|arguments|result|inProgress/);
   await adapter.dispose();
   assert.deepEqual(deletedTokens, ['rt_1']);
+});
+
+test('Fast mode relays a custom-provider upstream through the bridge with priority even when the bili relay is off', async () => {
+  const createRouteCalls = [];
+  const boundCalls = [];
+  const openOptsSeen = [];
+  const fakeBridge = {
+    hasTools: () => false,
+    resolveBiliOrigin: () => undefined,
+    async createRoute(opts) {
+      createRouteCalls.push(opts);
+      return { token: 'rt_fast', mcpUrl: 'http://127.0.0.1:50000/mcp/rt_fast', relayBaseUrl: 'http://127.0.0.1:50000/bili-relay/rt_fast' };
+    },
+    bindRoute(token, patch) { boundCalls.push({ token, patch }); },
+    unbindStep() {},
+    deleteRoute() {},
+  };
+  let speed = 'fast';
+  const mocks = [];
+  const open = async (_signal, opts) => {
+    openOptsSeen.push(opts ?? {});
+    const mock = mockClient({
+      account: null,
+      config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+      onRequest(method) {
+        if (method === 'model/list') return { data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'] }], nextCursor: null };
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'relayed fast' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  open.bridgePreferences = () => ({ mcpBridge: false, billionContext: false, billionContextOrigin: '' });
+  open.preferences = () => ({ speedMode: speed, outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  open.inspectCodexHome = async () => ({
+    upstream: { kind: 'provider', provider: 'sub2api', baseUrl: 'https://up.example/v1' },
+    mcpServers: [],
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge: fakeBridge });
+
+  const fastChunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  assert.equal(fastChunks.find(chunk => chunk.type === 'text-delta').text, 'relayed fast');
+  assert.equal(createRouteCalls.length, 1, 'Fast on a custom provider must create a bridge route');
+  assert.equal(createRouteCalls[0].useBili, false, 'the bili relay itself stays off');
+  assert.equal(createRouteCalls[0].upstreamBaseUrl, 'https://up.example/v1');
+  assert.equal(openOptsSeen[0].biliRelayUrl, 'http://127.0.0.1:50000/bili-relay/rt_fast');
+  assert.deepEqual(openOptsSeen[0].upstream, { kind: 'provider', provider: 'sub2api', baseUrl: 'https://up.example/v1' });
+  assert.equal(mocks[0].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
+  assert.equal(boundCalls[0].patch.serviceTier, 'priority', 'bridge.js must enforce priority on /responses');
+
+  // Standard mode must neither force a relay nor create a bridge route.
+  speed = 'standard';
+  adapter.invalidateCatalog();
+  const boundBeforeStandard = boundCalls.length;
+  assert.ok(boundBeforeStandard >= 1, 'the Fast client must be bound with its priority patch');
+  const standardChunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  assert.equal(standardChunks.find(chunk => chunk.type === 'text-delta').text, 'relayed fast');
+  assert.equal(createRouteCalls.length, 1, 'Standard mode without MCP or bili relay must not create a route');
+  assert.equal(openOptsSeen[1].biliRelayUrl, undefined);
+  assert.equal('serviceTier' in mocks[1].requests.find(r => r.method === 'thread/start').params, false, 'Standard mode must not request priority');
+  assert.equal(boundCalls.length, boundBeforeStandard, 'a plain client has no route to bind');
+  assert.equal(boundCalls[0].patch.serviceTier, 'priority');
+  await adapter.dispose();
+});
+
+test('warm pool keys keep relayed Fast clients separate from non-relay clients', async () => {
+  const createRouteCalls = [];
+  const openOptsSeen = [];
+  const fakeBridge = {
+    hasTools: () => false,
+    resolveBiliOrigin: () => undefined,
+    async createRoute(opts) {
+      createRouteCalls.push(opts);
+      return { token: 'rt_warm', mcpUrl: 'http://127.0.0.1:50000/mcp/rt_warm', relayBaseUrl: 'http://127.0.0.1:50000/bili-relay/rt_warm' };
+    },
+    bindRoute() {},
+    unbindStep() {},
+    deleteRoute() {},
+  };
+  let speed = 'fast';
+  let turnCount = 0;
+  const mocks = [];
+  const open = async (_signal, opts) => {
+    openOptsSeen.push(opts ?? {});
+    const mock = mockClient({
+      account: null,
+      config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+      onRequest(method) {
+        if (method === 'model/list') return { data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'] }], nextCursor: null };
+        if (method !== 'turn/start') return;
+        const myTurn = ++turnCount;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, itemId: `m_${myTurn}`, delta: `warm answer ${myTurn}` } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: `turn_${myTurn}`, status: 'completed', items: [] } } });
+        });
+        return { turn: { id: `turn_${myTurn}`, status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  open.cacheKey = () => 'k1';
+  open.bridgePreferences = () => ({ mcpBridge: false, billionContext: false, billionContextOrigin: '' });
+  open.preferences = () => ({ speedMode: speed, outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  open.inspectCodexHome = async () => ({
+    upstream: { kind: 'provider', provider: 'sub2api', baseUrl: 'https://up.example/v1' },
+    mcpServers: [],
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge: fakeBridge });
+
+  const fast1 = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  assert.equal(fast1.find(chunk => chunk.type === 'text-delta').text, 'warm answer 1');
+  assert.equal(createRouteCalls.length, 1);
+  assert.equal(openOptsSeen[0].biliRelayUrl, 'http://127.0.0.1:50000/bili-relay/rt_warm');
+
+  speed = 'standard';
+  const standard = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  assert.equal(standard.find(chunk => chunk.type === 'text-delta').text, 'warm answer 2');
+  assert.equal(mocks.length, 2, 'a Standard turn must not reuse the relayed Fast warm client');
+  assert.equal(createRouteCalls.length, 1, 'Standard mode without relay must not create a route');
+  assert.equal(openOptsSeen[1].biliRelayUrl, undefined);
+
+  speed = 'fast';
+  const fast2 = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  assert.equal(fast2.find(chunk => chunk.type === 'text-delta').text, 'warm answer 3');
+  assert.equal(mocks.length, 2, 'the relayed Fast warm client must still be reused');
+  assert.equal(mocks[0].requests.filter(r => r.method === 'thread/start').length, 2);
+  assert.equal(createRouteCalls.length, 1);
+  await adapter.dispose();
+});
+
+test('parked canContinue and canResume re-bind Fast priority after unbindStep', async () => {
+  const events = [];
+  let routeSeq = 0;
+  const fakeBridge = {
+    hasTools: () => false,
+    resolveBiliOrigin: () => undefined,
+    async createRoute() {
+      return { token: `rt_parked_${++routeSeq}`, mcpUrl: 'http://127.0.0.1:50000/mcp/x', relayBaseUrl: 'http://127.0.0.1:50000/bili-relay/x' };
+    },
+    bindRoute(_token, patch) { events.push(`bind:${patch.serviceTier}`); },
+    unbindStep() { events.push('unbind'); },
+    deleteRoute() {},
+  };
+  const mocks = [];
+  const open = async () => {
+    const index = mocks.length;
+    let turns = 0;
+    const mock = mockClient({
+      account: null,
+      config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+      onRequest(method) {
+        if (method === 'model/list') return { data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'] }], nextCursor: null };
+        if (method !== 'turn/start') return;
+        turns++;
+        events.push('turn/start');
+        queueMicrotask(() => {
+          if (index === 1) {
+            mock.emitToolCall({ id: 'req_1', params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_1', tool: 'read_file', arguments: { path: 'a.txt' } } });
+          } else {
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: `m_${turns}`, delta: `answer ${turns}` } });
+            mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+          }
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+      onToolReply() {
+        events.push('tool-reply');
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm_resumed', delta: 'resumed answer' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  open.bridgePreferences = () => ({ mcpBridge: false, billionContext: false, billionContextOrigin: '' });
+  open.preferences = () => ({ speedMode: 'fast', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  open.inspectCodexHome = async () => ({
+    upstream: { kind: 'provider', provider: 'sub2api', baseUrl: 'https://up.example/v1' },
+    mcpServers: [],
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge: fakeBridge });
+  const tools = [toolSchema('read_file')];
+
+  const first = await collect(adapter.stream(baseOptions({ sessionId: 'sess_continue' })));
+  assert.equal(first.at(-1).reason.kind, 'stop');
+  const firstResume = await collect(adapter.stream(baseOptions({ sessionId: 'sess_resume', tools })));
+  assert.equal(firstResume.at(-1).reason.kind, 'tool-calls');
+  assert.equal(mocks.length, 2);
+
+  const continueMark = events.length;
+  const continued = await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_continue',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'answer 1' }] },
+      { role: 'user', content: [{ type: 'text', text: 'again' }] },
+    ],
+  })));
+  assert.equal(continued.at(-1).reason.kind, 'stop');
+  assert.deepEqual(events.slice(continueMark), ['bind:priority', 'turn/start', 'unbind']);
+
+  const resumeMark = events.length;
+  const toolMessages = [
+    { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'read_file', arguments: '{"path":"a.txt"}' }] },
+    { role: 'tool', toolCallId: 'call_1', isError: false, content: [{ type: 'text', text: 'ok' }] },
+  ];
+  const resumed = await collect(adapter.stream(baseOptions({ sessionId: 'sess_resume', tools, messages: toolMessages })));
+  assert.equal(resumed.at(-1).reason.kind, 'stop');
+  assert.deepEqual(events.slice(resumeMark), ['bind:priority', 'tool-reply', 'unbind']);
+  assert.equal(mocks.length, 2, 'both parked threads must be reused');
+  assert.equal(mocks[0].requests.filter(r => r.method === 'thread/start').length, 1);
+  assert.equal(mocks[1].requests.filter(r => r.method === 'thread/start').length, 1);
+  await adapter.dispose();
+});
+
+test('bili-relay warm client is reused Fast-Speed-Fast while bindRoute flips serviceTier', async () => {
+  const events = [];
+  const createRouteCalls = [];
+  const fakeBridge = {
+    hasTools: () => false,
+    resolveBiliOrigin: () => 'http://127.0.0.1:9',
+    async createRoute(opts) {
+      createRouteCalls.push(opts);
+      return { token: 'rt_warm_tier', mcpUrl: 'http://127.0.0.1:50000/mcp/w', relayBaseUrl: 'http://127.0.0.1:50000/bili-relay/w' };
+    },
+    bindRoute(_token, patch) { events.push(`bind:${patch.serviceTier}`); },
+    unbindStep() { events.push('unbind'); },
+    deleteRoute() {},
+  };
+  let speed = 'fast';
+  let turns = 0;
+  const mocks = [];
+  const open = async () => {
+    const mock = mockClient({
+      account: null,
+      config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+      onRequest(method, params) {
+        if (method === 'model/list') return { data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'] }], nextCursor: null };
+        if (method === 'thread/start') {
+          events.push(`thread/start:${params?.serviceTier ?? 'none'}`);
+          return undefined;
+        }
+        if (method !== 'turn/start') return;
+        const myTurn = ++turns;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, itemId: `m_${myTurn}`, delta: `warm answer ${myTurn}` } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: `turn_${myTurn}`, status: 'completed', items: [] } } });
+        });
+        return { turn: { id: `turn_${myTurn}`, status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  open.cacheKey = () => 'k1';
+  open.bridgePreferences = () => ({ mcpBridge: false, billionContext: true, billionContextOrigin: '' });
+  open.preferences = () => ({ speedMode: speed, outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  open.inspectCodexHome = async () => ({
+    upstream: { kind: 'provider', provider: 'sub2api', baseUrl: 'https://up.example/v1' },
+    mcpServers: [],
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge: fakeBridge });
+
+  for (const mode of ['fast', 'standard', 'fast']) {
+    speed = mode;
+    const chunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+    assert.equal(chunks.at(-1).reason.kind, 'stop');
+  }
+  assert.equal(mocks.length, 1, 'Fast → Standard → Fast must reuse the same warm client');
+  assert.equal(createRouteCalls.length, 1, 'the relayed warm route must be created once');
+  assert.equal(events.filter(e => e === 'unbind').length, 3);
+  const threads = [];
+  events.forEach((event, index) => { if (event.startsWith('thread/start:')) threads.push({ index, event }); });
+  assert.deepEqual(threads.map(t => t.event), ['thread/start:priority', 'thread/start:none', 'thread/start:priority']);
+  const lastBindBefore = index => events.slice(0, index).filter(e => e.startsWith('bind:')).at(-1);
+  assert.deepEqual(threads.map(t => lastBindBefore(t.index)), ['bind:priority', 'bind:null', 'bind:priority']);
+  await adapter.dispose();
+});
+
+test('Fast mode leaves OpenAI, ChatGPT, and OpenAI-provider upstreams unrelayed', async () => {
+  const upstreams = [
+    { kind: 'openai', baseUrl: 'https://api.openai.com/v1' },
+    { kind: 'chatgpt', baseUrl: 'https://chatgpt.com/backend-api/codex' },
+    { kind: 'provider', provider: 'openai', baseUrl: 'https://api.openai.com/v1' },
+  ];
+  for (const upstream of upstreams) {
+    const createRouteCalls = [];
+    const openOptsSeen = [];
+    let mock;
+    const fakeBridge = {
+      hasTools: () => false,
+      resolveBiliOrigin: () => undefined,
+      async createRoute(opts) {
+        createRouteCalls.push(opts);
+        return { token: 'rt_unrelayed', mcpUrl: 'http://127.0.0.1:50000/mcp/x', relayBaseUrl: 'http://127.0.0.1:50000/bili-relay/x' };
+      },
+      bindRoute() { throw new Error('an unrelayed client must not own a bridge route'); },
+      unbindStep() {},
+      deleteRoute() {},
+    };
+    const open = async (_signal, opts) => {
+      openOptsSeen.push(opts ?? {});
+      mock = mockClient({
+        account: null,
+        config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+        onRequest(method) {
+          if (method === 'model/list') return { data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'] }], nextCursor: null };
+          if (method !== 'turn/start') return;
+          queueMicrotask(() => {
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: `${upstream.kind} fast` } });
+            mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+          });
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        },
+      });
+      return mock.client;
+    };
+    open.bridgePreferences = () => ({ mcpBridge: false, billionContext: false, billionContextOrigin: '' });
+    open.preferences = () => ({ speedMode: 'fast', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+    open.inspectCodexHome = async () => ({ upstream, mcpServers: [] });
+    const adapter = createAdapter(FakeLlmAdapter, { open, bridge: fakeBridge });
+    const chunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+    assert.equal(chunks.find(chunk => chunk.type === 'text-delta').text, `${upstream.kind} fast`);
+    assert.equal(createRouteCalls.length, 0, `${upstream.kind} upstream must not create a bridge route`);
+    assert.equal(openOptsSeen[0].biliRelayUrl, undefined, `${upstream.kind} upstream must not pass biliRelayUrl`);
+    assert.equal(mock.requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
+    await adapter.dispose();
+  }
+});
+
+test('catalogFallbackForProvider strips a prior provider Fast tier so Fast falls back to priority', async () => {
+  const row = (model, extra = {}) => ({ model, displayName: model, inputModalities: ['text'], ...extra });
+  let provider = 'provider-a';
+  const opened = [];
+  const open = async () => {
+    const openedFor = provider;
+    const mock = mockClient({
+      account: null,
+      config: { modelProvider: openedFor, model: 'gpt-5.4', modelContextWindow: 128000 },
+      onRequest(method) {
+        if (method === 'model/list') {
+          return openedFor === 'provider-a'
+            ? {
+                data: [row('gpt-5.4', { serviceTiers: [{ id: 'fast', name: 'Fast' }] }), row('gpt-6-sol')],
+                nextCursor: null,
+              }
+            : { data: [row('gpt-5.4')], nextCursor: null };
+        }
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'fallback priority' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    opened.push(mock);
+    return mock.client;
+  };
+  open.preferences = () => ({ speedMode: 'fast', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+
+  assert.equal((await adapter.catalog()).models.get('gpt-5.4').fastTier, 'fast');
+  provider = 'provider-b';
+  adapter.invalidateCatalog();
+  const chunks = await collect(adapter.stream(baseOptions({ model: 'gpt-6-sol' })));
+  assert.equal(chunks.find(chunk => chunk.type === 'text-delta').text, 'fallback priority');
+  assert.equal(opened[1].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
+  assert.equal((await adapter.catalog()).models.get('gpt-6-sol').fastTier, undefined, 'a foreign provider Fast tier must be stripped');
+  await adapter.dispose();
 });
 
 test('canResume tolerates host-injected trailing user messages via turn/steer without destroying the thread', async () => {

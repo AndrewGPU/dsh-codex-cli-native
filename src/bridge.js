@@ -63,6 +63,8 @@ const DENIED_ERROR_PATTERNS = [
   /\bunauthorized\b/i,
   /\baccess\s+denied\b/i,
 ];
+// Stale when the relay rewrites a JSON body: these headers describe the pre-rewrite bytes.
+const BODY_DIGEST_HEADERS = new Set(['content-md5', 'digest', 'content-digest', 'x-content-sha256']);
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
   'keep-alive',
@@ -738,6 +740,33 @@ function copyForwardHeaders(incomingHeaders, extraHeaders = {}) {
   return out;
 }
 
+// Codex CLI sometimes omits the Fast service tier on outgoing JSON requests. When a relay route is
+// bound with the Fast tier, inject `service_tier: "priority"` into a request body that did not pin
+// a non-default tier itself; every other request is forwarded byte-for-byte unchanged.
+function applyRelayServiceTier(buffer, req, suffix, serviceTier) {
+  if (!text(serviceTier)) return buffer;
+  if (req.method !== 'POST') return buffer;
+  if (!buffer || buffer.length === 0) return buffer;
+  const contentEncoding = req.headers['content-encoding'];
+  if (contentEncoding !== undefined && String(contentEncoding).trim().toLowerCase() !== 'identity') return buffer;
+  const contentType = req.headers['content-type'];
+  if (contentType !== undefined && !String(contentType).toLowerCase().includes('json')) return buffer;
+  const reqPath = suffix.split('?')[0];
+  if (!/(?:^|\/)(?:responses|chat\/completions)$/.test(reqPath)) return buffer;
+  let parsed;
+  try {
+    parsed = JSON.parse(buffer.toString('utf8'));
+  } catch {
+    return buffer;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return buffer;
+  if (parsed.service_tier === undefined || parsed.service_tier === null || parsed.service_tier === 'default') {
+    parsed.service_tier = serviceTier;
+    return Buffer.from(JSON.stringify(parsed), 'utf8');
+  }
+  return buffer;
+}
+
 function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
   return new Promise((resolve, reject) => {
     const url = new URL(targetUrl);
@@ -1202,6 +1231,11 @@ export function createBridge({
     const suffix = subPathWithSearch.startsWith('/') ? subPathWithSearch : `/${subPathWithSearch}`;
     const directUrl = `${base}${suffix}`;
     const biliOrigin = route.useBili ? resolveBiliOrigin(route.biliOriginOverride) : null;
+    const relayBody = applyRelayServiceTier(buffer, req, suffix, route.serviceTier);
+    // A rewritten body invalidates any forwarded digest/MD5 of the original bytes.
+    const relayHeaders = relayBody === buffer
+      ? req.headers
+      : Object.fromEntries(Object.entries(req.headers).filter(([k]) => !BODY_DIGEST_HEADERS.has(k.toLowerCase())));
 
     const abortController = new AbortController();
     const onClose = () => { if (!res.writableEnded) abortController.abort(); };
@@ -1239,13 +1273,13 @@ export function createBridge({
       let usedBili = false;
       if (biliOrigin) {
         const biliUrl = `${biliOrigin.replace(/\/+$/, '')}/bili/${directUrl}`;
-        const headers = copyForwardHeaders(req.headers, buildBiliExtraHeaders());
+        const headers = copyForwardHeaders(relayHeaders, buildBiliExtraHeaders());
         try {
           upstreamRes = await forwardHttpRequest({
             targetUrl: biliUrl,
             method: req.method || 'POST',
             headers,
-            body: buffer,
+            body: relayBody,
             signal: abortController.signal,
           });
           usedBili = true;
@@ -1260,12 +1294,12 @@ export function createBridge({
         }
       }
       if (!upstreamRes) {
-        const headers = copyForwardHeaders(req.headers);
+        const headers = copyForwardHeaders(relayHeaders);
         upstreamRes = await forwardHttpRequest({
           targetUrl: directUrl,
           method: req.method || 'POST',
           headers,
-          body: buffer,
+          body: relayBody,
           signal: abortController.signal,
         });
         stats.directRequests++;
@@ -1388,6 +1422,7 @@ export function createBridge({
       biliOriginOverride: typeof biliOriginOverride === 'string' ? biliOriginOverride : '',
       sessionId: null,
       model: null,
+      serviceTier: null,
       contextWindow: null,
       maxOutputTokens: null,
       purpose: 'conversation',
@@ -1420,6 +1455,9 @@ export function createBridge({
     if (patch.biliOriginOverride !== undefined) route.biliOriginOverride = patch.biliOriginOverride || '';
     if (patch.sessionId !== undefined) route.sessionId = patch.sessionId || null;
     if (patch.model !== undefined) route.model = patch.model || null;
+    if (patch.serviceTier !== undefined) {
+      route.serviceTier = (patch.serviceTier === 'priority' || patch.serviceTier === 'fast') ? 'priority' : null;
+    }
     if (patch.contextWindow !== undefined) route.contextWindow = patch.contextWindow ?? null;
     if (patch.maxOutputTokens !== undefined) route.maxOutputTokens = patch.maxOutputTokens ?? null;
     if (patch.purpose !== undefined) route.purpose = patch.purpose || 'conversation';
@@ -1440,6 +1478,7 @@ export function createBridge({
     const route = routes.get(token);
     if (!route) return;
     route.step = null;
+    route.serviceTier = null;
   }
 
   function deleteRoute(token) {
