@@ -30,7 +30,7 @@
 ## 安全边界
 
 - 启动参数禁用原生 shell/文件/web_search；仅当本地 bridge 启用且事件 server 精确为 `dsh_tools` 时接受 MCP，其余 native 动作通知会中止本轮。通知不能证明此前未发生执行。插件不改用户 `config.toml` 中的 `mcp_servers` 配置，并在启动时校验 `config/read` 返回的 `mcp_servers`（无本地 bridge 时同样禁用 `dsh_tools`），发现未屏蔽服务时自动重试禁用一次否则 fail-closed 拒绝启动；本插件提供的 DSH 工具仍由宿主权限与审批管理。
-- 插件不读取登录凭证或 App Cookie，不发送直连模型 HTTP 请求，也不干扰 `dsh-codex-subscription`。请仅使用信任的官方 Codex CLI 二进制及配置。
+- 插件不读取 App Cookie 或账号令牌；仅在启动时读取 `auth.json` 判断是否存在 API Key（只保留布尔值，不保存、不外传凭据）。模型请求由本机 `codex app-server` 发起；可选本机回环中继只转发到本机 `billion-context` 或用户在 `config.toml` 中原配置的上游。插件不干扰 `dsh-codex-subscription`。请仅使用信任的官方 Codex CLI 二进制及配置。
 - 图片输入会内联进模型请求：本地附件由 DSH 缩放后转成 base64 data URL；DSH 侧若传入 `https://` 远程图片 URL，该 URL 会原样转发给 Codex 后端（可能包含带签名的私有链接）。敏感图片请以本地附件方式发送。
 - 单轮内联图片总量上限 16.1 MB（按字节计，约等于 12 MB 原始图片字节；单条 `https://` URL 上限 8 MiB 字符、其字节数同样计入该预算），超出时本轮以 `CODEX_REQUEST_REJECTED` 中止，不会触发传输层上限。
 - Codex 子进程只继承白名单环境变量（`HOME`、`PATH`、`LANG`、`TMPDIR` 等），其余（含 `HTTPS_PROXY`/`HTTP_PROXY`、`OPENAI_*`、各类 API key 覆盖变量）一律清除，避免泄漏与注入；因此依赖代理或环境变量注入才能连通 OpenAI 的环境不适用，请改用系统级代理。
@@ -39,7 +39,7 @@
 
 | 能力 | `dsh-codex-cli-native` | `dsh-codex-subscription` |
 | --- | --- | --- |
-| 请求链路 | 调用本机官方 `codex app-server`（无直连 HTTP） | 直连 ChatGPT / Codex 后端 |
+| 请求链路 | 调用本机官方 `codex app-server`；可选本机回环中继仅转发至本机 `billion-context` 或用户原配置的上游 | 直连 ChatGPT / Codex 后端 |
 | 鉴权与 Provider | ChatGPT 订阅、官方 API Key、`sub2api` / 自定义 Provider | ChatGPT 订阅（含多账号 OAuth 凭证库） |
 | 聊天 / 图片附件 / DSH 工具（含子代理与插件工具） | 支持（工具步骤间复用线程） | 支持 |
 | Fast 加速 / 推理档位与摘要 / 详略度 / 图片细节 | 支持（含闪电快捷按钮） | 支持 |

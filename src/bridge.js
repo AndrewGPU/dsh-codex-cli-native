@@ -770,6 +770,10 @@ function applyRelayServiceTier(buffer, req, suffix, serviceTier) {
 function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
   return new Promise((resolve, reject) => {
     const url = new URL(targetUrl);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      reject(new Error('Unsupported upstream protocol'));
+      return;
+    }
     const isHttps = url.protocol === 'https:';
     const mod = isHttps ? https : http;
     const reqHeaders = { ...headers, host: url.host };
@@ -959,16 +963,16 @@ export function createBridge({
       retiredAlias = !route.nameToDsh.has(requestedName)
         && Boolean(route.toolAliasState?.used?.has(requestedName));
     }
-    const dshName = retiredAlias
-      ? null
-      : (route.nameToDsh.get(requestedName) ?? requestedName);
+    // A tool that is not published by the current live tool set must not reach toolsSvc.execute;
+    // dynamicTools mode fails closed on the same allow-list check. No requestedName fallback.
+    const dshName = retiredAlias ? null : (route.nameToDsh.get(requestedName) ?? null);
     if (!text(dshName)) {
       return {
         content: [{
           type: 'text',
           text: retiredAlias
             ? `Tool alias is no longer available: ${requestedName}`
-            : 'Missing tool name.',
+            : `Tool is not available in this turn: ${requestedName}`,
         }],
         isError: true,
       };
@@ -1317,7 +1321,7 @@ export function createBridge({
       for (const [k, v] of Object.entries(upstreamRes.headers || {})) {
         if (v === undefined) continue;
         const lower = k.toLowerCase();
-        if (lower === 'connection' || lower === 'keep-alive' || lower === 'transfer-encoding') continue;
+        if (HOP_BY_HOP_HEADERS.has(lower)) continue;
         respHeaders[k] = v;
       }
       if (usedBili) respHeaders['x-dsh-codex-bili-routed'] = '1';

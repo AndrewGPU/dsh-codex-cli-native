@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
+import http from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -60,19 +61,26 @@ function mockSubprocess(handler) {
   };
 }
 
-function mockCtx(subprocess, { failCommandRegister = false, attachments } = {}) {
+function mockCtx(subprocess, { failCommandRegister = false, attachments, tools, agents } = {}) {
   const effects = [];
   const adapters = [];
   const commands = [];
   const emitted = [];
+  const listeners = new Map();
   let adapterDisposed = 0;
   let commandDisposed = 0;
   const ctx = {
     subprocess,
     get(service) {
+      if (service === 'tools') return tools;
+      if (service === 'agents') return agents;
       return service === 'attachments' ? attachments : undefined;
     },
     emit(event, ...args) { emitted.push([event, ...args]); },
+    on(event, fn) {
+      listeners.set(event, fn);
+      return () => listeners.delete(event);
+    },
     effect(fn, label) {
       const cleanup = fn();
       effects.push({ label, cleanup });
@@ -98,10 +106,36 @@ function mockCtx(subprocess, { failCommandRegister = false, attachments } = {}) 
     adapters,
     commands,
     emitted,
+    listeners,
     dispose() { while (effects.length) effects.pop().cleanup(); },
     get adapterDisposed() { return adapterDisposed; },
     get commandDisposed() { return commandDisposed; },
   };
+}
+
+function httpPostJson(url, body) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const data = Buffer.from(JSON.stringify(body), 'utf8');
+    const req = http.request({
+      hostname: u.hostname,
+      port: u.port,
+      path: `${u.pathname}${u.search}`,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': data.length },
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let json;
+        try { json = JSON.parse(raw); } catch { json = undefined; }
+        resolve({ status: res.statusCode, raw, json });
+      });
+    });
+    req.on('error', reject);
+    req.end(data);
+  });
 }
 
 test('plugin exports metadata and validates volatile Config schema', () => {
@@ -305,6 +339,106 @@ test('apply integrates Track A experimentalApi persistent tool-call loop and clo
     env.dispose();
     await teardown;
     assert.equal(sub.terminates, 1);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('apply gates MCP tools/call by the assembled toolSet and runs the initiator context end to end', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-codex-mcp-'));
+  try {
+    const agent = { id: 'agent_mcp' };
+    const allowedDecl = { name: 'allowed_tool', description: 'Allowed', parameters: { type: 'object', properties: {} } };
+    const hiddenDecl = { name: 'not_in_toolset', description: 'Hidden', parameters: { type: 'object', properties: {} } };
+    const executed = [];
+    const initiatorCalls = [];
+    const tools = {
+      schemas(_agent, toolSet) {
+        const declared = toolSet?.view ? toolSet.view(agent) : undefined;
+        return [allowedDecl, hiddenDecl].filter(t => !declared || declared.has(t.name));
+      },
+      async execute(input) {
+        executed.push(input.name);
+        return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: `ran:${input.name}` }] } }] };
+      },
+    };
+    const agents = {
+      get: sid => (sid === 'sess_mcp' ? agent : undefined),
+      withInitiator(target, fn) {
+        initiatorCalls.push(target);
+        return fn();
+      },
+    };
+    let stdoutRef;
+    let mcpUrl;
+    const sub = mockSubprocess((msg, stdout, spec) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'apiKey' } } }) + '\n');
+      else if (msg.method === 'model/list') {
+        stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ model: 'gpt-5-codex', inputModalities: ['text'] }], nextCursor: null } }) + '\n');
+      } else if (msg.method === 'thread/start') {
+        stdout.write(JSON.stringify({
+          id: msg.id,
+          result: { thread: { id: 'thr_mcp', ephemeral: msg.params.ephemeral !== false }, model: msg.params.model, modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } },
+        }) + '\n');
+      } else if (msg.method === 'turn/start') {
+        const prefix = 'mcp_servers.dsh_tools.url=';
+        const arg = spec.argv.find(a => a.startsWith(prefix));
+        if (arg) mcpUrl = JSON.parse(arg.slice(prefix.length));
+        stdoutRef = stdout;
+        stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn_mcp', status: 'inProgress', items: [] } } }) + '\n');
+      }
+    });
+    const env = mockCtx(sub, { tools, agents });
+    apply(env.ctx, { executable: '/bin/codex', codexHome: home, mcpBridge: true });
+    const ac = new AbortController();
+    await env.listeners.get('system-prompt/assemble')(
+      {},
+      { agent, signal: ac.signal, toolStep: { declarations: [allowedDecl] } },
+      () => {},
+    );
+    const making = (async () => {
+      for await (const c of env.adapters[0].adapter.stream({
+        provider: 'codex-cli-native',
+        model: 'gpt-5-codex',
+        sessionId: 'sess_mcp',
+        tools: [allowedDecl, hiddenDecl],
+        signal: ac.signal,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'use tools' }] }],
+      })) { /* drain: MCP mode hosts tool calls through the bridge */ }
+    })();
+
+    for (let i = 0; i < 500 && !mcpUrl; i++) await new Promise(r => setTimeout(r, 10));
+    assert.match(mcpUrl, /^http:\/\/127\.0\.0\.1:\d+\/mcp\/[^/]+$/);
+    let listed;
+    for (let i = 0; i < 500; i++) {
+      try {
+        listed = await httpPostJson(mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+        break;
+      } catch {
+        await new Promise(r => setTimeout(r, 10));
+      }
+    }
+    assert.ok(listed, 'the MCP bridge must answer tools/list');
+    assert.deepEqual(listed.json.result.tools.map(t => t.name), ['allowed_tool'], 'only the assembled toolSet tool is published');
+
+    const hidden = await httpPostJson(mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'not_in_toolset', arguments: {} } });
+    assert.equal(hidden.json.result.isError, true, 'an unpublished tool must fail closed');
+    assert.match(hidden.json.result.content[0].text, /not available/);
+    assert.deepEqual(executed, [], 'an unpublished tool must never reach tools.execute');
+
+    const allowed = await httpPostJson(mcpUrl, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'allowed_tool', arguments: {} } });
+    assert.equal(allowed.json.result.isError, undefined);
+    assert.equal(allowed.json.result.content[0].text, 'ran:allowed_tool');
+    assert.deepEqual(executed, ['allowed_tool']);
+    assert.ok(initiatorCalls.length >= 1, 'tool execution must run inside the initiator context');
+    assert.equal(initiatorCalls[0], agent);
+
+    stdoutRef.write(JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId: 'thr_mcp', turnId: 'turn_mcp', itemId: 'm_mcp', delta: 'ok' } }) + '\n');
+    stdoutRef.write(JSON.stringify({ method: 'turn/completed', params: { threadId: 'thr_mcp', turn: { id: 'turn_mcp', status: 'completed', items: [] } } }) + '\n');
+    await making;
+    const teardown = env.adapters[0].adapter.dispose();
+    env.dispose();
+    await teardown;
   } finally {
     await rm(home, { recursive: true, force: true });
   }

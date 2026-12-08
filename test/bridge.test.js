@@ -1228,6 +1228,12 @@ test('bridge keeps route-lifetime aliases across reorder, collision add/remove, 
     aliases = await aliasMap(route.mcpUrl);
     assert.equal(aliases.a_b__2, 'a_b', 'a re-added tool reuses its original alias');
 
+    // A tool that is not published by the live schema must fail closed, not fall back to its raw name.
+    const ghost = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'not_published', arguments: {} } });
+    assert.equal(ghost.json.result.isError, true, 'an unpublished tool name must fail closed');
+    assert.match(ghost.json.result.content[0].text, /not available/);
+    assert.equal(executed.includes('not_published'), false, 'an unpublished tool must never reach toolsSvc.execute');
+
     const call = async name => {
       const reply = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name, arguments: {} } });
       assert.equal(reply.json.result.isError, undefined, `call ${name}`);
@@ -1767,5 +1773,41 @@ test('createRoute with useBili false still injects the Fast tier on the direct u
     await bridge.close();
     directServer.closeAllConnections?.();
     await new Promise(r => directServer.close(r));
+  }
+});
+
+test('relay rejects non-HTTP(S) upstream protocols and strips hop-by-hop response headers', async () => {
+  const upstream = http.createServer((req, res) => {
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      Connection: 'keep-alive',
+      'Keep-Alive': 'timeout=5',
+      'Proxy-Authenticate': 'Basic realm="upstream"',
+      Trailer: 'X-Checksum',
+    });
+    res.end('{"ok":true}');
+  });
+  await new Promise(r => upstream.listen(0, '127.0.0.1', r));
+  const bridge = createBridge();
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, useBili: false });
+    bridge.bindRoute(route.token, {});
+    const ok = await httpPostJson(`${route.relayBaseUrl}/responses`, { model: 'm', input: [] });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(ok.json, { ok: true });
+    for (const name of ['proxy-authenticate', 'proxy-connection', 'trailer']) {
+      assert.equal(ok.headers[name], undefined, `hop-by-hop response header ${name} must not be forwarded`);
+    }
+    assert.equal(ok.headers['content-type'], 'application/json');
+
+    const bad = await bridge.createRoute({ upstreamBaseUrl: 'ftp://upstream.test/v1', useBili: false });
+    bridge.bindRoute(bad.token, {});
+    const rejected = await httpPostJson(`${bad.relayBaseUrl}/responses`, { model: 'm', input: [] });
+    assert.equal(rejected.status, 502);
+    assert.match(rejected.json.error, /Unsupported upstream protocol/);
+  } finally {
+    await bridge.close();
+    upstream.closeAllConnections?.();
+    await new Promise(r => upstream.close(r));
   }
 });

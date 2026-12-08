@@ -1358,7 +1358,11 @@ test('stream serializes history roles cleanly and handles protocol/account/pagin
       { role: 'user', content: [{ type: 'text', text: 'hi' }] },
     ],
   })));
-  assert.equal(chunks.some(c => c.type === 'usage'), false); // non-zero cacheWriteInputTokens dropped
+  // Cache writes are valid disjoint prompt tokens; the host identity holds:
+  // total (14) - output (4) === uncached (3) + cacheRead (2) + cacheWrite (5).
+  assert.deepEqual(chunks.find(c => c.type === 'usage').usage, {
+    inputTokens: 3, outputTokens: 4, totalTokens: 14, cacheReadTokens: 2, cacheWriteTokens: 5, reasoningTokens: 0,
+  });
   const startReq = mock.requests.find(r => r.method === 'thread/start');
   assert.match(startReq.params.developerInstructions, /^Top system\n\nInline sys\n\nAnswer the current DSH conversation/);
   const turnReq = mock.requests.find(r => r.method === 'turn/start');
@@ -2803,6 +2807,9 @@ test('turn errors map new CodexErrorInfo variants to stable codes', async () => 
     ['flexUnavailable', 'CODEX_UNAVAILABLE', /unavailable/],
     ['threadRollbackFailed', 'CODEX_THREAD_ROLLBACK', /rollback failed/],
     ['inferenceHookDenied', 'CODEX_HOOK_DENIED', /inference hook denied/],
+    ['apiKeySpendLimitExceeded', 'RATE_LIMIT', /usage or rate limit/],
+    ['projectSpendLimitExceeded', 'RATE_LIMIT', /usage or rate limit/],
+    ['organizationSpendLimitExceeded', 'RATE_LIMIT', /usage or rate limit/],
     ['cyberPolicy', 'CODEX_POLICY_VIOLATION', /policy violation/],
     ['bioPolicy', 'CODEX_POLICY_VIOLATION', /policy violation/],
     ['misalignmentPolicyViolation', 'CODEX_POLICY_VIOLATION', /policy violation/],
@@ -3290,16 +3297,22 @@ test('refreshCatalog uses provided client without opening or closing it', async 
   assert.equal(cached.fromCache, true);
 });
 
-test('aborting during warm client startup rejects at once and discards the late client', async () => {
+test('aborting during warm client startup rejects at once, passes the turn signal, and discards the late client', async () => {
   const ac = new AbortController();
+  let openSignal;
   let resolveOpen;
   const mock = mockClient();
-  const open = () => new Promise(resolve => { resolveOpen = () => resolve(mock.client); });
+  const open = signal => {
+    openSignal = signal;
+    return new Promise(resolve => { resolveOpen = () => resolve(mock.client); });
+  };
   open.cacheKey = () => 'k1';
   const adapter = createAdapter(FakeLlmAdapter, { open });
   const pending = collect(adapter.stream(baseOptions({ signal: ac.signal })));
   await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(openSignal.aborted, false); // startup is bound to the turn signal before it fires
   ac.abort();
+  assert.equal(openSignal.aborted, true); // abort reaches a stuck CLI startup immediately
   await assert.rejects(pending, { code: 'CODEX_TURN_INTERRUPTED' });
   resolveOpen();
   await new Promise(resolve => setTimeout(resolve, 10));
@@ -5441,4 +5454,93 @@ test('MCP bridge mode skips buildDynamicTools normalization and the healthy cata
   assert.equal(openCalls, 2, 'catalog is refetched once the 300s healthy TTL expires');
   assert.equal(modelListCalls, 2);
   await cacheAdapter.dispose();
+});
+
+test('cache-write usage normalizes last/total snapshots, rejects overflow, and ignores duplicate or rewound totals', async () => {
+  const breakdown = (input, cached, write, output, reasoning = 1) => ({
+    inputTokens: input, cachedInputTokens: cached, cacheWriteInputTokens: write,
+    outputTokens: output, reasoningOutputTokens: reasoning, totalTokens: input + output,
+  });
+  const run = async emissions => {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => {
+          for (const tokenUsage of emissions) mock.emit({
+            method: 'thread/tokenUsage/updated',
+            params: { threadId: 'thr_1', turnId: 'turn_1', tokenUsage },
+          });
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    const adapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
+    const chunks = await collect(adapter.stream(baseOptions()));
+    await adapter.dispose();
+    return chunks.filter(c => c.type === 'usage').map(c => c.usage);
+  };
+  const expected = { inputTokens: 3, outputTokens: 4, totalTokens: 14, cacheReadTokens: 2, cacheWriteTokens: 5, reasoningTokens: 1 };
+
+  assert.deepEqual(await run([{ last: breakdown(10, 2, 5, 4) }]), [expected]);
+  assert.deepEqual(await run([{ total: breakdown(10, 2, 5, 4) }]), [expected], 'cumulative fallback keeps the same three buckets');
+  assert.deepEqual(await run([
+    { total: breakdown(10, 2, 5, 4) },
+    { total: breakdown(20, 4, 8, 8, 2) },
+  ]), [
+    { inputTokens: 8, outputTokens: 8, totalTokens: 28, cacheReadTokens: 4, cacheWriteTokens: 8, reasoningTokens: 2 },
+  ], 'a larger cumulative snapshot without last publishes only its delta buckets, once');
+  assert.deepEqual(await run([
+    { total: breakdown(10, 2, 5, 4) },
+    { total: breakdown(20, 9, 12, 8) },
+  ]), [expected], 'cached + write that exceeds raw input in a later cumulative snapshot is still rejected');
+  assert.deepEqual(await run([{ last: breakdown(10, 6, 5, 4) }]), [], 'cached + write exceeding raw input is discarded');
+  assert.deepEqual(await run([{ last: breakdown(10, 2, 5, 4), total: breakdown(10, 2, 5, 4) }]), [expected]);
+  assert.deepEqual(await run([
+    { last: breakdown(10, 2, 5, 4), total: breakdown(10, 2, 5, 4) },
+    { last: breakdown(10, 2, 5, 4), total: breakdown(10, 2, 5, 4) },
+  ]), [expected], 'a duplicate snapshot publishes no second usage');
+  assert.deepEqual(await run([
+    { last: breakdown(10, 2, 5, 4), total: breakdown(10, 2, 5, 4) },
+    { last: breakdown(8, 3, 1, 3), total: breakdown(8, 3, 1, 3) },
+  ]), [expected], 'a rewound cumulative total is ignored instead of going negative');
+});
+
+test('a pooled warm client keeps the turn signal for startup only and survives a later abort', async () => {
+  const ac = new AbortController();
+  const seenSignals = [];
+  let opens = 0;
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => {
+        mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+        mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+      });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  let resolveOpen;
+  const open = signal => {
+    opens++;
+    seenSignals.push(signal);
+    if (opens === 1) return new Promise(resolve => { resolveOpen = () => resolve(mock.client); });
+    return mock.client;
+  };
+  open.cacheKey = () => 'k1';
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const first = collect(adapter.stream(baseOptions({ signal: ac.signal })));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(seenSignals[0].aborted, false); // startup is bound to the turn signal before it fires
+  resolveOpen();
+  assert.deepEqual((await first).at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  ac.abort();
+  assert.equal(seenSignals[0].aborted, true); // the turn can terminate a stuck CLI startup immediately
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(mock.closeCalls, 0); // the warm pool owns the client after startup; the turn's abort must not kill it
+  assert.deepEqual((await collect(adapter.stream(baseOptions()))).at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  assert.equal(opens, 1);
+  await adapter.dispose();
+  assert.equal(mock.closeCalls, 1);
 });

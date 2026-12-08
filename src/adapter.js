@@ -878,14 +878,17 @@ function breakdown(counts) {
   if (!counts) return;
   const { inputTokens, outputTokens, totalTokens, cachedInputTokens, cacheWriteInputTokens, reasoningOutputTokens } = counts;
   const cacheWrite = cacheWriteInputTokens ?? 0;
-  // Only accept a self-consistent total. Do not guess how a future provider accounts for nonzero cache-write tokens.
-  if (![inputTokens, outputTokens, totalTokens, cachedInputTokens, reasoningOutputTokens].every(v => Number.isSafeInteger(v) && v >= 0) || cacheWrite !== 0 || cachedInputTokens > inputTokens || reasoningOutputTokens > outputTokens || totalTokens !== inputTokens + outputTokens) return;
+  // Cache reads and writes are disjoint subsets of the raw prompt: the uncached input is
+  // inputTokens - cachedInputTokens - cacheWriteInputTokens. The host requires
+  // totalTokens - outputTokens === uncached + cacheRead + cacheWrite, which this raw shape
+  // satisfies, so accept cache writes instead of silently dropping the whole usage sample.
+  if (![inputTokens, outputTokens, totalTokens, cachedInputTokens, cacheWrite, reasoningOutputTokens].every(v => Number.isSafeInteger(v) && v >= 0) || cachedInputTokens + cacheWrite > inputTokens || reasoningOutputTokens > outputTokens || totalTokens !== inputTokens + outputTokens) return;
   return { inputTokens, outputTokens, totalTokens, cachedInputTokens, cacheWriteTokens: cacheWrite, reasoningOutputTokens };
 }
 
 function normalized(b) {
   return {
-    inputTokens: b.inputTokens - b.cachedInputTokens,
+    inputTokens: b.inputTokens - b.cachedInputTokens - b.cacheWriteTokens,
     outputTokens: b.outputTokens,
     totalTokens: b.totalTokens,
     cacheReadTokens: b.cachedInputTokens,
@@ -922,7 +925,7 @@ function stepUsage(params, settled) {
     outputTokens: carried.outputTokens - previous.outputTokens,
     totalTokens: carried.totalTokens - previous.totalTokens,
     cachedInputTokens: carried.cachedInputTokens - previous.cachedInputTokens,
-    cacheWriteTokens: 0,
+    cacheWriteInputTokens: carried.cacheWriteTokens - previous.cacheWriteTokens,
     reasoningOutputTokens: carried.reasoningOutputTokens - previous.reasoningOutputTokens,
   };
   // A cumulative counter that went backwards means the thread restarted its count;
@@ -945,7 +948,7 @@ function turnError(error) {
   const info = error?.codexErrorInfo;
   const kind = typeof info === 'string' ? info : info && typeof info === 'object' ? Object.keys(info)[0] : undefined;
   switch (kind) {
-    case 'usageLimitExceeded': case 'rateLimitExceeded': case 'sessionBudgetExceeded': return codedError('Codex usage or rate limit reached. Check your ChatGPT quota before trying again.', 'RATE_LIMIT');
+    case 'usageLimitExceeded': case 'rateLimitExceeded': case 'sessionBudgetExceeded': case 'apiKeySpendLimitExceeded': case 'projectSpendLimitExceeded': case 'organizationSpendLimitExceeded': return codedError('Codex usage or rate limit reached. Check your ChatGPT quota before trying again.', 'RATE_LIMIT');
     case 'unauthorized': return codedError(loginMessage, 'AUTH');
     case 'contextWindowExceeded': return codedError('Codex context window exceeded. Shorten the conversation before trying again.', 'CONTEXT_WINDOW_EXCEEDED');
     case 'serverOverloaded': case 'internalServerError': return codedError('Codex server is overloaded or hit an internal error. Try again in a moment.', 'SERVER');
@@ -1907,7 +1910,10 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             if (client) {
               warmHit = true;
             } else {
-              client = await raceOpen(openClientWithBridge(undefined, { persistent: true, experimentalApi: needExperimentalApi }, warmCodexInfo), signal);
+              // Pass the turn signal so launch.js can terminate a CLI stuck in initialize/config-read
+              // immediately on cancel; its startup listener is removed once open() returns, and the
+              // persistent transport still binds to launch.js's lifetime, so pooling stays safe.
+              client = await raceOpen(openClientWithBridge(signal, { persistent: true, experimentalApi: needExperimentalApi }, warmCodexInfo), signal);
             }
             warmClient = client;
             warmClientKey = key;
