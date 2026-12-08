@@ -27,6 +27,19 @@ const PLUGIN_VERSION = (() => {
   }
 })();
 const DEFER_TOOL_NAME = 'defer_execute_tool';
+
+// Tools that Bili's proxy compression lane injects and executes itself. On a Bili-routed bridge
+// route these DSH tools must not also appear under `mcp__dsh_tools__*`: Codex's namespaced wire
+// names never match Bili's host-scoped `compress`/`mcp__bili__compress` detection, so leaving both
+// copies visible would either disable Bili's compression surface or let the model run two
+// competing compress tools against the same conversation.
+const BILI_PROXY_OWNED_TOOL_NAMES = new Set([
+  'compress',
+  'decompress',
+  'search_context',
+  'acp_status',
+  'acp_cache',
+]);
 const MAX_SCHEMA_DEPTH = 32;
 const SCHEMA_MAP_KEYS = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
 const LITERAL_SCHEMA_KEYS = new Set(['enum', 'const', 'default']); // 'examples' is metadata, see sanitizeSchemaNode
@@ -886,8 +899,33 @@ export function createBridge({
     return [];
   }
 
+  function biliProxyLaneActive(route) {
+    if (!route.useBili) return false;
+    if (!asciiHeader(route.sessionId)) return false;
+    // No reachable proxy means the relay degrades to direct upstream; the proxy-owned tools must
+    // stay on the bridge surface so a host tool such as search_context keeps working.
+    return Boolean(resolveBiliOrigin(route.biliOriginOverride));
+  }
+
+  function filterBiliProxyOwnedSchemas(schemas) {
+    if (!Array.isArray(schemas)) return [];
+    return schemas.filter(schema => !(
+      schema && typeof schema.name === 'string' && BILI_PROXY_OWNED_TOOL_NAMES.has(schema.name)
+    ));
+  }
+
   function refreshRouteTools(route, { pushIfChanged = false, force = false } = {}) {
-    const schemas = resolveLiveSchemas(route);
+    const rawSchemas = resolveLiveSchemas(route);
+    // Codex only reaches DSH through this MCP bridge, and its wire names are namespaced
+    // (`mcp__dsh_tools__compress`), which Bili 0.1.219 never recognizes as its host-scoped
+    // `compress`. Bili-routed conversations therefore always request Bili's proxy compression
+    // lane (see buildBiliExtraHeaders): Bili injects and executes compress/decompress/
+    // search_context/acp_status/acp_cache itself. Mirroring Bili's own `mergeOwnedTools`
+    // ownership rule keeps a single compression surface instead of letting the model see and call
+    // both copies. This only applies while the proxy lane is actually live: with useBili off,
+    // without a conversation session (no plugin headers), or while the proxy is unreachable, the
+    // full DSH surface stays untouched so working host tools are never filtered away.
+    const schemas = biliProxyLaneActive(route) ? filterBiliProxyOwnedSchemas(rawSchemas) : rawSchemas;
     // Hot path: identical schema elements cannot change tool entries, so skip buildToolEntries and
     // the SHA-256 digest. The snapshot is a shallow copy so an in-place push/pop on the live
     // schema array is still caught by the length mismatch. Explicit change notifications and
@@ -1254,11 +1292,14 @@ export function createBridge({
         extra['x-bili-plugin-conversation'] = sid;
         const purpose = asciiHeader(route.purpose || 'conversation');
         if (purpose) extra['x-bili-plugin-purpose'] = purpose;
-        // Only bare text sessions without a compress tool need proxy-side compression; a session
-        // that already exposes `compress` would otherwise run two competing compress tools.
-        const hasCompressTool = route.toolEntries.some(e => e.name === 'compress' || e.name === 'mcp__bili__compress')
-          || [...route.nameToDsh.values()].some(name => name === 'compress' || name === 'mcp__bili__compress');
-        if (!hasCompressTool) extra['x-bili-plugin-compression'] = 'proxy';
+        // Codex's MCP tool surface is namespaced (`mcp__dsh_tools__compress`), which Bili 0.1.219
+        // never matches against its host-scoped `compress`/`mcp__bili__compress`: with plugin mode
+        // on, compressReachable stays false and Bili disables the whole compression surface
+        // (nudge, tools, and any fold beyond the one-shot preflight). This relay only exists for
+        // the Codex bridge, so ask for Bili's proxy lane unconditionally. Bili then owns and
+        // executes the ACP tools, while refreshRouteTools removes the duplicate DSH copies from
+        // this route's MCP surface.
+        extra['x-bili-plugin-compression'] = 'proxy';
       }
       const model = asciiHeader(route.model);
       if (model) extra['x-bili-plugin-model'] = model;
@@ -1470,8 +1511,11 @@ export function createBridge({
     if (patch.step !== undefined) route.step = patch.step;
     // Metadata-only updates (model/contextWindow) must not rebuild and re-hash every tool schema.
     // Schema/step binds can carry in-place mutations, so they force a rebuild and let the digest
-    // decide whether a list_changed push is actually warranted.
-    const toolsChangedInput = patch.schemas !== undefined || patch.step !== undefined;
+    // decide whether a list_changed push is actually warranted. useBili and sessionId change which
+    // tools this route may expose at all (the Bili proxy owns the compression tools once its lane
+    // is live), so they force too.
+    const toolsChangedInput = patch.schemas !== undefined || patch.step !== undefined
+      || patch.useBili !== undefined || patch.sessionId !== undefined;
     if (toolsChangedInput || route.toolsDigest === null) {
       refreshRouteTools(route, { pushIfChanged: true, force: toolsChangedInput });
     }

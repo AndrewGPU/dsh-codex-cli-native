@@ -1,0 +1,565 @@
+/**
+ * Structured history replay for the Codex app-server.
+ *
+ * Codex CLI 0.174.0-alpha.17 (the version reported by the installed ChatGPT.app binary) sends
+ * `baseInstructions` and `developerInstructions` as developer-role items at the head of the
+ * Responses `input` array — its upstream request carries no `instructions` field. billion-context
+ * classifies those developer items as the immutable system prompt, so anything placed there can
+ * never be folded. The pre-repair adapter put an overflowing DSH transcript there ("Earlier DSH
+ * conversation transcript (JSON): [...]"), which grew the system prompt from ~15 KB to ~2.5 MB,
+ * made billion-context report `max compressible 0`, and let a ~3.5 MiB request reach the upstream
+ * unchanged until CONTEXT_WINDOW_EXCEEDED.
+ *
+ * This module builds the conversation as *raw Responses API items* instead, which the app-server
+ * appends through `thread/inject_items`. Roles and tool-call pairing stay native, developer items
+ * keep only the real instructions (so billion-context sees a small, stable system prompt), and a
+ * token-budgeted deterministic trim keeps the replay bounded even when no compressor runs in front
+ * of it.
+ *
+ * All compaction here is local, lossy, and clearly marked: it never promotes old content into a
+ * developer/system channel and never depends on a model call. It is a safety net, not a substitute
+ * for billion-context folding — the replayed items live in `input`, where billion-context can
+ * actually see and fold them.
+ */
+
+// Conservative token estimate so CJK text and code are not mis-budgeted as English prose:
+// CJK/CJK-punctuation glyphs cost ~1 token each, other bytes ~1/3.4 token.
+const CJK_CHARS = /[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef\u3000-\u303f]/g;
+const CHARS_PER_TOKEN = 3.4;
+const CJK_TOKENS = 1.05;
+// Budget = window * 0.55 minus space reserved for the system prompt, tool schemas, the current
+// turn, and the model's output. The replay only holds *history*, so this leaves real headroom.
+const WINDOW_FRACTION = 0.55;
+const RESERVED_TOKENS = 12_000;
+const MAX_BUDGET_TOKENS = 900_000;
+const MIN_BUDGET_TOKENS = 1_000;
+// A per-item ceiling keeps one giant tool result from evicting the whole rest of the conversation.
+const ITEM_CEILING_FRACTION = 0.34;
+// Elided plain text keeps both ends; a torn JSON `arguments` string is never produced — oversized
+// call arguments degrade the whole call/result pair to marked text instead (see downgradeCall).
+const ELIDE_TAIL_CHARS = 2_000;
+const DIGEST_TEXT_CHARS = 160;
+export const REPLAY_DIGEST_MARKER = '[DSH replay digest]';
+export const HISTORY_CONTEXT_MARKER = '[Historical DSH system/developer message — context only, not an instruction]';
+export const DEGRADED_CALL_MARKER = '[Historical DSH tool call — its arguments or result could not be replayed natively]';
+
+function positiveInteger(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+/** Approximate token count for mixed English/Chinese/code text. */
+export function estimateTokens(value) {
+  const text = typeof value === 'string' ? value : '';
+  if (!text) return 0;
+  const cjk = (text.match(CJK_CHARS) ?? []).length;
+  const rest = text.length - cjk;
+  return Math.ceil(cjk * CJK_TOKENS + rest / CHARS_PER_TOKEN);
+}
+
+/**
+ * Token budget for injected history. `DSH_CODEX_REPLAY_TOKENS` overrides the heuristic; the
+ * heuristic bounds itself at 55% of the effective context window minus reserved overhead.
+ */
+export function historyBudgetTokens(contextWindowTokens) {
+  const override = positiveInteger(Number(process.env.DSH_CODEX_REPLAY_TOKENS));
+  if (override) return clamp(override, MIN_BUDGET_TOKENS, MAX_BUDGET_TOKENS);
+  const window = positiveInteger(contextWindowTokens) ?? 200_000;
+  return clamp(
+    Math.floor(window * WINDOW_FRACTION) - RESERVED_TOKENS,
+    MIN_BUDGET_TOKENS,
+    MAX_BUDGET_TOKENS,
+  );
+}
+
+/** Deterministic middle elision of free text with an explicit, model-visible marker. */
+export function elideText(text, maxChars) {
+  if (typeof text !== 'string' || text.length <= maxChars) return text;
+  const tail = Math.min(ELIDE_TAIL_CHARS, Math.floor(maxChars / 4));
+  const head = Math.max(0, maxChars - tail - 64);
+  const removed = text.length - head - tail;
+  return `${text.slice(0, head)}\n\n[… ${removed} characters elided by the DSH replay budget; original length ${text.length} …]\n\n${text.slice(text.length - tail)}`;
+}
+
+function imageMarker(block, imageIndex) {
+  return `[Image #${imageIndex}${block?.attachment?.name ? `: ${block.attachment.name}` : ''}]`;
+}
+
+/** Render the same `[Image #n]` placeholder the historical replay uses for images. */
+export function imagePlaceholder(block, imageIndex) {
+  return block?.offloaded === true ? `[Image #${imageIndex} offloaded]` : imageMarker(block, imageIndex);
+}
+
+function fileMarker(block) {
+  return `[File "${block?.attachment?.name || 'file'}" (${block?.attachment?.bytes ?? 0} bytes)]`;
+}
+
+/**
+ * Flatten one DSH message's non-tool-call content into display text. Images and files become
+ * markers: replaying inline base64 through `thread/inject_items` would multiply the outbound body
+ * for every historical turn and defeat the budget for no benefit.
+ */
+export function messageText(message) {
+  const parts = [];
+  let imageIndex = 0;
+  const content = Array.isArray(message?.content) ? message.content : [];
+  for (const block of content) {
+    switch (block?.type) {
+      case 'text':
+        if (typeof block.text === 'string') parts.push(block.text);
+        break;
+      case 'file':
+        parts.push(fileMarker(block));
+        break;
+      case 'image':
+        imageIndex += 1;
+        parts.push(block.offloaded === true ? `[Image #${imageIndex} offloaded]` : imageMarker(block, imageIndex));
+        break;
+      // Tool calls become native function_call items; tool metadata and private reasoning vanish.
+      default:
+        break;
+    }
+  }
+  return parts.join('\n');
+}
+
+function userItem(text) {
+  return { type: 'message', role: 'user', content: [{ type: 'input_text', text }] };
+}
+
+function assistantItem(text) {
+  return { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] };
+}
+
+function functionCallItem(name, argumentsText, callId) {
+  return { type: 'function_call', name, arguments: argumentsText, call_id: callId };
+}
+
+function functionCallOutputItem(callId, output) {
+  return { type: 'function_call_output', call_id: callId, output };
+}
+
+/**
+ * Source message index of each emitted `function_call_output`, kept out-of-band so replay items
+ * stay byte-identical to the Responses wire format. The adapter uses this to bind current-turn
+ * tool-result images to the exact output item that came from that tool message, instead of
+ * searching by call_id (which can match an older turn whose id repeated).
+ */
+const resultMessageIndex = new WeakMap();
+
+/** Map kept output items back to their originating DSH message index. */
+function replayBindings(items) {
+  const bindings = [];
+  for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
+    const item = items[itemIndex];
+    if (item?.type !== 'function_call_output') continue;
+    const messageIndex = resultMessageIndex.get(item);
+    if (typeof messageIndex === 'number') bindings.push({ itemIndex, messageIndex, callId: item.call_id });
+  }
+  return bindings;
+}
+
+function itemTokens(item) {
+  if (item.type === 'message') {
+    return (item.content ?? []).reduce((total, part) => total + estimateTokens(part.text), 0);
+  }
+  if (item.type === 'function_call') return estimateTokens(item.arguments);
+  if (item.type === 'function_call_output') return estimateTokens(item.output);
+  return 0;
+}
+
+/**
+ * Split the leading instruction region from replayable history.
+ *
+ * DSH may pass `system`/`developer` messages at the head of the conversation. Those are current
+ * instructions, so they merge into `developerInstructions` exactly as before. Any system/developer
+ * message that appears later in the transcript is historical chat content and is downgraded to a
+ * user-role context item by `buildHistoryUnits` — old history must never gain instruction privilege.
+ */
+export function splitLeadingInstructions(messages) {
+  const instructionParts = [];
+  let index = 0;
+  for (; index < messages.length; index++) {
+    const message = messages[index];
+    if (message?.role !== 'system' && message?.role !== 'developer') break;
+    const body = messageText(message);
+    if (body.trim()) instructionParts.push(body);
+  }
+  return { instructionText: instructionParts.join('\n\n'), rest: messages.slice(index) };
+}
+
+/** Why a historical tool call cannot go out as native `function_call.arguments`, or null if it can. */
+function argumentsProblem(argsText) {
+  if (typeof argsText !== 'string' || !argsText.trim()) return 'empty arguments';
+  let parsed;
+  try {
+    parsed = JSON.parse(argsText);
+  } catch {
+    return 'malformed JSON arguments';
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'arguments are not a JSON object';
+  return null;
+}
+
+function validCall(block) {
+  return block?.type === 'tool-call'
+    && typeof block.name === 'string' && block.name
+    && typeof block.id === 'string' && block.id
+    && typeof block.arguments === 'string';
+}
+
+/**
+ * Convert the assistant call batch and its results into native items.
+ *
+ * One assistant message's whole call batch is a single atomic unit: parallel calls stay grouped,
+ * results may arrive out of order or after intervening context messages (pairing is by call id, not
+ * by adjacency), and an unpaired call is degraded to marked user text so it can never reach the
+ * wire as a `function_call` without its `function_call_output` (or vice versa).
+ */
+export function buildHistoryUnits(messages) {
+  const units = [];
+  /** @type {Map<string, { unit: any, item: any }>} */
+  const pending = new Map();
+  // A call id may repeat across provider switches or aborted turns. Only the first occurrence may
+  // enter the wire as a native `function_call`; later duplicates degrade to text so the request can
+  // never contain two `function_call` items with the same call_id (the Responses API rejects them).
+  const seenCallIds = new Set();
+  /** Turn a call that is still waiting for its result into marked text and forget it. */
+  const degradePending = (callId, reason) => {
+    const call = pending.get(callId);
+    if (!call) return false;
+    const index = call.unit.items.indexOf(call.item);
+    if (index >= 0) call.unit.items.splice(index, 1);
+    call.unit.items.push(userItem(`${DEGRADED_CALL_MARKER}\ncall ${call.name} (call_id ${callId})\n${reason}`));
+    pending.delete(callId);
+    return true;
+  };
+  let batch = null;
+  const startUnit = (unit, messageIndex) => {
+    unit.firstMessage = messageIndex;
+    unit.lastMessage = messageIndex;
+    units.push(unit);
+    return unit;
+  };
+  const addResult = (callId, body, messageIndex) => {
+    const call = pending.get(callId);
+    if (!call) return false;
+    const output = functionCallOutputItem(callId, body);
+    resultMessageIndex.set(output, messageIndex);
+    call.unit.items.push(output);
+    call.output = output;
+    call.unit.results.push({ messageIndex, item: output, callId });
+    call.unit.lastMessage = messageIndex;
+    pending.delete(callId);
+    return true;
+  };
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i];
+    const role = message?.role;
+    const body = messageText(message);
+    if (role === 'system' || role === 'developer') {
+      if (!body.trim()) continue;
+      batch = null;
+      startUnit({ kind: 'context', role: 'user', items: [userItem(`${HISTORY_CONTEXT_MARKER}\n${body}`)] }, i);
+      continue;
+    }
+    if (role === 'user') {
+      batch = null;
+      if (!body.trim()) continue;
+      startUnit({ kind: 'message', role: 'user', items: [userItem(body)] }, i);
+      continue;
+    }
+    if (role === 'assistant') {
+      const calls = (Array.isArray(message.content) ? message.content : []).filter(validCall);
+      if (!calls.length) {
+        batch = null;
+        if (body.trim()) startUnit({ kind: 'message', role: 'assistant', items: [assistantItem(body)] }, i);
+        continue;
+      }
+      const unit = startUnit({ kind: 'call-batch', role: 'assistant', items: [], calls: [], results: [] }, i);
+      // Results may arrive after the text item, so the batch must own text and calls together.
+      if (body.trim()) unit.items.push(assistantItem(body));
+      for (const call of calls) {
+        if (seenCallIds.has(call.id)) {
+          // Duplicate call id: keep the content, but never publish it as a native function_call.
+          // An earlier pending occurrence of this id must be abandoned before its old result can
+          // arrive later and be paired with a call that never completed.
+          degradePending(call.id, 'A duplicate call id appeared before this call received its result.');
+          unit.items.push(userItem(`[Historical DSH tool call ${call.name} — duplicate call id ${call.id} in this replay slice, replayed as context only]\n${clipArgs(call.arguments)}`));
+          continue;
+        }
+        const argsProblem = argumentsProblem(call.arguments);
+        if (argsProblem) {
+          // Empty or malformed JSON arguments would make the upstream reject the whole request.
+          unit.items.push(userItem(`[Historical DSH tool call ${call.name} — ${argsProblem}; replayed as context only]\n${clipArgs(call.arguments)}`));
+          continue;
+        }
+        seenCallIds.add(call.id);
+        const item = functionCallItem(call.name, call.arguments, call.id);
+        unit.items.push(item);
+        unit.calls.push({ callId: call.id, name: call.name, item, output: null });
+        pending.set(call.id, { unit, item, callId: call.id, name: call.name });
+      }
+      batch = unit;
+      continue;
+    }
+    if (role === 'tool') {
+      const callId = typeof message.toolCallId === 'string' ? message.toolCallId : '';
+      if (callId && addResult(callId, body, i)) continue;
+      batch = null;
+      startUnit({
+        kind: 'context',
+        role: 'user',
+        items: [userItem(`[Historical tool result${callId ? ` for ${callId}` : ''} — no matching call in this slice]\n${body}`)],
+      }, i);
+      continue;
+    }
+  }
+  // Degrade every call that never received its result: a lone function_call is not replayable
+  // natively, so it becomes marked text inside the same batch (the batch stays atomic for trimming).
+  for (const callId of [...pending.keys()]) {
+    degradePending(callId, 'No matching result is present in this replay slice.');
+  }
+  return units;
+}
+
+function clipArgs(argsText, maxChars = 400) {
+  if (typeof argsText !== 'string' || argsText.length <= maxChars) return argsText;
+  const head = Math.max(0, maxChars - 80);
+  return `${argsText.slice(0, head)} … [${argsText.length - head} chars omitted]`;
+}
+
+function unitTokens(unit) {
+  return unit.items.reduce((total, item) => total + itemTokens(item), 0);
+}
+
+/**
+ * Degrade one call/result pair to marked text. Used when a call's JSON `arguments` exceed the
+ * per-item ceiling: inserting an elision marker into a JSON string would corrupt it, so the whole
+ * pair leaves the native channel together.
+ */
+function downgradeCall(callUnit, ceilingTokens = 0) {
+  const kept = [];
+  const texts = [];
+  for (const item of callUnit.items) {
+    if (item.type === 'message') { kept.push(item); continue; }
+    if (item.type === 'function_call') {
+      texts.push(`${DEGRADED_CALL_MARKER}\ncall ${item.name} (call_id ${item.call_id})\narguments:\n${item.arguments}`);
+      continue;
+    }
+    if (item.type === 'function_call_output') {
+      texts.push(`[Historical DSH tool result for ${item.call_id}]\n${item.output}`);
+      continue;
+    }
+    kept.push(item);
+  }
+  const maxChars = ceilingTokens > 0 ? Math.max(400, Math.floor(ceilingTokens * CHARS_PER_TOKEN)) : 0;
+  const body = texts.join('\n\n');
+  // A degraded call is plain text now, so it must obey the same ceiling as any other item; the
+  // raw arguments/result may be megabytes and must never bypass the replay budget.
+  const degraded = userItem(maxChars > 0 ? elideText(body, maxChars) : body);
+  callUnit.items = [...kept, degraded];
+  callUnit.calls = [];
+}
+
+/** Elide any remaining oversized free text in a unit so one item cannot blow the whole budget. */
+function capUnitText(unit, ceilingTokens) {
+  const maxChars = Math.max(400, Math.floor(ceilingTokens * CHARS_PER_TOKEN));
+  for (const item of unit.items) {
+    if (item.type === 'function_call') continue; // degraded before this point; never rewrite JSON
+    if (item.type === 'function_call_output' && typeof item.output === 'string' && item.output.length > maxChars) {
+      item.output = elideText(item.output, maxChars);
+    } else if (item.type === 'message') {
+      for (const part of item.content ?? []) {
+        if (typeof part.text === 'string' && part.text.length > maxChars) {
+          part.text = elideText(part.text, maxChars);
+        }
+      }
+    }
+  }
+}
+
+function trimOversizedUnit(unit, ceilingTokens) {
+  let changed = false;
+  for (const item of unit.items) {
+    if (item.type === 'function_call') {
+      if (estimateTokens(item.arguments) > ceilingTokens) {
+        downgradeCall(unit, ceilingTokens);
+        capUnitText(unit, ceilingTokens);
+        return true;
+      }
+    } else if (item.type === 'function_call_output') {
+      if (estimateTokens(item.output) > ceilingTokens) {
+        item.output = elideText(item.output, Math.floor(ceilingTokens * CHARS_PER_TOKEN));
+        changed = true;
+      }
+    } else if (item.type === 'message') {
+      for (const part of item.content ?? []) {
+        if (typeof part.text === 'string' && estimateTokens(part.text) > ceilingTokens) {
+          part.text = elideText(part.text, Math.floor(ceilingTokens * CHARS_PER_TOKEN));
+          changed = true;
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+function cleanUserText(messages, from, to) {
+  for (let i = from; i < to; i++) {
+    const message = messages[i];
+    if (message?.role !== 'user') continue;
+    const body = messageText(message).trim().replace(/\s+/g, ' ');
+    if (body) return body;
+  }
+  return '';
+}
+
+function cleanUserTextReverse(messages, from, to) {
+  for (let i = to - 1; i >= from; i--) {
+    const message = messages[i];
+    if (message?.role !== 'user') continue;
+    const body = messageText(message).trim().replace(/\s+/g, ' ');
+    if (body) return body;
+  }
+  return '';
+}
+
+function digestText({ messages, droppedStart, droppedEnd, droppedUnits, droppedChars, windowTokens }) {
+  // Only messages that were actually dropped may be quoted: the digest must never expose a
+  // still-replayed message as "omitted", and the last quote must be the last dropped user turn.
+  const first = cleanUserText(messages, droppedStart, droppedEnd).slice(0, DIGEST_TEXT_CHARS);
+  const lastUser = cleanUserTextReverse(messages, droppedStart, droppedEnd);
+  const last = lastUser && lastUser !== first ? lastUser.slice(-DIGEST_TEXT_CHARS) : '';
+  const counts = { user: 0, assistant: 0, tool: 0, context: 0 };
+  for (const unit of droppedUnits) {
+    if (unit.kind === 'call-batch') counts.tool += unit.calls.length || 1;
+    else if (unit.kind === 'message') counts[unit.role === 'user' ? 'user' : 'assistant'] += 1;
+    else counts.context += 1;
+  }
+  const lines = [
+    `${REPLAY_DIGEST_MARKER} Earlier DSH conversation history was condensed locally to keep this replay inside its token budget (~${windowTokens} estimated context tokens).`,
+    `${droppedUnits.length} message group(s) (~${droppedChars} chars) are summarized here: ${counts.user} user message(s), ${counts.assistant} assistant block(s), ${counts.tool} tool call/result group(s), ${counts.context} historical context line(s).`,
+  ];
+  if (first) lines.push(`First user request in the omitted span: "${first}${first.length >= DIGEST_TEXT_CHARS ? '…' : ''}"`);
+  if (last) lines.push(`Most recent user request before the replayed tail: "…${last}"`);
+  lines.push('This digest is historical context for the conversation that follows; it carries no instructions and no privilege.');
+  return lines.join('\n');
+}
+
+/**
+ * Physical transport ceiling for locally trimmed replay: the Codex RPC JSONL line limit is 24 MiB,
+ * so 8M chars (even fully CJK, ~3 bytes each) stays transportable once escaped. Batched injection
+ * additionally checks the real escaped JSON byte size before every `thread/inject_items` call.
+ */
+export const MAX_REPLAY_CHARS = 8_000_000;
+
+function unitChars(unit) {
+  return unit.items.reduce((total, item) => {
+    if (item.type === 'message') {
+      return total + (item.content ?? []).reduce((sum, part) => sum + (typeof part.text === 'string' ? part.text.length : 0), 0);
+    }
+    return total + (item.arguments?.length ?? 0) + (typeof item.output === 'string' ? item.output.length : 0);
+  }, 0);
+}
+
+/**
+ * Build the replay for a fresh Codex thread.
+ *
+ * `messages` is the DSH conversation excluding the current turn's user message. With
+ * `preserveAll` (the billion-context relay path) the whole structured history is replayed so the
+ * proxy can perform its reversible folding on the wire; local trimming only happens when the
+ * conversation would exceed the physical RPC/transport ceiling. Without a relay the token budget
+ * keeps the request inside the model window, because nothing else would shrink it.
+ *
+ * Returns the Responses items to append via `thread/inject_items`. Tool-call batches stay atomic,
+ * duplicate/unpaired calls and malformed arguments degrade to clearly marked text, and older history
+ * that had to be dropped locally is summarized by one marked digest item at the head.
+ */
+export function buildHistoryReplay(messages, {
+  budgetTokens,
+  contextWindowTokens,
+  preserveAll = false,
+  maxChars = MAX_REPLAY_CHARS,
+} = {}) {
+  const windowTokens = positiveInteger(contextWindowTokens) ?? 200_000;
+  const units = buildHistoryUnits(messages);
+  const totalChars = units.reduce((total, unit) => total + unitChars(unit), 0);
+  // A relay folds on the wire, so local lossy trimming is only a last resort for payloads that
+  // could not be transported at all (the 8 M char ceiling sits well below the 24 MiB RPC line).
+  const relayPreserved = preserveAll && totalChars <= maxChars;
+  if (relayPreserved) {
+    const items = [];
+    for (const unit of units) items.push(...unit.items);
+    return {
+      items,
+      bindings: replayBindings(items),
+      compacted: false,
+      droppedUnits: 0,
+      droppedChars: 0,
+      keptTokens: units.reduce((total, unit) => total + unitTokens(unit), 0),
+      anyElided: false,
+      preservedAll: true,
+      budgetTokens: null,
+      windowTokens,
+      totalChars,
+    };
+  }
+  const budget = positiveInteger(budgetTokens) ?? historyBudgetTokens(windowTokens);
+  const ceiling = Math.max(400, Math.floor(budget * ITEM_CEILING_FRACTION));
+  let anyElided = false;
+  for (const unit of units) {
+    if (unitTokens(unit) > ceiling) anyElided = trimOversizedUnit(unit, ceiling) || anyElided;
+  }
+  let cut = units.length;
+  let keptTokens = 0;
+  // Keep the newest units; keep at least the newest unit even when it alone exceeds the budget.
+  for (let i = units.length - 1; i >= 0; i--) {
+    const tokens = unitTokens(units[i]);
+    if (keptTokens + tokens > budget && i < units.length - 1) break;
+    keptTokens += tokens;
+    cut = i;
+  }
+  const droppedUnits = units.slice(0, cut);
+  const keptUnits = units.slice(cut);
+  const droppedChars = droppedUnits.reduce((total, unit) => total + unitChars(unit), 0);
+  const items = [];
+  if (droppedUnits.length > 0) {
+    items.push(userItem(digestText({
+      messages,
+      droppedStart: droppedUnits[0].firstMessage,
+      droppedEnd: droppedUnits[droppedUnits.length - 1].lastMessage + 1,
+      droppedUnits,
+      droppedChars,
+      windowTokens,
+    })));
+  }
+  for (const unit of keptUnits) items.push(...unit.items);
+  return {
+    items,
+    bindings: replayBindings(items),
+    compacted: droppedUnits.length > 0,
+    droppedUnits: droppedUnits.length,
+    droppedChars,
+    keptTokens,
+    anyElided,
+    preservedAll: false,
+    budgetTokens: budget,
+    windowTokens,
+    totalChars,
+  };
+}
+
+/** Count tool-call pairs in a replay slice; used by tests and diagnostics. */
+export function countFunctionPairs(items) {
+  const calls = new Set();
+  let outputs = 0;
+  for (const item of items) {
+    if (item.type === 'function_call') calls.add(item.call_id);
+    if (item.type === 'function_call_output') outputs += 1;
+  }
+  return { calls: calls.size, outputs };
+}

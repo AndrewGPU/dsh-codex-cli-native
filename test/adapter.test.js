@@ -115,6 +115,9 @@ function mockClient({
         if (method === 'thread/delete') {
           return {};
         }
+        if (method === 'thread/inject_items') {
+          return {};
+        }
         throw new Error(`Unexpected method: ${method}`);
       },
       async close() {
@@ -1364,15 +1367,16 @@ test('stream serializes history roles cleanly and handles protocol/account/pagin
     inputTokens: 3, outputTokens: 4, totalTokens: 14, cacheReadTokens: 2, cacheWriteTokens: 5, reasoningTokens: 0,
   });
   const startReq = mock.requests.find(r => r.method === 'thread/start');
-  assert.match(startReq.params.developerInstructions, /^Top system\n\nInline sys\n\nAnswer the current DSH conversation/);
-  const turnReq = mock.requests.find(r => r.method === 'turn/start');
-  const transcript = JSON.parse(turnReq.params.input[0].text);
-  assert.deepEqual(transcript, [
-    { role: 'developer', content: ['Dev note'] },
-    { role: 'assistant', content: [{ historicalToolCall: 'bash', id: 'tc1', arguments: '{"cmd":"ls"}' }] },
-    { role: 'tool', content: ['failed'], toolCallId: 'tc1', isError: true },
-    { role: 'user', content: ['hi'] },
+  assert.match(startReq.params.developerInstructions, /^Top system\n\nInline sys\n\nDev note\n\nAnswer the current DSH conversation/);
+  // History travels as native Responses items (roles/order/tool pairing preserved); only the
+  // current user request is a turn input, and no JSON transcript appears in developerInstructions.
+  const injectReq = mock.requests.find(r => r.method === 'thread/inject_items');
+  assert.deepEqual(injectReq.params.items, [
+    { type: 'function_call', name: 'bash', arguments: '{"cmd":"ls"}', call_id: 'tc1' },
+    { type: 'function_call_output', call_id: 'tc1', output: 'failed' },
   ]);
+  const turnReq = mock.requests.find(r => r.method === 'turn/start');
+  assert.deepEqual(turnReq.params.input, [{ type: 'text', text: 'hi', text_elements: [] }]);
 
   // 2. Duplicate model/list pagination cursor fails.
   const badPageAdapter = createAdapter(FakeLlmAdapter, {
@@ -2150,19 +2154,21 @@ test('serialize() preserves empty tool message and tool-result images on fresh-t
     ],
   })));
   assert.equal(chunks.at(-1).reason.kind, 'stop');
+  // The turn ends in tool results, so the whole slice is injected and the turn continues from it.
+  // Current-turn tool images must stay real image parts, not be flattened to markers.
+  const injectReq = mock.requests.find(r => r.method === 'thread/inject_items');
+  const items = injectReq.params.items;
+  assert.deepEqual(items[0], { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'run tools' }] });
+  assert.deepEqual(items[1], { type: 'function_call', name: 'noop', arguments: '{}', call_id: 'tc_empty' });
+  assert.deepEqual(items[2], { type: 'function_call', name: 'screenshot', arguments: '{}', call_id: 'tc_img' });
+  // A single assistant batch keeps its calls adjacent; each result follows the batch in arrival order.
+  assert.deepEqual(items[3], { type: 'function_call_output', call_id: 'tc_empty', output: '' });
+  assert.deepEqual(items[4].output, [
+    { type: 'input_text', text: 'captured' },
+    { type: 'input_image', image_url: `data:image/png;base64,${Buffer.from([7, 8, 9]).toString('base64')}` },
+  ]);
   const turnInput = mock.requests.find(r => r.method === 'turn/start').params.input;
-  const transcript = JSON.parse(turnInput[0].text);
-  assert.deepEqual(transcript[2], { role: 'tool', content: [''], toolCallId: 'tc_empty', isError: true });
-  assert.deepEqual(transcript[3], {
-    role: 'tool',
-    content: ['captured', { imageIndex: 1, name: 'screen.png' }],
-    toolCallId: 'tc_img',
-    isError: false,
-  });
-  assert.deepEqual(turnInput[1], {
-    type: 'image',
-    url: `data:image/png;base64,${Buffer.from([7, 8, 9]).toString('base64')}`,
-  });
+  assert.deepEqual(turnInput, [{ type: 'text', text: 'Continue the DSH conversation from the replayed history above.', text_elements: [] }]);
 });
 
 test('toCodexImageInput falls back to imageHostPath on non-abort readImageRequest failure, validates block.url, and scales perImageMaxBytes', async () => {
@@ -2651,12 +2657,19 @@ test('oversized history (>900k chars) overflows earlier transcript into develope
   assert.equal(chunks1.at(-1).type, 'finish');
   const thread1 = mock1.requests.find(r => r.method === 'thread/start').params;
   const turn1 = mock1.requests.find(r => r.method === 'turn/start').params;
-  assert.ok(turn1.input[0].text.length <= 900_000);
-  assert.match(thread1.developerInstructions, /Earlier DSH conversation transcript \(JSON\):/);
-  assert.ok(thread1.developerInstructions.includes(bigChunk));
-  const recentParsed = JSON.parse(turn1.input[0].text);
-  assert.equal(recentParsed.at(-1).content[0], 'final question');
-  assert.equal(recentParsed.length, 2); // assistant (600k) + user ('final question') fit in 900k; first user moved to developerInstructions
+  // The current user message is never moved, duplicated, or truncated; oversized history items are
+  // rewritten as native items with an explicit elision marker instead of a developer-privileged blob.
+  assert.equal(turn1.input[0].text, 'final question');
+  assert.doesNotMatch(thread1.developerInstructions, /Earlier DSH conversation transcript \(JSON\):/);
+  assert.equal(thread1.developerInstructions.includes(bigChunk), false);
+  const injected = mock1.requests.find(r => r.method === 'thread/inject_items').params.items;
+  assert.ok(injected.length >= 1);
+  for (const item of injected) {
+    const text = item.content?.[0]?.text ?? item.output ?? '';
+    assert.ok(String(text).length < 200_000, 'history items stay bounded');
+    assert.equal(String(text).includes(bigChunk), false);
+  }
+  assert.ok(injected.some(item => /characters elided by the DSH replay budget/.test(item.content?.[0]?.text ?? '')));
 
   // 2. Single message > 900k moves full transcript into developerInstructions with short turn/start pointer.
   const mock2 = mockClient({
@@ -5543,4 +5556,352 @@ test('a pooled warm client keeps the turn signal for startup only and survives a
   assert.equal(opens, 1);
   await adapter.dispose();
   assert.equal(mock.closeCalls, 1);
+});
+
+test('thread/inject_items unsupported falls back to legacy replay on one fresh thread and drops the abandoned one', async () => {
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'thread/inject_items') {
+        throw Object.assign(new Error('Codex RPC failed (-32601)'), { rpcCode: -32601 });
+      }
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
+  const chunks = await collect(adapter.stream(baseOptions({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'older question' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'older answer' }] },
+      { role: 'user', content: [{ type: 'text', text: 'now' }] },
+    ],
+  })));
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  const starts = mock.requests.filter(r => r.method === 'thread/start');
+  assert.equal(starts.length, 2);
+  // The first ephemeral thread is deleted, never left dangling as a paid-for empty thread.
+  const deletes = mock.requests.filter(r => r.method === 'thread/delete');
+  assert.equal(deletes.length, 1);
+  assert.equal(deletes[0].params.threadId, 'thr_1');
+  // Legacy fallback keeps the old JSON-transcript turn shape (documented compatibility path)
+  // instead of the structured items, and never leaves developer-use transcript injection behind.
+  assert.doesNotMatch(starts[1].params.developerInstructions, /Earlier DSH conversation transcript \(JSON\):/);
+  const turn = mock.requests.find(r => r.method === 'turn/start').params;
+  const transcript = JSON.parse(turn.input[0].text);
+  assert.equal(transcript.length, 3);
+  assert.equal(transcript[2].content[0], 'now');
+});
+
+test('the billion-context relay path replays full history instead of lossy local truncation', async () => {
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  const big = 'z'.repeat(600_000);
+  const routes = [];
+  const bridge = {
+    hasTools: () => false,
+    resolveBiliOrigin: () => 'http://127.0.0.1:8787',
+    createRoute: async opts => {
+      const route = { token: `route_${routes.length + 1}`, mcpUrl: `http://127.0.0.1:9/mcp/${routes.length + 1}`, relayBaseUrl: `http://127.0.0.1:9/bili-relay/${routes.length + 1}`, ...opts };
+      routes.push(route);
+      return route;
+    },
+    bindRoute: () => {},
+    unbindStep: () => {},
+    deleteRoute: () => {},
+  };
+  const open = async () => mock.client;
+  open.cacheKey = () => 'k-relay';
+  open.bridgePreferences = () => ({ mcpBridge: false, billionContext: true, billionContextOrigin: '' });
+  open.inspectCodexHome = async () => ({ upstream: { baseUrl: 'https://upstream.example/v1' }, mcpServers: [] });
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge });
+  const chunks = await collect(adapter.stream(baseOptions({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: `first ${big}` }] },
+      { role: 'assistant', content: [{ type: 'text', text: `second ${big}` }] },
+      { role: 'user', content: [{ type: 'text', text: 'current request' }] },
+    ],
+  })));
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  assert.equal(routes.length, 1);
+  const injected = mock.requests.find(r => r.method === 'thread/inject_items').params.items;
+  // No local elision: the relay (billion-context) folds on the wire and keeps originals recoverable.
+  assert.equal(injected[0].content[0].text, `first ${big}`);
+  assert.equal(injected[1].content[0].text, `second ${big}`);
+  const turn = mock.requests.find(r => r.method === 'turn/start').params;
+  assert.equal(turn.input[0].text, 'current request');
+});
+
+
+function answeringMockClient() {
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/start') {
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      }
+    },
+  });
+  return mock;
+}
+
+test('fresh replay validates only the current tail and never reads historical images', async () => {
+  const reads = [];
+  const mock = answeringMockClient();
+  const open = async () => mock.client;
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'high', idleTimeoutMs: 60000 });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    getAttachments: () => ({
+      async readImageRequest() {
+        reads.push(1);
+        throw new Error('archived attachment is gone');
+      },
+    }),
+  });
+  const old = 'h'.repeat(1_000_000);
+  await collect(adapter.stream(baseOptions({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: `old ${old}` }, { type: 'image', attachment: { attachmentId: 'gone', name: 'old.png' } }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'fine' }] },
+      { role: 'user', content: [{ type: 'text', text: 'current request' }] },
+    ],
+  })));
+  // The unreadable historical image is replayed as a placeholder, so it is never opened and cannot
+  // reject the turn the way a full-history serialize() would.
+  assert.equal(reads.length, 0);
+  const injected = mock.requests.find(r => r.method === 'thread/inject_items').params.items;
+  const joined = JSON.stringify(injected);
+  // Direct CLI (no relay): the 1M-char historical turn must be elided by the replay budget, and the
+  // unreadable image must degrade to its placeholder instead of ever being opened.
+  assert.ok(joined.includes('characters elided by the DSH replay budget'));
+  assert.ok(joined.includes('[Image #1: old.png]'));
+  assert.equal(mock.requests.find(r => r.method === 'turn/start').params.input[0].text, 'current request');
+});
+
+test('thread/inject_items splits by escaped wire bytes and a failed batch never starts the turn', async () => {
+  process.env.DSH_CODEX_INJECT_BATCH_BYTES = '70000';
+  try {
+    const lines = [];
+    const mock = mockClient({
+      async onRequest(method, params) {
+        if (method === 'thread/inject_items') {
+          lines.push(Buffer.byteLength(JSON.stringify({ method, params }).replace(/^/, '').replace(/$/, '\n')));
+          return {};
+        }
+        if (method === 'turn/start') {
+          queueMicrotask(() => {
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+            mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+          });
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        }
+      },
+    });
+    const open = async () => mock.client;
+    open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+    const adapter = createAdapter(FakeLlmAdapter, { open });
+    const messages = [{ role: 'user', content: [{ type: 'text', text: 'start' }] }];
+    for (let i = 0; i < 6; i++) messages.push({ role: 'assistant', content: [{ type: 'text', text: '中'.repeat(8000) }] });
+    messages.push({ role: 'user', content: [{ type: 'text', text: 'current' }] });
+    await collect(adapter.stream(baseOptions({ messages })));
+    assert.ok(mock.requests.filter(r => r.method === 'thread/inject_items').length > 1);
+    for (const bytes of lines) assert.ok(bytes <= 24 * 1024 * 1024);
+  } finally {
+    delete process.env.DSH_CODEX_INJECT_BATCH_BYTES;
+  }
+
+  // A non-"unsupported method" batch failure must drop the thread, not send the turn, and surface.
+  process.env.DSH_CODEX_INJECT_BATCH_BYTES = '70000';
+  try {
+    let createCalls = 0;
+    const failing = mockClient({
+      async onRequest(method) {
+        if (method === 'thread/inject_items') {
+          createCalls += 1;
+          if (createCalls >= 2) throw Object.assign(new Error('Codex RPC failed (-32603): internal error'), { rpcCode: -32603 });
+          return {};
+        }
+      },
+    });
+    const open = async () => failing.client;
+    open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+    const adapter = createAdapter(FakeLlmAdapter, { open });
+    const messages = [{ role: 'user', content: [{ type: 'text', text: 'start' }] }];
+    for (let i = 0; i < 6; i++) messages.push({ role: 'assistant', content: [{ type: 'text', text: '中'.repeat(8000) }] });
+    messages.push({ role: 'user', content: [{ type: 'text', text: 'current' }] });
+    await assert.rejects(collect(adapter.stream(baseOptions({ messages }))), err => /RPC failed/.test(err.message));
+    assert.ok(failing.requests.some(r => r.method === 'thread/delete'));
+    assert.equal(failing.requests.some(r => r.method === 'turn/start'), false);
+  } finally {
+    delete process.env.DSH_CODEX_INJECT_BATCH_BYTES;
+  }
+});
+
+test('bili preference without an actual relay route still bounds the replay', async () => {
+  const mock = answeringMockClient();
+  const big = 'z'.repeat(600_000);
+  const bridge = {
+    hasTools: () => false,
+    resolveBiliOrigin: () => 'http://127.0.0.1:8787',
+    createRoute: async () => ({ token: 'route_1', mcpUrl: 'http://127.0.0.1:9/mcp/1', relayBaseUrl: 'http://127.0.0.1:9/bili-relay/1' }),
+    bindRoute: () => {},
+    unbindStep: () => {},
+    deleteRoute: () => {},
+  };
+  const open = async () => mock.client;
+  open.cacheKey = () => 'k-no-relay';
+  open.bridgePreferences = () => ({ mcpBridge: false, billionContext: true, billionContextOrigin: '' });
+  // No upstream base_url: relayUpstream is false, so the CLI talks to the origin directly.
+  open.inspectCodexHome = async () => ({ upstream: {}, mcpServers: [] });
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge });
+  await collect(adapter.stream(baseOptions({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: `first ${big}` }] },
+      { role: 'assistant', content: [{ type: 'text', text: `second ${big}` }] },
+      { role: 'user', content: [{ type: 'text', text: 'current request' }] },
+    ],
+  })));
+  const injected = mock.requests.find(r => r.method === 'thread/inject_items').params.items;
+  const joined = JSON.stringify(injected);
+  assert.equal(joined.includes(`first ${big}`), false);
+  assert.ok(joined.includes('characters elided by the DSH replay budget') || joined.includes('Earlier DSH conversation history was condensed locally'));
+});
+
+test('trailing tool-result images bind to their own source message and keep localImage placeholders', async () => {
+  const mock = answeringMockClient();
+  const open = async () => mock.client;
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  const call = (id) => ({ role: 'assistant', content: [{ type: 'tool-call', id, name: 'bash', arguments: '{"cmd":"ls"}' }] });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    getAttachments: () => ({ imageHostPath: ref => `/var/att/${ref.attachmentId}.png` }),
+  });
+  await collect(adapter.stream(baseOptions({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'go' }] },
+      call('dup'),
+      { role: 'tool', toolCallId: 'dup', content: [{ type: 'text', text: 'old output' }] },
+      call('dup'),
+      { role: 'tool', toolCallId: 'dup', content: [{ type: 'text', text: 'fresh output' }, { type: 'image', attachment: { attachmentId: 'pic', name: 'pic.png' } }] },
+    ],
+  })));
+  const injected = mock.requests.find(r => r.method === 'thread/inject_items').params.items;
+  const outputs = injected.filter(item => item.type === 'function_call_output');
+  // The repeated call id was degraded, so no second native output exists; the older output for the
+  // first call must keep its original string and never receive the current turn's image.
+  assert.equal(outputs.length, 1);
+  assert.equal(outputs[0].output, 'old output');
+  const context = injected.filter(item => item.type === 'message').map(item => item.content[0].text).join('\n');
+  assert.ok(context.includes('[Image #1: pic.png]'));
+  assert.ok(context.includes('fresh output'));
+});
+
+test('current-tail images are read once and bound to the emitted output item', async () => {
+  let reads = 0;
+  const mock = answeringMockClient();
+  const open = async () => mock.client;
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'high', idleTimeoutMs: 60000 });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    getAttachments: () => ({
+      async readImageRequest() {
+        reads += 1;
+        return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
+      },
+    }),
+  });
+  await collect(adapter.stream(baseOptions({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'go' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' }] },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'captured' }, { type: 'image', attachment: { attachmentId: 'img', name: 'shot.png' } }] },
+    ],
+  })));
+  assert.equal(reads, 1);
+  const output = mock.requests.find(r => r.method === 'thread/inject_items').params.items.find(item => item.type === 'function_call_output');
+  assert.deepEqual(output.output[0], { type: 'input_text', text: 'captured' });
+  assert.equal(output.output[1].type, 'input_image');
+  assert.match(output.output[1].image_url, /^data:image\/png;base64,/);
+});
+
+test('invalid blocks and an empty replayed history are rejected before any CLI starts', async () => {
+  let opens = 0;
+  const mock = answeringMockClient();
+  const open = async () => {
+    opens += 1;
+    return mock.client;
+  };
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  await assert.rejects(collect(adapter.stream(baseOptions({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'a' }] },
+      { role: 'assistant', content: [{ type: 'audio' }] },
+      { role: 'user', content: [{ type: 'text', text: 'b' }] },
+    ],
+  }))), err => err.code === 'CODEX_REQUEST_REJECTED');
+  await assert.rejects(collect(adapter.stream(baseOptions({
+    messages: [
+      { role: 'developer', content: [{ type: 'text', text: 'instructions' }] },
+      { role: 'assistant', content: [{ type: 'reasoning' }] },
+      { role: 'user', content: [{ type: 'text', text: '   ' }] },
+    ],
+  }))), err => err.code === 'CODEX_REQUEST_REJECTED' && /Add a message before sending to Codex/.test(err.message));
+  assert.equal(opens, 0);
+});
+
+test('a leading system preamble does not shift current-turn tool-result image bindings', async () => {
+  const reads = [];
+  const mock = answeringMockClient();
+  const open = async () => mock.client;
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'high', idleTimeoutMs: 60000 });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    getAttachments: () => ({
+      async readImageRequest(ref) {
+        reads.push(ref.attachmentId);
+        return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
+      },
+    }),
+  });
+  const chunks = await collect(adapter.stream(baseOptions({
+    messages: [
+      { role: 'system', content: [{ type: 'text', text: 'global preamble' }] },
+      { role: 'user', content: [{ type: 'text', text: 'run the tool' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'screenshot', arguments: '{"path":"a.png"}' }] },
+      { role: 'tool', toolCallId: 'call_1', content: [{ type: 'text', text: 'captured' }, { type: 'image', attachment: { attachmentId: 'shot1', name: 'shot.png' } }] },
+    ],
+  })));
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  // Prepared once from the full message array, then bound by message identity inside the replayed
+  // `rest` slice whose indexes were shifted by the leading system preamble.
+  assert.deepEqual(reads, ['shot1']);
+  const injected = mock.requests.find(r => r.method === 'thread/inject_items').params.items;
+  const output = injected.find(item => item.type === 'function_call_output');
+  assert.ok(output, 'the tool result must stay a native function_call_output');
+  assert.equal(output.call_id, 'call_1');
+  assert.ok(Array.isArray(output.output));
+  assert.equal(output.output[0].text, 'captured');
+  assert.match(output.output[1].image_url, /^data:image\/png;base64,/);
+  const start = mock.requests.find(r => r.method === 'thread/start').params;
+  assert.match(start.developerInstructions, /global preamble/);
+  const turn = mock.requests.find(r => r.method === 'turn/start').params;
+  assert.equal(turn.input[0].type, 'text');
 });

@@ -1126,7 +1126,7 @@ test('bridge honors imageDetail low and renders file/binary additionalContexts w
   }
 });
 
-test('bridge relays x-bili-plugin-compression only when the route lacks a compress tool', async () => {
+test('bridge bili routes always request the proxy compression lane and hide the duplicate ACP tools', async () => {
   const received = [];
   const biliServer = http.createServer((req, res) => {
     req.on('data', () => {});
@@ -1138,26 +1138,76 @@ test('bridge relays x-bili-plugin-compression only when the route lacks a compre
   });
   await new Promise(r => biliServer.listen(0, '127.0.0.1', r));
   const bridge = createBridge({ discoverBiliOrigin: () => `http://127.0.0.1:${biliServer.address().port}` });
+  const acpSchemas = [
+    { name: 'compress', description: 'Compress', parameters: { type: 'object', properties: {} } },
+    { name: 'decompress', description: 'Decompress', parameters: { type: 'object', properties: {} } },
+    { name: 'search_context', description: 'Search', parameters: { type: 'object', properties: {} } },
+    { name: 'acp_status', description: 'Status', parameters: { type: 'object', properties: {} } },
+    { name: 'acp_cache', description: 'Cache', parameters: { type: 'object', properties: {} } },
+    { name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } },
+  ];
+  const listedToolNames = async route => {
+    const list = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    return list.json.result.tools.map(t => t.name);
+  };
   try {
-    const plain = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: true });
-    const withCompress = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: true });
-    bridge.bindRoute(plain.token, {
-      sessionId: 'sess_plain',
-      schemas: [{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }],
-    });
-    bridge.bindRoute(withCompress.token, {
-      sessionId: 'sess_compress',
-      schemas: [
-        { name: 'compress', description: 'Compress', parameters: { type: 'object', properties: {} } },
-        { name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } },
-      ],
-    });
+    const biliRoute = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: true });
+    const directRoute = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(biliRoute.token, { sessionId: 'sess_bili', schemas: acpSchemas });
+    bridge.bindRoute(directRoute.token, { sessionId: 'sess_direct', schemas: acpSchemas });
 
-    await httpPostJson(`${plain.relayBaseUrl}/responses`, { input: [] });
-    await httpPostJson(`${withCompress.relayBaseUrl}/responses`, { input: [] });
+    // Bili owns the compression surface in its proxy lane; the bridge must not expose a second
+    // copy of the ACP tools under Codex's namespaced MCP names.
+    assert.deepEqual(await listedToolNames(biliRoute), ['read']);
+    // Direct routes keep the unchanged DSH tool surface, route-level compress included.
+    assert.deepEqual(
+      (await listedToolNames(directRoute)).sort(),
+      ['acp_cache', 'acp_status', 'compress', 'decompress', 'read', 'search_context'],
+    );
+
+    await httpPostJson(`${biliRoute.relayBaseUrl}/responses`, { input: [] });
+    // Even with a DSH compress schema on the route, Codex would only ever declare it as
+    // `mcp__dsh_tools__compress`, which Bili 0.1.219 never matches: the relay must always ask
+    // for the proxy lane or the whole compression surface stays off.
     assert.equal(received[0]['x-bili-plugin-compression'], 'proxy');
-    assert.equal(received[1]['x-bili-plugin-conversation'], 'sess_compress');
-    assert.equal(received[1]['x-bili-plugin-compression'], undefined);
+    assert.equal(received[0]['x-bili-plugin-conversation'], 'sess_bili');
+
+    // Toggling useBili rebuilds the route surface, and each direction is symmetric.
+    bridge.bindRoute(biliRoute.token, { useBili: false });
+    assert.deepEqual(
+      (await listedToolNames(biliRoute)).sort(),
+      ['acp_cache', 'acp_status', 'compress', 'decompress', 'read', 'search_context'],
+    );
+    bridge.bindRoute(biliRoute.token, { useBili: true });
+    assert.deepEqual(await listedToolNames(biliRoute), ['read']);
+
+    // Without a conversation session there is no plugin identity and the relay sends no plugin
+    // headers, so the host surface must stay whole instead of losing search_context & friends.
+    const noSessionRoute = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: true });
+    bridge.bindRoute(noSessionRoute.token, { schemas: acpSchemas });
+    assert.deepEqual(
+      (await listedToolNames(noSessionRoute)).sort(),
+      ['acp_cache', 'acp_status', 'compress', 'decompress', 'read', 'search_context'],
+    );
+    await httpPostJson(`${noSessionRoute.relayBaseUrl}/responses`, { input: [] });
+    const noSessionHeaders = received.at(-1);
+    assert.equal(noSessionHeaders['x-bili-plugin'], undefined);
+    assert.equal(noSessionHeaders['x-bili-plugin-compression'], undefined);
+
+    // An unreachable proxy leaves the relay on the direct path, so filtering here would remove a
+    // working host tool (search_context) without any Bili replacement.
+    const offlineBridge = createBridge({ discoverBiliOrigin: () => null });
+    try {
+      const offlineRoute = await offlineBridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: true });
+      offlineBridge.bindRoute(offlineRoute.token, { sessionId: 'sess_offline', schemas: acpSchemas });
+      const offlineList = await httpPostJson(offlineRoute.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+      assert.deepEqual(
+        offlineList.json.result.tools.map(t => t.name).sort(),
+        ['acp_cache', 'acp_status', 'compress', 'decompress', 'read', 'search_context'],
+      );
+    } finally {
+      await offlineBridge.close();
+    }
   } finally {
     await bridge.close();
     biliServer.closeAllConnections?.();
