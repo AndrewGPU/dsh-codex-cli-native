@@ -1591,6 +1591,213 @@ test('bridge accepts an authoritative empty live schema list and only falls back
   }
 });
 
+test('bridge publishes the PTC model face (run_code) instead of the registry projection', async () => {
+  // ops-ptc presents only the reserved run_code transport while the registry still lists the tools
+  // the program body may call. Publishing the registry face hides run_code and every direct call
+  // fails with "only `run_code` is callable directly".
+  const runCodeSchema = {
+    name: 'run_code',
+    description: 'Execute a program that calls DSH tools',
+    parameters: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] },
+  };
+  const registryTools = [
+    { name: 'create_note', description: 'Create note', parameters: { type: 'object', properties: {} } },
+    { name: 'update_memory', description: 'Update memory', parameters: { type: 'object', properties: {} } },
+  ];
+  const schemaCalls = [];
+  const executions = [];
+  const stepToolSet = { id: 'ts_ptc' };
+  const toolsService = {
+    schemas(agent, toolSet) {
+      schemaCalls.push({ agent, toolSet });
+      return registryTools;
+    },
+    async execute(input) {
+      executions.push(input);
+      return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'program ran' }] } }] };
+    },
+  };
+  const bridge = createBridge({ getTools: () => toolsService });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: [runCodeSchema],
+      step: {
+        agent: { id: 'agent_ptc' },
+        toolSet: stepToolSet,
+        signal: new AbortController().signal,
+        runInInitiator: fn => fn(),
+      },
+    });
+
+    const list = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    assert.deepEqual(list.json.result.tools.map(t => t.name), ['run_code'], 'the model face wins over the registry projection');
+
+    const call = await httpPostJson(route.mcpUrl, {
+      jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name: 'run_code', arguments: { code: 'return await tools.create_note({})' } },
+    });
+    assert.equal(call.json.result.isError, undefined);
+    assert.equal(executions.length, 1);
+    assert.equal(executions[0].name, 'run_code');
+    assert.deepEqual(executions[0].toolSet, stepToolSet, 'the PTC gate must travel with the bridged call');
+    assert.equal(executions[0].arguments.code, 'return await tools.create_note({})');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge narrows a step-gated live face to the authorized model face and publishes nothing after revocation', async () => {
+  const tool = name => ({ name, description: name, parameters: { type: 'object', properties: {} } });
+  const authorized = [tool('alpha_tool'), tool('beta_tool')];
+  const gate = { id: 'ts_narrow' };
+  let live = [tool('alpha_tool'), tool('beta_tool'), tool('gamma_tool')];
+  const schemaCalls = [];
+  const bridge = createBridge({
+    getTools: () => ({
+      schemas: (agent, toolSet) => {
+        schemaCalls.push({ agent, toolSet });
+        return live;
+      },
+    }),
+  });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      sessionId: 'sess_narrow_1',
+      schemas: authorized,
+      step: { agent: { id: 'agent_1' }, toolSet: gate, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+
+    const first = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    assert.deepEqual(first.json.result.tools.map(t => t.name), ['alpha_tool', 'beta_tool'], 'a gated live face may only narrow the authorized face');
+    assert.equal(schemaCalls.at(-1).toolSet, gate, 'the gated query must carry the step toolSet');
+
+    live = [tool('gamma_tool')];
+    bridge.notifyToolsChanged(route.token);
+    const revoked = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    assert.deepEqual(revoked.json.result.tools, [], 'once narrowed, losing every authorized tool must publish nothing instead of leaking hidden tools');
+
+    live = [tool('alpha_tool')];
+    bridge.notifyToolsChanged(route.token);
+    const restored = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} });
+    assert.deepEqual(restored.json.result.tools.map(t => t.name), ['alpha_tool'], 'a surviving authorized tool stays published');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge keeps a step-gated face live only when the bind was disjoint from the start', async () => {
+  // A stale bind (server rebind while the step toolSet is gone) shares no name with the live list;
+  // the route never narrowed, so the live list stays authoritative exactly as before this change.
+  const tool = name => ({ name, description: name, parameters: { type: 'object', properties: {} } });
+  let live = [tool('gamma_tool')];
+  const bridge = createBridge({ getTools: () => ({ schemas: (agent, toolSet) => live }) });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      sessionId: 'sess_stale_bind',
+      schemas: [tool('alpha_tool')],
+      step: { agent: { id: 'agent_1' }, toolSet: { id: 'ts_stale' }, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+
+    const disjoint = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    assert.deepEqual(disjoint.json.result.tools.map(t => t.name), ['gamma_tool'], 'a never-matching bind keeps the live list');
+
+    live = [tool('gamma_tool'), tool('alpha_tool')];
+    bridge.notifyToolsChanged(route.token);
+    const matched = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    assert.deepEqual(matched.json.result.tools.map(t => t.name), ['alpha_tool'], 'the first match starts narrowing');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge keeps the live registry face authoritative when no step toolSet gates the turn', async () => {
+  // Without a toolSet the bridge is the only path for tools a plugin loads mid-turn, so the
+  // unscoped live list must stay visible instead of being pinned to the bind-time face.
+  const tool = name => ({ name, description: name, parameters: { type: 'object', properties: {} } });
+  const authorized = [tool('alpha_tool')];
+  let live = [tool('hot_tool')];
+  const bridge = createBridge({ getTools: () => ({ schemas: () => live }) });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      sessionId: 'sess_ungated_1',
+      schemas: authorized,
+      step: { agent: { id: 'agent_1' }, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+
+    const first = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    assert.deepEqual(first.json.result.tools.map(t => t.name), ['hot_tool'], 'an ungated turn publishes the live registry face');
+
+    live = [tool('hot_tool'), tool('alpha_tool')];
+    bridge.notifyToolsChanged(route.token);
+    const hot = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    assert.deepEqual(hot.json.result.tools.map(t => t.name), ['alpha_tool', 'hot_tool'], 'a tool loaded mid-turn becomes visible again');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge publishes the PTC face verbatim even without a step toolSet', async () => {
+  // A PTC turn can arrive without a toolSet while the registry is still scoped elsewhere; the
+  // transport face must survive so run_code stays callable.
+  const runCodeSchema = {
+    name: 'run_code',
+    description: 'Execute a program that calls DSH tools',
+    parameters: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] },
+  };
+  const registryTools = [{ name: 'create_note', description: 'Create note', parameters: { type: 'object', properties: {} } }];
+  const bridge = createBridge({ getTools: () => ({ schemas: () => registryTools }) });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      sessionId: 'sess_ptc_ungated',
+      schemas: [runCodeSchema],
+      step: { agent: { id: 'agent_ptc' }, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+
+    const list = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    assert.deepEqual(list.json.result.tools.map(t => t.name), ['run_code'], 'the transport face is published without a toolSet');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge keeps the PTC transport through the Bili compression-lane filter', async () => {
+  const biliServer = http.createServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  await new Promise(r => biliServer.listen(0, '127.0.0.1', r));
+  const bridge = createBridge({ discoverBiliOrigin: () => `http://127.0.0.1:${biliServer.address().port}` });
+  const tool = (name, description) => ({ name, description, parameters: { type: 'object', properties: {} } });
+  try {
+    // The lane is live under Bili's names: the duplicate ACP compression tools are still filtered out.
+    const compressRoute = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: true });
+    bridge.bindRoute(compressRoute.token, { sessionId: 'sess_ptc_bili_compress', schemas: [tool('compress', 'Compress')] });
+    const filtered = await httpPostJson(compressRoute.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    assert.deepEqual(filtered.json.result.tools, [], 'the Bili lane owns the compression surface');
+
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: true });
+    bridge.bindRoute(route.token, {
+      sessionId: 'sess_ptc_bili',
+      schemas: [tool('run_code', 'Execute a program that calls DSH tools')],
+      step: { agent: { id: 'agent_ptc' }, toolSet: { id: 'ts_ptc_bili' }, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const list = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    assert.deepEqual(list.json.result.tools.map(t => t.name), ['run_code'], 'the PTC transport is not a compression tool and survives the filter');
+  } finally {
+    await bridge.close();
+    biliServer.closeAllConnections?.();
+    await new Promise(r => biliServer.close(r));
+  }
+});
+
 test('bridge trims empty schema bloat, flattens root allOf with a required union, and filters dangling required', async () => {
   const tools = [
     {

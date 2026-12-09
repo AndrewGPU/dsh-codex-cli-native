@@ -5674,6 +5674,38 @@ test('prefix digests ignore host metadata that serialize never sends', async () 
   await adapter.dispose();
 });
 
+test('dynamicTools publishes the PTC model face verbatim so run_code reaches Codex without the MCP bridge', async () => {
+  const mocks = [];
+  const open = async () => {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [{ id: 'm1', type: 'agentMessage', text: 'ok', phase: 'final_answer' }] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  // A PTC turn hands DSH exactly one directly callable tool; the non-MCP path must forward that
+  // face unchanged, otherwise Codex sees no run_code and every call fails inside the host executor.
+  const runCode = {
+    name: 'run_code',
+    description: 'Execute a program that calls DSH tools',
+    parameters: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] },
+  };
+  const chunks = await collect(adapter.stream(baseOptions({ sessionId: 'sess_ptc_dynamic', tools: [runCode] })));
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  const dt = mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools;
+  assert.equal(dt.length, 1, 'only the PTC transport is exposed');
+  assert.equal(dt[0].name, 'run_code');
+  assert.deepEqual(dt[0].inputSchema.properties.code, { type: 'string' });
+});
+
 test('dynamicTools dedupe and sort by name regardless of input order', async () => {
   const mocks = [];
   const open = async () => {

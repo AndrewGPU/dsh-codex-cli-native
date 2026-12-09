@@ -21,9 +21,9 @@ const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26', '20
 const PLUGIN_VERSION = (() => {
   try {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    return text(pkg?.version) ? pkg.version : '0.2.3';
+    return text(pkg?.version) ? pkg.version : '0.2.4';
   } catch {
-    return '0.2.3';
+    return '0.2.4';
   }
 })();
 const DEFER_TOOL_NAME = 'defer_execute_tool';
@@ -892,6 +892,10 @@ export function createBridge({
   getTools = () => undefined,
   getAttachments = () => undefined,
   resolveAgent = () => undefined,
+  // Presentation transports a host may present in place of the registry projection (DSH reserves
+  // `run_code` for PTC). Extend this list so a renamed or additional transport cannot silently
+  // reintroduce the deadlock.
+  presentationTransportTools = ['run_code'],
   discoverBiliOrigin,
   onToolActivity,
   log,
@@ -928,13 +932,63 @@ export function createBridge({
     cachedBili = { value: null, until: 0, override: '' };
   }
 
+  // DSH reserves `run_code` as the PTC (program-to-call) presentation transport: the tools registry
+  // refuses that name outright, so it can never come back from a registry query and can only reach
+  // the bridge through the host's own model face (`route.schemas`). Resolving a PTC surface from the
+  // registry would publish every direct tool while hiding the one the model is allowed to call,
+  // which deadlocks every turn (`only \`run_code\` is callable directly`). A face carrying transport
+  // names is therefore published verbatim; the registry cannot describe it.
+  const PRESENTATION_TRANSPORT_TOOL_NAMES = new Set(
+    (Array.isArray(presentationTransportTools) ? presentationTransportTools : [])
+      .filter(name => typeof name === 'string' && name),
+  );
+
+  // `buildToolEntries` derives every advertised name from the flat `name` field, so the transport
+  // test reads the same field; accepting a nested `function` shape the bridge never publishes would
+  // only hide the two name sources diverging.
+  function toolSchemaName(schema) {
+    if (!schema || typeof schema !== 'object') return '';
+    return typeof schema.name === 'string' ? schema.name : '';
+  }
+
+  function authorizedToolNames(schemas) {
+    const names = new Set();
+    if (!Array.isArray(schemas)) return names;
+    for (const schema of schemas) {
+      const name = toolSchemaName(schema);
+      if (text(name)) names.add(name);
+    }
+    return names;
+  }
+
+  // Only a step-scoped face carries a toolSet gate, so there the host's bind-time model face is the
+  // authority and the live registry list may only narrow it: a shared name means both describe the
+  // same gated surface, so the live list (which reflects gated revocations) is kept. Once this bind
+  // has narrowed, a live list that lost every authorized name publishes nothing instead of falling
+  // back, because that fallback would hand the model tools the face had already hidden. Only a
+  // route that was disjoint from the very first observation (a stale bind) keeps the live list.
+  function narrowToAuthorizedFace(live, authorizedNames, route) {
+    if (authorizedNames.size === 0) return live;
+    const kept = live.filter(schema => authorizedNames.has(toolSchemaName(schema)));
+    if (kept.length > 0) {
+      route.authorizedNarrowed = true;
+      return kept;
+    }
+    return route.authorizedNarrowed ? [] : live;
+  }
+
   function resolveLiveSchemas(route) {
     const toolsSvc = getTools?.();
     const agent = route.step?.agent ?? (route.sessionId ? resolveAgent?.(route.sessionId) : undefined);
+    const authorized = Array.isArray(route.schemas) ? route.schemas : [];
+    const authorizedNames = authorizedToolNames(authorized);
+    for (const name of authorizedNames) {
+      if (PRESENTATION_TRANSPORT_TOOL_NAMES.has(name)) return authorized;
+    }
     if (route.step?.toolSet && toolsSvc && typeof toolsSvc.schemas === 'function') {
       try {
         const scoped = toolsSvc.schemas(agent, route.step.toolSet);
-        if (Array.isArray(scoped)) return scoped;
+        if (Array.isArray(scoped)) return narrowToAuthorizedFace(scoped, authorizedNames, route);
       } catch {
         // Fall back to step/options schemas.
       }
@@ -946,14 +1000,17 @@ export function createBridge({
       try {
         const live = toolsSvc.schemas(agent);
         // An authoritative empty list means every tool was revoked; it must win over stale
-        // bind-time schemas. Only an exception or a non-array keeps the fallback.
+        // bind-time schemas. Only an exception or a non-array keeps the fallback. No toolSet is
+        // active here, so the live list is also the only way tools loaded mid-turn (plugin hot
+        // update, lazy SDK load) become visible; filtering it against the bind-time face would
+        // break name-based hot resolution.
         if (Array.isArray(live)) return live;
       } catch {
         // Fall back to bind-time schemas.
       }
     }
-    if (Array.isArray(route.schemas) && route.schemas.length > 0) {
-      return route.schemas;
+    if (authorized.length > 0) {
+      return authorized;
     }
     return [];
   }
@@ -1610,6 +1667,9 @@ export function createBridge({
     if (patch.imageDetail !== undefined) route.imageDetail = patch.imageDetail || 'auto';
     if (patch.schemas !== undefined) route.schemas = Array.isArray(patch.schemas) ? patch.schemas : [];
     if (patch.step !== undefined) route.step = patch.step;
+    // A fresh face/step bind starts a new narrowing window: the stale-bind fallback applies only
+    // when this bind never matched the authorized face at all.
+    if (patch.schemas !== undefined || patch.step !== undefined) route.authorizedNarrowed = false;
     // Metadata-only updates (model/contextWindow) must not rebuild and re-hash every tool schema.
     // Schema/step binds can carry in-place mutations, so they force a rebuild and let the digest
     // decide whether a list_changed push is actually warranted. useBili, sessionId, upstreamBaseUrl
