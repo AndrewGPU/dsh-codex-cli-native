@@ -2,10 +2,14 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { codedError, connectCodex } from './rpc.js';
+import { ensureDirectToolCatalog } from './model-catalog.js';
 
 const APP_CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
+// `code_mode_host` is enabled by default and registers a built-in MCP server named
+// "codex" (tool `exec`), which DSH must never accept; code execution goes through the
+// dsh_tools bridge instead.
 const DISABLE_FEATURES = [
-  'apps', 'plugins', 'plugin_sharing', 'remote_plugin', 'shell_tool', 'unified_exec', 'code_mode', 'hooks',
+  'apps', 'plugins', 'plugin_sharing', 'remote_plugin', 'shell_tool', 'unified_exec', 'code_mode', 'code_mode_host', 'hooks',
   'tool_suggest', 'skill_search',
   'browser_use', 'browser_use_external', 'browser_use_full_cdp_access', 'in_app_browser',
   'computer_use', 'image_generation', 'view_image',
@@ -17,6 +21,9 @@ const DISABLE_TOOLS = [
   'tools.experimental_request_user_input.enabled=false',
   'tools.update_plan.enabled=false',
 ];
+// `codex debug models` prints the built-in catalog as one JSON object; bound how much
+// stdout is buffered so a misbehaving CLI cannot grow memory during launch.
+const PROBE_OUTPUT_LIMIT = 8 * 1024 * 1024;
 const NATIVE_ENV = /^(HOME|USER|LOGNAME|PATH|SHELL|LANG|LC_\w+|TMPDIR|TEMP|TMP|SYSTEMROOT|WINDIR|USERPROFILE|APPDATA|LOCALAPPDATA|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS)$/i;
 
 export function nativeEnvironment(codexHome, ambient = process.env) {
@@ -420,7 +427,6 @@ export function createOpen(subprocess, config, lifetime) {
     if (!home?.isDirectory()) {
       throw codedError('Codex 登录/配置目录不存在或不可用。请检查 codexHome 路径后再试。', 'CODEX_CONFIG_INVALID');
     }
-    let cwd = await mkdtemp(join(tmpdir(), 'dsh-codex-cli-'));
     const { outputVerbosity, idleTimeoutMs } = readPreferences();
     // MCP tool calls must be able to run as long as the turn heartbeat allows, otherwise a
     // legitimately long tool is killed at 600 s even when idleTimeoutSec is larger. The
@@ -430,6 +436,56 @@ export function createOpen(subprocess, config, lifetime) {
     const biliRelayUrl = typeof options?.biliRelayUrl === 'string' && options.biliRelayUrl ? options.biliRelayUrl : '';
     const upstream = options?.upstream ?? null;
     const disableMcpServers = Array.isArray(options?.disableMcpServers) ? options.disableMcpServers : [];
+    // Codex marks most models `code_mode_only`, which routes every tool call through the
+    // code-mode host that DSH deliberately disables; MCP tools then fail closed with
+    // "code-mode host is disabled". A catalog with the direct tool surface keeps the host
+    // disabled while letting Codex expose dsh_tools directly.
+    let catalogPath = null;
+    if (mcpBridgeUrl) {
+      const runDebugModels = (probeSignal, extraArgs) => new Promise((resolve, reject) => {
+        try {
+          // The probe runs before the scratch cwd exists (a long probe must not leak one on
+          // abort), and its stdout carries the built-in catalog when Codex cannot refresh
+          // the on-disk cache.
+          const handle = subprocess.spawn({
+            argv: [path, 'debug', 'models', ...extraArgs],
+            cwd: tmpdir(),
+            env: nativeEnvironment(codexHome),
+            signal: probeSignal,
+            graceMs: 500,
+            stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+          });
+          let output = '';
+          handle.stdout?.on?.('data', chunk => {
+            if (output.length >= PROBE_OUTPUT_LIMIT) return;
+            output += String(chunk);
+          });
+          handle.stderr?.on?.('data', () => {});
+          handle.done.then(() => {
+            let parsed = null;
+            try { parsed = output ? JSON.parse(output) : null; } catch { parsed = null; }
+            resolve(Array.isArray(parsed?.models) ? parsed : null);
+          }, reject);
+        } catch (error) {
+          reject(error);
+        }
+      });
+      const probeCatalog = async probeSignal => {
+        const refreshed = await runDebugModels(probeSignal, []);
+        if (refreshed?.models?.length) return refreshed;
+        probeSignal?.throwIfAborted?.();
+        // A provider whose catalog refresh failed leaves Codex with an empty model list even
+        // though built-in models still run; the bundled catalog keeps their direct surface.
+        return (await runDebugModels(probeSignal, ['--bundled'])) ?? refreshed;
+      };
+      try {
+        catalogPath = (await ensureDirectToolCatalog({ codexHome, signal, probe: probeCatalog }))?.path ?? null;
+      } catch (error) {
+        signal.throwIfAborted();
+        catalogPath = null; // Never block startup on optional model metadata.
+      }
+    }
+    let cwd = await mkdtemp(join(tmpdir(), 'dsh-codex-cli-'));
     const buildArgs = (disableNames) => [path, 'app-server', '--listen', 'stdio://',
       '-c', 'web_search="disabled"',
       '-c', 'analytics.enabled=false',
@@ -446,6 +502,7 @@ export function createOpen(subprocess, config, lifetime) {
       ...(outputVerbosity !== 'default' ? ['-c', `model_verbosity="${outputVerbosity}"`] : []),
       ...DISABLE_FEATURES.flatMap(feature => ['-c', `features.${feature}=false`]),
       ...DISABLE_TOOLS.flatMap(setting => ['-c', setting]),
+      ...(catalogPath ? ['-c', `model_catalog_json=${JSON.stringify(catalogPath)}`] : []),
       ...disableNames
         .filter(name => typeof name === 'string' && name && (!mcpBridgeUrl || name !== 'dsh_tools'))
         .flatMap(name => ['-c', `mcp_servers.${tomlKeySegment(name)}.enabled=false`]),
