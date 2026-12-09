@@ -40,6 +40,9 @@ const BILI_PROXY_OWNED_TOOL_NAMES = new Set([
   'acp_status',
   'acp_cache',
 ]);
+// launch.js registers this bridge as the `dsh_tools` MCP server, so Codex's cached wire name for
+// any bridge tool is exactly this fixed prefix plus the route alias the bridge assigned.
+const CODEX_DSH_TOOL_WIRE_PREFIX = 'mcp__dsh_tools__';
 const MAX_SCHEMA_DEPTH = 32;
 const SCHEMA_MAP_KEYS = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
 const LITERAL_SCHEMA_KEYS = new Set(['enum', 'const', 'default']); // 'examples' is metadata, see sanitizeSchemaNode
@@ -780,6 +783,62 @@ function applyRelayServiceTier(buffer, req, suffix, serviceTier) {
   return buffer;
 }
 
+// Codex can keep the pre-failure DSH ACP tool definitions cached across a Bili outage: while the
+// proxy was unreachable this bridge exposed compress/decompress/search_context/acp_status/acp_cache
+// again, so Codex may still echo those exact wire names in its next /responses request even after
+// refreshRouteTools has hidden them again. Bili's mergeOwnedTools (0.1.219) dedupes only exact
+// names, so forwarding them would make the recovery packet carry both the namespaced DSH copy and
+// Bili's own compression tools, and the model could pick a name that no longer executes. This drops
+// only this bridge's own registered ACP wire definitions from the body sent to Bili; every other
+// tool, every other request shape, and the direct-fallback body stay byte-identical.
+function stripCachedBiliOwnedToolDefs(buffer, req, suffix, route) {
+  if (req.method !== 'POST' || !buffer || buffer.length === 0) return buffer;
+  // Only requests that will actually carry the proxy-lane header are rewritten: without a
+  // conversation session there is no lane, so the DSH surface must stay exactly as Codex sent it.
+  if (!asciiHeader(route?.sessionId)) return buffer;
+  const contentEncoding = req.headers['content-encoding'];
+  if (contentEncoding !== undefined && String(contentEncoding).trim().toLowerCase() !== 'identity') return buffer;
+  const contentType = req.headers['content-type'];
+  if (contentType !== undefined && !String(contentType).toLowerCase().includes('json')) return buffer;
+  const reqPath = suffix.split('?')[0];
+  if (!/(?:^|\/)responses$/.test(reqPath)) return buffer;
+  const byName = route?.toolAliasState?.byName;
+  if (!(byName instanceof Map)) return buffer;
+  const ownedWireNames = new Set();
+  for (const dshName of BILI_PROXY_OWNED_TOOL_NAMES) {
+    const alias = byName.get(dshName);
+    // Exact registered alias only: a prefix-wide match could swallow an unrelated tool that
+    // merely shares the stem, and an unregistered tool was never cached from this bridge.
+    if (text(alias)) ownedWireNames.add(`${CODEX_DSH_TOOL_WIRE_PREFIX}${alias}`);
+  }
+  if (!ownedWireNames.size) return buffer;
+  let parsed;
+  try {
+    parsed = JSON.parse(buffer.toString('utf8'));
+  } catch {
+    return buffer;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.tools)) return buffer;
+  const keptTools = parsed.tools.filter(tool => !(
+    tool && typeof tool.name === 'string' && ownedWireNames.has(tool.name)
+  ));
+  let changed = false;
+  if (keptTools.length !== parsed.tools.length) {
+    parsed.tools = keptTools;
+    changed = true;
+  }
+  // A forced tool_choice naming a stripped definition would be rejected upstream as an unknown
+  // tool; dropping it restores the API default (auto) without inventing a replacement.
+  const forcedName = parsed.tool_choice && typeof parsed.tool_choice === 'object'
+    ? parsed.tool_choice.name
+    : null;
+  if (typeof forcedName === 'string' && ownedWireNames.has(forcedName)) {
+    delete parsed.tool_choice;
+    changed = true;
+  }
+  return changed ? Buffer.from(JSON.stringify(parsed), 'utf8') : buffer;
+}
+
 function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
   return new Promise((resolve, reject) => {
     const url = new URL(targetUrl);
@@ -902,9 +961,18 @@ export function createBridge({
   function biliProxyLaneActive(route) {
     if (!route.useBili) return false;
     if (!asciiHeader(route.sessionId)) return false;
-    // No reachable proxy means the relay degrades to direct upstream; the proxy-owned tools must
-    // stay on the bridge surface so a host tool such as search_context keeps working.
-    return Boolean(resolveBiliOrigin(route.biliOriginOverride));
+    // MCP-only routes (no upstream base URL) have no physical relay: the Bili proxy lane can never
+    // serve them, so a merely discovered origin must not claim the compression surface. Otherwise
+    // the bridge would hide working DSH ACP tools that Bili never gets a chance to replace.
+    if (!text(route.upstreamBaseUrl)) return false;
+    const origin = resolveBiliOrigin(route.biliOriginOverride);
+    if (!origin) return false;
+    // A relay attempt that actually failed at the network layer marks that exact origin
+    // unreachable. While it stays unreachable the proxy-owned tools stay on the bridge surface so
+    // a host tool such as search_context keeps working; the state is cleared only by a relay that
+    // really reaches the same origin again (or by discovery returning a different origin, which
+    // below compares unequal and counts as a fresh lane candidate).
+    return route.biliUnreachableOrigin !== origin;
   }
 
   function filterBiliProxyOwnedSchemas(schemas) {
@@ -1318,24 +1386,45 @@ export function createBridge({
       let usedBili = false;
       if (biliOrigin) {
         const biliUrl = `${biliOrigin.replace(/\/+$/, '')}/bili/${directUrl}`;
-        const headers = copyForwardHeaders(relayHeaders, buildBiliExtraHeaders());
+        // Strip cached proxy-owned definitions on the Bili hop only; the direct fallback below
+        // keeps relayBody untouched so a degraded proxy never rewrites what upstream receives.
+        const biliBody = stripCachedBiliOwnedToolDefs(relayBody, req, suffix, route);
+        // A body rewrite invalidates any forwarded digest/MD5 of the original bytes.
+        const biliForwardHeaders = biliBody === relayBody
+          ? relayHeaders
+          : Object.fromEntries(Object.entries(relayHeaders).filter(([k]) => !BODY_DIGEST_HEADERS.has(k.toLowerCase())));
+        const headers = copyForwardHeaders(biliForwardHeaders, buildBiliExtraHeaders());
         try {
           upstreamRes = await forwardHttpRequest({
             targetUrl: biliUrl,
             method: req.method || 'POST',
             headers,
-            body: relayBody,
+            body: biliBody,
             signal: abortController.signal,
           });
           usedBili = true;
           stats.biliRequests++;
           stats.lastBiliStatus = upstreamRes.statusCode ?? null;
+          // A proxy that answered is live again: hand the compression surface back to Bili and let
+          // the existing list_changed path ask Codex to re-list. Only the observed network
+          // transition refreshes, so ordinary relayed requests stay on the cheap path.
+          if (route.biliUnreachableOrigin !== null) {
+            route.biliUnreachableOrigin = null;
+            refreshRouteTools(route, { pushIfChanged: true });
+          }
         } catch (err) {
           if (abortController.signal.aborted || !BILI_UNREACHABLE_CODES.has(err?.code)) throw err;
           // bili-proxy unreachable (restarting or stopped): degrade cleanly to direct upstream.
           invalidateBiliCache();
           stats.biliFallbacks++;
           log?.(`bili-relay fallback to direct upstream: ${err?.message || err}`);
+          // Restore the DSH ACP tools as soon as the proxy is known unreachable, and announce the
+          // surface change once per real transition. The proxy header stays on every later Bili
+          // attempt (buildBiliExtraHeaders), so the next request doubles as the recovery probe.
+          if (route.biliUnreachableOrigin !== biliOrigin) {
+            route.biliUnreachableOrigin = biliOrigin;
+            refreshRouteTools(route, { pushIfChanged: true });
+          }
         }
       }
       if (!upstreamRes) {
@@ -1480,6 +1569,10 @@ export function createBridge({
       // Route-lifetime alias ownership; dropped with the route, never global or persisted.
       toolAliasState: { byName: new Map(), used: new Set() },
       toolsDigest: null,
+      // Bili origin whose relay attempt last failed at the network layer (ECONNREFUSED & friends).
+      // Route-lifetime only: a later relay success clears it, and a metadata-only re-bind keeps it,
+      // so re-binding the same session/useBili value can never resurrect a dead proxy lane.
+      biliUnreachableOrigin: null,
       step: null,
       sseClients: new Set(),
       inFlightCalls: new Map(),
@@ -1495,6 +1588,14 @@ export function createBridge({
   function bindRoute(token, patch = {}) {
     const route = routes.get(token);
     if (!route) return false;
+    // Tool ownership also depends on whether a physical relay exists and which Bili origin owns it,
+    // so only an actual value change forces a rebuild. Re-binding the same values (as happens on
+    // ordinary metadata updates) stays on the cheap digest path and cannot clear or mask the
+    // route-lifetime unreachable-origin evidence.
+    const upstreamChanged = patch.upstreamBaseUrl !== undefined
+      && route.upstreamBaseUrl !== patch.upstreamBaseUrl;
+    const biliOriginChanged = patch.biliOriginOverride !== undefined
+      && route.biliOriginOverride !== (patch.biliOriginOverride || '');
     if (patch.upstreamBaseUrl !== undefined) route.upstreamBaseUrl = patch.upstreamBaseUrl;
     if (patch.useBili !== undefined) route.useBili = Boolean(patch.useBili);
     if (patch.biliOriginOverride !== undefined) route.biliOriginOverride = patch.biliOriginOverride || '';
@@ -1511,11 +1612,13 @@ export function createBridge({
     if (patch.step !== undefined) route.step = patch.step;
     // Metadata-only updates (model/contextWindow) must not rebuild and re-hash every tool schema.
     // Schema/step binds can carry in-place mutations, so they force a rebuild and let the digest
-    // decide whether a list_changed push is actually warranted. useBili and sessionId change which
-    // tools this route may expose at all (the Bili proxy owns the compression tools once its lane
-    // is live), so they force too.
+    // decide whether a list_changed push is actually warranted. useBili, sessionId, upstreamBaseUrl
+    // and biliOriginOverride change which tools this route may expose at all (the Bili proxy owns
+    // the compression tools once its lane is live), so they force too — but only when their value
+    // really changes, so same-value re-binds keep the hot path and the unreachable evidence intact.
     const toolsChangedInput = patch.schemas !== undefined || patch.step !== undefined
-      || patch.useBili !== undefined || patch.sessionId !== undefined;
+      || patch.useBili !== undefined || patch.sessionId !== undefined
+      || upstreamChanged || biliOriginChanged;
     if (toolsChangedInput || route.toolsDigest === null) {
       refreshRouteTools(route, { pushIfChanged: true, force: toolsChangedInput });
     }

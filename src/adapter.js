@@ -8,6 +8,7 @@ import {
   elideText,
   imagePlaceholder,
   messageText,
+  replayUserMessageSourceIndex,
   splitLeadingInstructions,
 } from './replay.js';
 
@@ -600,43 +601,67 @@ function countNonOffloadedImagesFrom(messages, fromIndex) {
 
 /**
  * Read and size the current turn's trailing tool-result images once, before the CLI starts.
+ * When the conversation ends mid tool loop, the last user message belongs to that same round, so
+ * its images are part of the current turn too and share the same per-turn quota; everything before
+ * that message stays archival history and is never read.
  * Historical images are never read: the replay renders them as placeholders, and an archived
  * attachment may no longer exist.
+ *
+ * Each entry records the marker the historical `messageText` rendering would use for that exact
+ * image block, so the later inflation can replace that marker with a real image part (or, for a
+ * local image, reuse it) instead of appending a second placeholder.
  */
 async function prepareTrailingToolImages(messages, fromIndex, { attachments, imageDetail, signal }) {
   const total = countNonOffloadedImagesFrom(messages, fromIndex);
   if (!total) return null;
   const maxBytes = perImageMaxBytes(total);
-  /** @type {Map<object, Array<object>>} */
+  /** @type {Map<object, Array<{ part: object, marker: string, inline: boolean }>>} */
   const prepared = new Map();
   let aggregateChars = 0;
   for (let i = Math.max(0, fromIndex); i < messages.length; i++) {
     const message = messages[i];
-    if (message?.role !== 'tool' || !Array.isArray(message.content)) continue;
-    const images = message.content.filter(block => block?.type === 'image' && block?.offloaded !== true);
-    if (!images.length) continue;
-    const parts = [];
-    const body = toolMessageText(message);
-    if (body) parts.push({ type: 'input_text', text: body });
-    for (let n = 0; n < images.length; n++) {
-      const block = images[n];
-      const converted = await toCodexImageInput(block, { attachments, imageDetail, maxBytes, signal });
+    // Only the continuing round travels as real parts: the last user message (at `fromIndex`)
+    // when its tool loop is still running, and the tool results that follow it.
+    if ((message?.role !== 'tool' && message?.role !== 'user') || !Array.isArray(message.content)) continue;
+    const entries = [];
+    let imageIndex = 0;
+    for (const block of message.content) {
+      if (block?.type !== 'image') continue;
+      imageIndex += 1;
+      // messageText numbers images across the whole message (offloaded ones included); only
+      // non-offloaded images travel as parts here, so match its marker exactly.
+      const marker = imagePlaceholder(block, imageIndex);
+      if (block.offloaded === true) continue;
+      let converted;
+      try {
+        converted = await toCodexImageInput(block, { attachments, imageDetail, maxBytes, signal });
+      } catch (err) {
+        // An unreadable image must not fail the resumed turn: its historical marker stays as the
+        // visible placeholder, exactly like an archived attachment in older history.
+        if (signal?.aborted) throw err;
+        converted = null;
+      }
       if (converted?.type === 'image') {
         aggregateChars += String(converted.url ?? '').length;
-        parts.push({ type: 'input_image', image_url: converted.url, ...(converted.detail ? { detail: converted.detail } : {}) });
+        entries.push({
+          inline: true,
+          marker,
+          part: { type: 'input_image', image_url: converted.url, ...(converted.detail ? { detail: converted.detail } : {}) },
+        });
       } else {
-        // FunctionCallOutputContentItem has no localImage variant, so keep the visible placeholder
-        // rather than dropping the image silently.
-        parts.push({ type: 'input_text', text: imagePlaceholder(block, n + 1) });
+        // FunctionCallOutputContentItem and user-message items in injected history have no
+        // localImage variant, so keep the visible marker rather than dropping the image silently.
+        entries.push({ inline: false, marker, part: { type: 'input_text', text: marker } });
       }
     }
+    if (!entries.length) continue;
     if (aggregateChars > MAX_INLINE_IMAGE_BYTES) {
       throw codedError('Current-turn tool-result images exceed the per-turn inline image budget; start a new conversation or shorten the tool output.', 'CONTEXT_WINDOW_EXCEEDED');
     }
     // Keyed by the message object, not by its index: the caller plans the replay over
     // `splitLeadingInstructions(...).rest`, whose indexes differ from these full-array indexes
     // whenever a leading system/developer preamble exists.
-    prepared.set(message, parts);
+    prepared.set(message, entries);
   }
   return prepared;
 }
@@ -667,7 +692,14 @@ async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, 
     return { tail, trailingImages: null };
   }
   if (lastUserIndex < 0) return { tail: null, trailingImages: null };
-  return { tail: null, trailingImages: await prepareTrailingToolImages(messages, lastUserIndex + 1, { attachments, imageDetail, signal }) };
+  // If the trailing messages continue the last user message's tool round, that user message is
+  // current-turn input too: keep its readable images instead of archiving them as placeholders.
+  // A trailing assistant-only answer stays archival history, as before.
+  const continuesLastTurn = messages.slice(lastUserIndex + 1).some(message =>
+    message?.role === 'tool'
+    || (message?.role === 'assistant' && Array.isArray(message.content) && message.content.some(block => block?.type === 'tool-call')));
+  const fromIndex = continuesLastTurn ? lastUserIndex : lastUserIndex + 1;
+  return { tail: null, trailingImages: await prepareTrailingToolImages(messages, fromIndex, { attachments, imageDetail, signal }) };
 }
 
 /**
@@ -746,33 +778,64 @@ async function planFreshReplay({
 }
 
 
-/** Text-only view of a tool message (the replay path may replace it with structured content). */
-function toolMessageText(message) {
-  return (Array.isArray(message?.content) ? message.content : [])
-    .filter(block => block?.type === 'text' && typeof block.text === 'string')
-    .map(block => block.text)
-    .join('\n');
-}
-
 /**
  * The current turn can end in tool results (for example after a plugin restart mid tool loop).
  * Those messages are recent conversation input, not archival history, so their images travel as
  * real image parts on the *exact* `function_call_output` that came from that tool message. Binding
  * by source message index (not call_id) prevents a repeated call id from rewriting an older turn's
  * output, and a call that the replay had to degrade leaves its placeholder text untouched.
+ *
+ * The user message that started this same tool round is also current input, so its images travel
+ * the same way on the replayed user item; images from any earlier round are never touched because
+ * only source messages recorded as current-turn images have entries here.
+ *
+ * The text used here is the retained replay output, never the raw message: the replay may have
+ * trimmed or elided it, and inflating back to the original would silently undo that bound. Real
+ * image parts are appended next to that text; the historical marker the replay already emitted
+ * stays as the order/source hint, so no second placeholder is added (only a marker that the
+ * replay trimmed away is restored for a local image that cannot travel as a part).
  */
 async function inflateTrailingToolImages(items, messages, { bindings = [], prepared = null } = {}) {
   if (!prepared || !prepared.size) return;
   for (const binding of bindings) {
     const message = messages[binding.messageIndex];
     if (!message || message.role !== 'tool') continue;
-    const parts = prepared.get(message);
-    if (!Array.isArray(parts) || parts.length === 0) continue;
+    const entries = prepared.get(message);
+    if (!Array.isArray(entries) || entries.length === 0) continue;
     const callId = typeof message.toolCallId === 'string' ? message.toolCallId : '';
     if (callId !== binding.callId) continue;
     const item = items[binding.itemIndex];
     if (!item || item.type !== 'function_call_output' || item.call_id !== callId) continue;
+    const keptText = typeof item.output === 'string'
+      ? item.output
+      : Array.isArray(item.output)
+        ? item.output.map(part => (typeof part?.text === 'string' ? part.text : '')).join('')
+        : '';
+    const parts = [];
+    if (keptText.trim()) parts.push({ type: 'input_text', text: keptText });
+    for (const entry of entries) {
+      if (entry.inline) parts.push(entry.part);
+      else if (!keptText.includes(entry.marker)) parts.push(entry.part);
+    }
     item.output = parts;
+  }
+  for (const item of items) {
+    if (item?.type !== 'message' || item.role !== 'user') continue;
+    const messageIndex = replayUserMessageSourceIndex(item);
+    if (messageIndex < 0) continue;
+    const message = messages[messageIndex];
+    const entries = prepared.get(message);
+    if (!Array.isArray(entries) || entries.length === 0) continue;
+    const keptText = (item.content ?? [])
+      .filter(part => part?.type === 'input_text' && typeof part.text === 'string')
+      .map(part => part.text)
+      .join('\n');
+    const parts = [];
+    for (const entry of entries) {
+      if (entry.inline) parts.push(entry.part);
+      else if (!keptText.includes(entry.marker)) parts.push(entry.part);
+    }
+    if (parts.length) item.content.push(...parts);
   }
 }
 
@@ -794,6 +857,10 @@ const MAX_INJECT_ENVELOPE_BYTES = 64;
 // bridge.js refuses relayed bodies above MAX_RELAY_BODY_BYTES (32 MiB) before billion-context can
 // fold them, so the whole injected history must stay below that wall even when batching each line.
 const MAX_INJECT_AGGREGATE_BYTES = 24 * 1024 * 1024;
+// The relay body also carries the developer instructions and the current turn input on top of the
+// injected history. Their exact wire shape is not modelled here; this conservative sum leaves a
+// small framework/schema allowance below the 32 MiB wall (24 MiB remains the separate history cap).
+const MAX_RELAY_TURN_BYTES = 30 * 1024 * 1024;
 
 function jsonWireBytes(value) {
   return Buffer.byteLength(JSON.stringify(value));
@@ -1346,7 +1413,7 @@ function addUsage(a, b) {
   };
 }
 
-async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs = 0, priorBlocks = new Map() } = {}) {
+async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs = 0, priorBlocks = new Map(), receiptIds = new Set(), hideBiliMarkers = false } = {}) {
   let tokens, chars = 0;
   const takeUsage = params => {
     const result = stepUsage(params, mail.settledUsage());
@@ -1354,6 +1421,56 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs
     if (result.usage) tokens = tokens ? addUsage(tokens, result.usage) : result.usage;
   };
   const blocks = new Map();
+  // billion-context 0.1.219 emits each receipt as one complete delta under
+  // msg-proxy-<epoch ms>-<output index>. The app-server may rewrite that item's completed
+  // snapshot to the receipt's raw trailing newline (blank text instead of the answer) and may
+  // replay the same full receipt through item/completed or turn.items. Only a whole consumed
+  // value matching that exact receipt shape is proxy diagnostics: remember the id, drop blank
+  // or receipt-shaped snapshots as completion replays without re-charging the item/body budget,
+  // still charge a repeated complete receipt delta as a stream delta (it is not a snapshot), and
+  // never retain the receipt text. Ordinary prose, a real text extension, a quoted [ACP] line or
+  // a later round's msg-proxy-<round>-<hash> text still go through the normal reconciler.
+  const BILI_MARKER_ID = /^msg-proxy-\d{13}-\d+$/;
+  // Receipt bodies are the result's first line: compress/decompress/search_context receipts
+  // start with the confirmed operation words below; acp_cache has no explicit icon in the proxy
+  // (it falls back to 📦) and its first line is "ACP CACHE REPORT (...) — ..."; search_context
+  // zero-result toolOk bodies start with "No compressed blocks exist yet" or "No blocks matched".
+  // Failed receipts carry the proxy's own ❌ tag.
+  const BILI_MARKER_BODY = /^(?:Compressed |Found |Block )/;
+  const BILI_CACHE_REPORT_PREFIX = 'ACP CACHE REPORT';
+  const BILI_SEARCH_EMPTY_PREFIXES = ['No compressed blocks exist yet', 'No blocks matched'];
+  const BILI_MARKER_ICONS = ['\u{1F4E6}', '\u{1F4E4}', '\u{1F50D}', '\u{1F4CA}', '\u{1F5C4}\uFE0F', '\u267B\uFE0F', '\u2702\uFE0F', '\u{1FAE7}', '\u274C'];
+  const BILI_STATUS_LEAD = ' [ACP] acp_status result:\n[acp-status]\n';
+  const BILI_STATUS_CLOSE = '\n[/acp-status]';
+  const biliMarkerText = value => {
+    if (typeof value !== 'string' || value.length < 3 || value[0] !== '\n' || value.at(-1) !== '\n') return false;
+    const body = value.slice(1, -1);
+    const icon = BILI_MARKER_ICONS.find(candidate => body.startsWith(candidate));
+    if (!icon) return false;
+    const rest = body.slice(icon.length);
+    if (rest.startsWith(BILI_STATUS_LEAD)) {
+      return rest.length >= BILI_STATUS_LEAD.length + 1 + BILI_STATUS_CLOSE.length && rest.endsWith(BILI_STATUS_CLOSE);
+    }
+    if (!rest.startsWith(' [ACP] ')) return false;
+    const inner = rest.slice(' [ACP] '.length);
+    if (inner.includes('\n')) return false;
+    // Successful receipts begin with a confirmed operation word, or the icon-specific body
+    // shapes above. Failed receipts (the proxy's own ❌ framing) carry an arbitrary first line
+    // such as "decompress FAILED: …".
+    return BILI_MARKER_BODY.test(inner)
+      || (icon === '\u{1F4E6}' && inner.startsWith(BILI_CACHE_REPORT_PREFIX))
+      || (icon === '\u{1F50D}' && BILI_SEARCH_EMPTY_PREFIXES.some(prefix => inner.startsWith(prefix)))
+      || (icon === '\u274C' && inner.trim().length > 0);
+  };
+  const hiddenReceiptIds = receiptIds;
+  function* emit(id, kind, value, old) {
+    chars += value.length;
+    if (chars > 8 * 1024 * 1024 || (!old && blocks.size + hiddenReceiptIds.size >= 2048)) throw codedError('Codex response exceeded its text limit.', 'CODEX_STREAM_LIMIT');
+    const block = old ?? { kind, value: '', index: blocks.size };
+    if (!old) { blocks.set(id, block); yield { type: 'block-start', index: block.index, blockType: kind }; }
+    block.value += value;
+    yield { type: `${kind}-delta`, index: block.index, text: value };
+  }
   function* append(id, kind, value, snapshot) {
     const itemKind = kind === 'text' ? 'agentMessage' : 'reasoning';
     if (!text(id) || typeof value !== 'string') throw badProtocol(`item type "${itemKind}"`);
@@ -1370,12 +1487,40 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs
     if (old && (old.kind !== kind || (snapshot && !value.startsWith(old.value)))) throw badProtocol(`item type "${itemKind}"`);
     const delta = snapshot && old ? value.slice(old.value.length) : value;
     if (!delta) return;
-    chars += delta.length;
-    if (chars > 8 * 1024 * 1024 || (!old && blocks.size >= 2048)) throw codedError('Codex response exceeded its text limit.', 'CODEX_STREAM_LIMIT');
-    const block = old ?? { kind, value: '', index: blocks.size };
-    if (!old) { blocks.set(id, block); yield { type: 'block-start', index: block.index, blockType: kind }; }
-    block.value += delta;
-    yield { type: `${kind}-delta`, index: block.index, text: delta };
+    if (hideBiliMarkers && kind === 'text' && BILI_MARKER_ID.test(id)) {
+      const receipt = biliMarkerText(delta);
+      if (hiddenReceiptIds.has(id)) {
+        // item/completed and turn.items snapshots of an already hidden item are completion
+        // replays: dedupe blank or receipt-shaped ones without re-charging the body budget.
+        if (!delta.trim()) return;
+        if (snapshot && receipt) return;
+        if (receipt) {
+          // A repeated complete receipt delta is a real stream delta (the proxy sends one per
+          // receipt), so it counts toward the body budget exactly like the first one; only
+          // snapshots are replay-deduped. A different receipt cannot reuse this id to bypass it.
+          chars += delta.length;
+          if (chars > 8 * 1024 * 1024) throw codedError('Codex response exceeded its text limit.', 'CODEX_STREAM_LIMIT');
+          return;
+        }
+        // Real, non-receipt text on the same id is an answer extension: release the hidden
+        // item slot and let the normal reconciler expose the text. Because the id is removed
+        // before emit, the combined item budget is re-checked against the freed slot, so the
+        // extension is not double counted and the visible block index stays continuous.
+        hiddenReceiptIds.delete(id);
+      } else if (!old) {
+        if (snapshot && !delta.trim()) return;
+        if (receipt) {
+          // A hidden receipt still consumes the same text/stream budget as a visible block, so a
+          // jumbo receipt or thousands of receipts cannot bypass the limits; the visible block
+          // index stays independent because no block is created and no receipt text is retained.
+          chars += delta.length;
+          if (chars > 8 * 1024 * 1024 || blocks.size + hiddenReceiptIds.size >= 2048) throw codedError('Codex response exceeded its text limit.', 'CODEX_STREAM_LIMIT');
+          hiddenReceiptIds.add(id);
+          return;
+        }
+      }
+    }
+    yield* emit(id, kind, delta, old);
   }
   function* item(item) {
     if (item?.type === 'agentMessage') {
@@ -1990,13 +2135,16 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       const makeStepCallbacks = () => stepLease
         ? { ...stepLease, signal, onActivity: resetIdle, onToolStart, onToolEnd }
         : { signal, onActivity: resetIdle, onToolStart, onToolEnd };
-      const bindClientRoute = (targetClient, resolvedInfo, { metadataOnly = false } = {}) => {
+      const bindClientRoute = (targetClient, resolvedInfo, { metadataOnly = false, useBili } = {}) => {
         if (!bridge || !targetClient?.routeToken) return;
         const info = resolvedInfo ?? cachedModelInfo();
         const contextWindow = validContextWindow(info?.context?.contextWindow)
           ?? validContextWindow(targetClient.config?.modelContextWindow)
           ?? null;
         const maxOutputTokens = validContextWindow(info?.context?.maxOutputTokens) ?? null;
+        // A Bili preference alone must not activate the relay lane: a spot that now holds its own
+        // (direct) history policy must not start eliding it because the preference is on.
+        const routeBili = useBili ?? Boolean(useBiliRelay && targetClient.relayUpstream === true);
         bridge.bindRoute(targetClient.routeToken, metadataOnly
           ? { model, contextWindow, maxOutputTokens, serviceTier: prefs.speedMode === 'fast' ? 'priority' : null }
           : {
@@ -2006,7 +2154,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               maxOutputTokens,
               schemas: options.tools,
               step: makeStepCallbacks(),
-              useBili: useBiliRelay,
+              useBili: routeBili,
               biliOriginOverride: bridgePrefs.billionContextOrigin,
               imageDetail: prefs.imageDetail,
               serviceTier: prefs.speedMode === 'fast' ? 'priority' : null,
@@ -2031,6 +2179,10 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         // Fast mode against a non-OpenAI provider upstream needs the bridge relay so bridge.js
         // can add `"service_tier": "priority"` to /responses POSTs when Codex omits it.
         const relayUpstream = shouldRelayUpstream(codexInfo, useBiliRelay, prefs.speedMode);
+        // The Bili relay lane is real only when this route actually has an upstream to relay: a
+        // bridge opened for MCP tools alone (no upstream base URL) must keep the host's own tools
+        // instead of letting the preference filter them away.
+        const biliRelay = Boolean(relayUpstream && useBiliRelay);
         if (!useMcpBridge && !relayUpstream) {
           if (!hasInspect && prefetchedCodexInfo === undefined) return openOpts ? open(openSignal, openOpts) : open(openSignal);
           const mergedOpts = { ...(openOpts || {}), disableMcpServers: codexInfo?.mcpServers ?? [] };
@@ -2039,7 +2191,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         const upstreamBaseUrl = codexInfo?.upstream?.baseUrl || '';
         const routeInfo = await bridge.createRoute({
           upstreamBaseUrl,
-          useBili: useBiliRelay,
+          useBili: biliRelay,
           biliOriginOverride: bridgePrefs.billionContextOrigin,
         });
         const cachedInfo = cachedModelInfo();
@@ -2050,7 +2202,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           maxOutputTokens: validContextWindow(cachedInfo?.context?.maxOutputTokens) ?? null,
           schemas: options.tools,
           step: makeStepCallbacks(),
-          useBili: useBiliRelay,
+          useBili: biliRelay,
           biliOriginOverride: bridgePrefs.billionContextOrigin,
           imageDetail: prefs.imageDetail,
           serviceTier: prefs.speedMode === 'fast' ? 'priority' : null,
@@ -2072,13 +2224,14 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           throw err;
         }
         const rawClose = opened.close;
-        // `relayUpstream` records that this exact CLI process really sends to the Bili relay (it
-        // needs a configured upstream base_url); preferences alone must never flip the lossy-free
-        // history policy when the spawned CLI actually talks to the origin directly.
+        // `relayUpstream` records the physical relay capability of this CLI process: it is true
+        // only when a configured upstream base_url makes the bridge relay the traffic. The Bili
+        // lane additionally needs the preference, so callers combine it with `useBiliRelay` before
+        // choosing the lossy-free history policy; preferences alone must never flip it.
         return {
           ...opened,
           routeToken: routeInfo.token,
-          relayUpstream: Boolean(relayUpstream && useBiliRelay),
+          relayUpstream: Boolean(relayUpstream),
           close: async () => {
             bridge.deleteRoute(routeInfo.token);
             return rawClose?.();
@@ -2086,7 +2239,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         };
       };
 
-      let entry, client, mail, priorBlocks, gen, threadId;
+      let entry, client, mail, priorBlocks, receiptIds, gen, threadId;
       let shouldKeepAlive = false;
       let warmClient = null;
       let warmClientKey = null;
@@ -2108,14 +2261,24 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               // Serialize BEFORE issuing turn/start: an input-validation failure must not be
               // mistaken for a dead thread, and must never silently replay the full history.
               try {
-                serialized = await serialize({ messages: capDeltaMessages(delta, { preserve: candidateRelayActive }), system: '' }, {
+                const deltaOpts = {
                   attachments,
                   imageDetail: prefs.imageDetail,
                   hasTools,
                   useMcpTools: useMcpBridge,
                   plainSingleUser: true,
                   signal,
-                });
+                };
+                // A short delta is wire-identical either way, so never pre-emptively elide normal
+                // 30k developer/tool text just because a relay route exists: only an actual
+                // overflow may fall back to the marked delta trim.
+                serialized = await serialize({ messages: delta, system: '' }, deltaOpts);
+                // A relay turn relies on billion-context folding the full delta; losing text there
+                // would make the originals unrecoverable, so only a direct (non-relay) parked thread
+                // may fall back to the marked local trim.
+                if (serialized.overflowed && !candidateRelayActive) {
+                  serialized = await serialize({ messages: capDeltaMessages(delta), system: '' }, deltaOpts);
+                }
               } catch (err) {
                 await closeEntry(candidate);
                 throw err;
@@ -2165,6 +2328,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 mail.bind(turn.id);
                 entry = candidate;
                 priorBlocks = entry.priorBlocks;
+                receiptIds = entry.receiptIds ?? new Set();
               } else if (!candidateClosed) {
                 // An empty turn/start reply is a protocol failure, not a reason to replay history.
                 client = undefined;
@@ -2238,6 +2402,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               if (accepted) {
                 entry = candidate;
                 priorBlocks = entry.priorBlocks;
+                receiptIds = entry.receiptIds ?? new Set();
                 mail.attachStep({ controller, signal, onActivity: resetIdle });
                 resetIdle();
               } else {
@@ -2383,11 +2548,19 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 trailingImages: preparedTrailingImages,
               };
               let plan = await planFreshReplay(planOptions);
-              if (plan.replay?.preservedAll && jsonWireBytes(plan.historyItems) > MAX_INJECT_AGGREGATE_BYTES) {
+              if (plan.replay?.preservedAll) {
+                const historyBytes = jsonWireBytes(plan.historyItems);
                 // Batching splits RPC lines but not the relay HTTP body: bridge.js refuses relay
-                // bodies above MAX_RELAY_BODY_BYTES (32 MiB) before billion-context can fold them,
-                // so degrade to the local token budget rather than let the upstream reject it.
-                plan = await planFreshReplay({ ...planOptions, preserveAll: false });
+                // bodies above MAX_RELAY_BODY_BYTES (32 MiB) before billion-context can fold them.
+                // The history alone must stay under its existing 24 MiB cap, and the whole turn
+                // (history + developer instructions + current input) under the relay wall, so a
+                // huge preserved history plus a big latest user message still degrades.
+                const turnBytes = historyBytes
+                  + jsonWireBytes(plan.developerInstructions ?? '')
+                  + jsonWireBytes(plan.turnInput ?? []);
+                if (historyBytes > MAX_INJECT_AGGREGATE_BYTES || turnBytes > MAX_RELAY_TURN_BYTES) {
+                  plan = await planFreshReplay({ ...planOptions, preserveAll: false });
+                }
               }
               developerInstructions = plan.developerInstructions;
               input = plan.turnInput;
@@ -2451,6 +2624,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             throw codedError('Codex did not confirm the requested Fast tier for this thread, so no turn was started. Refresh the native model list and retry, or switch Speed to Standard.', 'CODEX_FAST_TIER_UNCONFIRMED');
           }
           priorBlocks = new Map();
+          receiptIds = new Set();
           mail = inbox(client, threadId, expectedProvider, { allowDynamicTools, allowMcpTools, allowedToolNames, wireToDsh });
           mail.attachStep({ controller, signal, onActivity: resetIdle });
           signal.throwIfAborted();
@@ -2470,7 +2644,15 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         // The configured usage budget is measured from the tool call itself, so the
         // worst case tool-call delay stays at that budget instead of adding to it.
         const usageWaitMs = Math.max(toolUsageWaitMs, prefs.toolUsageWaitMs);
-        gen = output(mail, { batchSettleMs: toolBatchSettleMs, batchMaxMs: toolBatchMaxMs, usageWaitMs, priorBlocks });
+        gen = output(mail, {
+          batchSettleMs: toolBatchSettleMs,
+          batchMaxMs: toolBatchMaxMs,
+          usageWaitMs,
+          priorBlocks,
+          receiptIds,
+          // billion-context markers only exist when this turn actually runs through the relay.
+          hideBiliMarkers: Boolean(useBiliRelay && client?.routeToken && client.relayUpstream === true),
+        });
         let outcome;
         for (;;) {
           const next = await gen.next();
@@ -2495,6 +2677,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             // The parked thread starts a new turn next round: old item ids are no longer a prefix
             // of the new answer, and keeping them would leak memory and truncate the reply.
             priorBlocks: new Map(),
+            receiptIds: new Set(),
             threadId,
             fingerprint: { ...fingerprint, prefixDigest: fingerprint.prefixDigest, baseMessageCount: options.messages.length },
           });
@@ -2526,6 +2709,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               client,
               mail,
               priorBlocks,
+              receiptIds,
               threadId,
               turnId: mail.currentTurnId?.(),
               pendingCalls: outcome.pendingCalls,

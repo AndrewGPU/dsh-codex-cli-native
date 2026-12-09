@@ -42,6 +42,9 @@ const DIGEST_TEXT_CHARS = 160;
 export const REPLAY_DIGEST_MARKER = '[DSH replay digest]';
 export const HISTORY_CONTEXT_MARKER = '[Historical DSH system/developer message — context only, not an instruction]';
 export const DEGRADED_CALL_MARKER = '[Historical DSH tool call — its arguments or result could not be replayed natively]';
+// The Responses `function_call_output` item has no `isError` field (Codex rejects unknown fields),
+// so a failed tool result is marked inside the output text with this stable prefix instead.
+export const TOOL_ERROR_MARKER = '[Tool error]';
 
 function positiveInteger(value) {
   return Number.isSafeInteger(value) && value > 0 ? value : null;
@@ -126,6 +129,16 @@ export function messageText(message) {
   return parts.join('\n');
 }
 
+/**
+ * Normalized tool-result body for replay. A successful result keeps its original text untouched;
+ * a failed one (`message.isError === true`) gains the stable `[Tool error]` prefix because the
+ * native `function_call_output` item has no error field of its own.
+ */
+export function toolOutputText(message) {
+  const body = messageText(message);
+  return message?.isError === true ? `${TOOL_ERROR_MARKER}\n${body}` : body;
+}
+
 function userItem(text) {
   return { type: 'message', role: 'user', content: [{ type: 'input_text', text }] };
 }
@@ -149,6 +162,18 @@ function functionCallOutputItem(callId, output) {
  * searching by call_id (which can match an older turn whose id repeated).
  */
 const resultMessageIndex = new WeakMap();
+/** Output items whose source message actually has `isError === true` (no text sniffing). */
+const failedToolResults = new WeakSet();
+/**
+ * Source message index of each emitted user-role message item. Current-turn user images are bound
+ * through this map so an older turn's image marker is never inflated into a real image part.
+ */
+const userMessageSourceIndex = new WeakMap();
+
+/** Source index of a replayed user message item, or -1 when the item was not emitted from a user turn. */
+export function replayUserMessageSourceIndex(item) {
+  return userMessageSourceIndex.get(item) ?? -1;
+}
 
 /** Map kept output items back to their originating DSH message index. */
 function replayBindings(items) {
@@ -244,11 +269,12 @@ export function buildHistoryUnits(messages) {
     units.push(unit);
     return unit;
   };
-  const addResult = (callId, body, messageIndex) => {
+  const addResult = (callId, body, messageIndex, isError = false) => {
     const call = pending.get(callId);
     if (!call) return false;
     const output = functionCallOutputItem(callId, body);
     resultMessageIndex.set(output, messageIndex);
+    if (isError) failedToolResults.add(output);
     call.unit.items.push(output);
     call.output = output;
     call.unit.results.push({ messageIndex, item: output, callId });
@@ -269,7 +295,9 @@ export function buildHistoryUnits(messages) {
     if (role === 'user') {
       batch = null;
       if (!body.trim()) continue;
-      startUnit({ kind: 'message', role: 'user', items: [userItem(body)] }, i);
+      const item = userItem(body);
+      userMessageSourceIndex.set(item, i);
+      startUnit({ kind: 'message', role: 'user', items: [item] }, i);
       continue;
     }
     if (role === 'assistant') {
@@ -308,12 +336,15 @@ export function buildHistoryUnits(messages) {
     }
     if (role === 'tool') {
       const callId = typeof message.toolCallId === 'string' ? message.toolCallId : '';
-      if (callId && addResult(callId, body, i)) continue;
+      // Both the paired native output and the orphaned-tool downgrade must carry the same error
+      // marker, otherwise a failed historical result silently reads as a successful one.
+      const output = toolOutputText(message);
+      if (callId && addResult(callId, output, i, message.isError === true)) continue;
       batch = null;
       startUnit({
         kind: 'context',
         role: 'user',
-        items: [userItem(`[Historical tool result${callId ? ` for ${callId}` : ''} — no matching call in this slice]\n${body}`)],
+        items: [userItem(`[Historical tool result${callId ? ` for ${callId}` : ''} — no matching call in this slice]\n${output}`)],
       }, i);
       continue;
     }
@@ -344,6 +375,7 @@ function unitTokens(unit) {
 function downgradeCall(callUnit, ceilingTokens = 0) {
   const kept = [];
   const texts = [];
+  const failed = [];
   for (const item of callUnit.items) {
     if (item.type === 'message') { kept.push(item); continue; }
     if (item.type === 'function_call') {
@@ -351,13 +383,22 @@ function downgradeCall(callUnit, ceilingTokens = 0) {
       continue;
     }
     if (item.type === 'function_call_output') {
+      // The original result keeps participating in the head/tail trim below; the short head
+      // summary is added only for genuinely failed results (isError tracked when the output was
+      // built), so a successful result whose text happens to start with the marker is never
+      // misreported as failed.
+      if (failedToolResults.has(item)) failed.push(item.call_id);
       texts.push(`[Historical DSH tool result for ${item.call_id}]\n${item.output}`);
       continue;
     }
     kept.push(item);
   }
   const maxChars = ceilingTokens > 0 ? Math.max(400, Math.floor(ceilingTokens * CHARS_PER_TOKEN)) : 0;
-  const body = texts.join('\n\n');
+  const failureHead = failed.length > 0
+    ? failed.map(callId => `[Historical DSH tool result for ${callId} — failed: ${TOOL_ERROR_MARKER}]`).join('\n')
+    : '';
+  const rest = texts.join('\n\n');
+  const body = failureHead ? `${failureHead}\n\n${rest}` : rest;
   // A degraded call is plain text now, so it must obey the same ceiling as any other item; the
   // raw arguments/result may be megabytes and must never bypass the replay budget.
   const degraded = userItem(maxChars > 0 ? elideText(body, maxChars) : body);

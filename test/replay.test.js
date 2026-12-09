@@ -4,6 +4,7 @@ import {
   DEGRADED_CALL_MARKER,
   HISTORY_CONTEXT_MARKER,
   REPLAY_DIGEST_MARKER,
+  TOOL_ERROR_MARKER,
   MAX_REPLAY_CHARS,
   buildHistoryReplay,
   buildHistoryUnits,
@@ -21,6 +22,7 @@ const toolResult = (id, text, extra = []) => ({
   toolCallId: id,
   content: text ? [{ type: 'text', text }, ...extra] : [...extra],
 });
+const toolError = (id, text) => ({ ...toolResult(id, text), isError: true });
 
 const itemsOf = units => units.flatMap(unit => unit.items);
 
@@ -70,6 +72,46 @@ test('duplicate call ids degrade the later copy instead of emitting two function
   const duplicate = items.filter(item => item.type === 'message').map(item => item.content[0].text).join('\n');
   assert.match(duplicate, /duplicate call id dup/);
   assert.equal(items.some(item => item.type === 'function_call' && item.call_id === 'dup' && item.arguments === '{"cmd":"ls"}'), true);
+});
+
+test('failed tool results keep a stable [Tool error] prefix without changing successful outputs', () => {
+  const units = buildHistoryUnits([
+    user('go'),
+    assistantCalls(call('ok'), call('bad')),
+    toolResult('ok', 'fine'),
+    toolError('bad', 'boom'),
+    toolError('ghost', 'orphan failure'),
+  ]);
+  const items = itemsOf(units);
+  const outputs = items.filter(item => item.type === 'function_call_output');
+  assert.deepEqual(outputs.map(item => [item.call_id, item.output]), [
+    ['ok', 'fine'],
+    ['bad', '[Tool error]\nboom'],
+  ]);
+  // An orphaned tool result is downgraded to context text and keeps the same error marker.
+  const orphan = items.find(item => item.type === 'message' && item.content[0].text.includes('no matching call'));
+  assert.equal(orphan?.role, 'user');
+  assert.ok(orphan.content[0].text.includes('[Tool error]\norphan failure'));
+  // Non-error output stays byte-identical, so the prefix appears only for isError === true.
+  const orphanOk = itemsOf(buildHistoryUnits([toolResult('ghost-ok', 'plain orphan')]))
+    .find(item => item.type === 'message' && item.content[0].text.includes('no matching call'));
+  assert.equal(orphanOk.content[0].text, '[Historical tool result for ghost-ok — no matching call in this slice]\nplain orphan');
+});
+
+test('the [Tool error] prefix survives bounded trimming of a long failed output', () => {
+  const long = 'e'.repeat(500_000);
+  const replay = buildHistoryReplay([
+    user('go'),
+    assistantCalls(call('c1')),
+    toolError('c1', long),
+  ], { contextWindowTokens: 20_000 });
+  const output = replay.items.find(item => item.type === 'function_call_output');
+  assert.ok(output, 'the newest tool output must stay native even when its text is elided');
+  // The budget elides the middle of the output but never the leading error marker: a trimmed
+  // failed result still reads as a failure instead of silently becoming a successful-looking text.
+  assert.equal(output.output.startsWith(`${TOOL_ERROR_MARKER}\n`), true);
+  assert.ok(output.output.includes('characters elided by the DSH replay budget'));
+  assert.ok(output.output.length < long.length);
 });
 
 test('malformed or empty call arguments degrade to text instead of breaking the upstream request', () => {
@@ -189,4 +231,29 @@ test('replay bindings identify each output by its own source message, not by cal
   const bound = replay.items[replay.bindings[0].itemIndex];
   assert.equal(bound.type, 'function_call_output');
   assert.equal(bound.output, 'first');
+});
+
+test('a degraded call keeps the failed result marker in its bounded head', () => {
+  // Arguments far over the ceiling force the pair out of the native channel; the result text is
+  // appended after them, so shared elision used to drop the [Tool error] prefix entirely.
+  const hugeArguments = JSON.stringify({ cmd: 'a'.repeat(100_000) });
+  const build = result => buildHistoryReplay([
+    user('go'),
+    assistantCalls(call('c1', 'bash', hugeArguments)),
+    result,
+  ], { contextWindowTokens: 20_000 });
+  const failed = build(toolError('c1', `${'b'.repeat(10_000)}TAIL-MARK`));
+  assert.equal(failed.anyElided, true, 'the replay budget still bounds the degraded text');
+  const degraded = failed.items.find(item => item.type === 'message' && item.content[0].text.includes(DEGRADED_CALL_MARKER));
+  const failedText = degraded.content[0].text;
+  assert.ok(failedText.startsWith('[Historical DSH tool result for c1 — failed'), 'the failure summary is the retained head');
+  assert.ok(failedText.includes(TOOL_ERROR_MARKER), 'the failure prefix must survive the elision');
+  assert.ok(failedText.includes('TAIL-MARK'), 'the original result still participates in the retained tail');
+  assert.ok(failedText.length < 4_000);
+  // A successful result never gets a failure summary, even when its own text begins with the marker.
+  const succeeded = build(toolResult('c1', `${TOOL_ERROR_MARKER}\nthis call actually succeeded`));
+  assert.equal(succeeded.anyElided, true);
+  const succeededText = succeeded.items.find(item => item.type === 'message' && item.content[0].text.includes(DEGRADED_CALL_MARKER)).content[0].text;
+  assert.equal(succeededText.includes('— failed'), false, 'only real isError results are reported as failed');
+  assert.ok(succeededText.startsWith(DEGRADED_CALL_MARKER), 'no failure summary is prepended for a successful result');
 });

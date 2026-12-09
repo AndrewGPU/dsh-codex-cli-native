@@ -1371,9 +1371,10 @@ test('stream serializes history roles cleanly and handles protocol/account/pagin
   // History travels as native Responses items (roles/order/tool pairing preserved); only the
   // current user request is a turn input, and no JSON transcript appears in developerInstructions.
   const injectReq = mock.requests.find(r => r.method === 'thread/inject_items');
+  // Failed historical tool results carry a stable marker: function_call_output has no isError field.
   assert.deepEqual(injectReq.params.items, [
     { type: 'function_call', name: 'bash', arguments: '{"cmd":"ls"}', call_id: 'tc1' },
-    { type: 'function_call_output', call_id: 'tc1', output: 'failed' },
+    { type: 'function_call_output', call_id: 'tc1', output: '[Tool error]\nfailed' },
   ]);
   const turnReq = mock.requests.find(r => r.method === 'turn/start');
   assert.deepEqual(turnReq.params.input, [{ type: 'text', text: 'hi', text_elements: [] }]);
@@ -2162,9 +2163,10 @@ test('serialize() preserves empty tool message and tool-result images on fresh-t
   assert.deepEqual(items[1], { type: 'function_call', name: 'noop', arguments: '{}', call_id: 'tc_empty' });
   assert.deepEqual(items[2], { type: 'function_call', name: 'screenshot', arguments: '{}', call_id: 'tc_img' });
   // A single assistant batch keeps its calls adjacent; each result follows the batch in arrival order.
-  assert.deepEqual(items[3], { type: 'function_call_output', call_id: 'tc_empty', output: '' });
+  // The failed empty result still carries the stable tool-error marker the replay emits.
+  assert.deepEqual(items[3], { type: 'function_call_output', call_id: 'tc_empty', output: '[Tool error]\n' });
   assert.deepEqual(items[4].output, [
-    { type: 'input_text', text: 'captured' },
+    { type: 'input_text', text: 'captured\n[Image #1: screen.png]' },
     { type: 'input_image', image_url: `data:image/png;base64,${Buffer.from([7, 8, 9]).toString('base64')}` },
   ]);
   const turnInput = mock.requests.find(r => r.method === 'turn/start').params.input;
@@ -4266,6 +4268,57 @@ test('parked canContinue and canResume re-bind Fast priority after unbindStep', 
   await adapter.dispose();
 });
 
+test('parked idle deltas keep normal long tool text and only trim after a real overflow', async () => {
+  const mock = mockClient({
+    onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => {
+        mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+        mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+      });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const open = async () => mock.client;
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const first = await collect(adapter.stream(baseOptions({ sessionId: 'sess_delta' })));
+  assert.equal(first.at(-1).reason.kind, 'stop');
+
+  // A 30k tool result is normal traffic. On a direct (non-relay) parked thread it must survive
+  // untouched: the old pre-emptive 20k cap only belongs behind an actual per-turn overflow.
+  const normal = 'n'.repeat(30_000);
+  await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_delta',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+      { role: 'tool', toolCallId: 'call_normal', content: [{ type: 'text', text: normal }] },
+      { role: 'user', content: [{ type: 'text', text: 'again' }] },
+    ],
+  })));
+  const secondInput = mock.requests.filter(r => r.method === 'turn/start')[1].params.input[0].text;
+  assert.ok(secondInput.includes(normal));
+  assert.doesNotMatch(secondInput, /characters elided/);
+
+  // Only a delta that really exceeds the 900k per-turn character limit falls back to the marked
+  // trim, and the turn still terminates instead of failing or dropping the text silently.
+  const huge = 'h'.repeat(1_200_000);
+  const third = await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_delta',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'hello' }] },
+      { role: 'tool', toolCallId: 'call_normal', content: [{ type: 'text', text: normal }] },
+      { role: 'user', content: [{ type: 'text', text: 'again' }] },
+      { role: 'tool', toolCallId: 'call_huge', content: [{ type: 'text', text: huge }] },
+      { role: 'user', content: [{ type: 'text', text: 'finish' }] },
+    ],
+  })));
+  assert.equal(third.at(-1).reason.kind, 'stop');
+  const thirdInput = mock.requests.filter(r => r.method === 'turn/start')[2].params.input[0].text;
+  assert.match(thirdInput, /characters elided/);
+  assert.equal(thirdInput.includes(huge), false);
+});
+
 test('bili-relay warm client is reused Fast-Speed-Fast while bindRoute flips serviceTier', async () => {
   const events = [];
   const createRouteCalls = [];
@@ -4327,6 +4380,356 @@ test('bili-relay warm client is reused Fast-Speed-Fast while bindRoute flips ser
   assert.deepEqual(threads.map(t => t.event), ['thread/start:priority', 'thread/start:none', 'thread/start:priority']);
   const lastBindBefore = index => events.slice(0, index).filter(e => e.startsWith('bind:')).at(-1);
   assert.deepEqual(threads.map(t => lastBindBefore(t.index)), ['bind:priority', 'bind:null', 'bind:priority']);
+  await adapter.dispose();
+});
+
+test('bili-relay turns hide billion-context ACP marker items but keep the real answer text', async () => {
+  const answer = 'ACK';
+  const marker = '\n📦 [ACP] Compressed m00001–m00067 → 1 block(s), ~103418 tokens saved.\n';
+  const answerItem = { id: 'msg-proxy-2-3d8755eca6fa4cce', type: 'agentMessage', text: answer, phase: 'final_answer' };
+  // acp_status receipts are the only multi-line marker (a [acp-status] report body).
+  const statusItem = { id: 'msg-proxy-1796783343367-1', type: 'agentMessage', text: '\n📊 [ACP] acp_status result:\n[acp-status]\nACTIVE SURFACE: x\n[/acp-status]\n' };
+  // Ordinary prose that quotes a receipt, under a receipt-shaped id, stays visible; a
+  // marker-shaped line is only hidden when its body starts with a confirmed op word.
+  const quoteItem = { id: 'msg-proxy-1796783343367-3', type: 'agentMessage', text: 'Note that 📦 [ACP] Compressed receipts are hidden.\n' };
+  const unconfirmedItem = { id: 'msg-proxy-1796783343367-4', type: 'agentMessage', text: '\n📦 [ACP] Folded m00001–m00002\n' };
+  // Other Bili 0.1.219 receipts confirmed from source: acp_cache has no icon of its own (📦
+  // fallback) and search_context zero-result toolOk bodies use the 🔍 icon.
+  const cacheReportItem = { id: 'msg-proxy-1796783343367-5', type: 'agentMessage', text: '\n📦 [ACP] ACP CACHE REPORT (3 block(s)) — ~3000 tokens, 40 item(s)\n' };
+  const noBlocksItem = { id: 'msg-proxy-1796783343367-6', type: 'agentMessage', text: '\n🔍 [ACP] No compressed blocks exist yet — nothing to search.\n' };
+  const noMatchItem = { id: 'msg-proxy-1796783343367-7', type: 'agentMessage', text: '\n🔍 [ACP] No blocks matched "zeta" among 12 block(s).\n' };
+  const fakeBridge = {
+    hasTools: () => false,
+    resolveBiliOrigin: () => 'http://127.0.0.1:9',
+    async createRoute() { return { token: 'rt_marker', mcpUrl: 'http://127.0.0.1:50000/mcp/m', relayBaseUrl: 'http://127.0.0.1:50000/bili-relay/m' }; },
+    bindRoute() {}, unbindStep() {}, deleteRoute() {},
+  };
+  const withMarkerTurn = completedFragment => {
+    let mock;
+    const open = async () => {
+      const markerItem = { id: 'msg-proxy-1796783343367-0', type: 'agentMessage', text: marker };
+      const markerCompleted = { ...markerItem, text: completedFragment ? '\n' : marker };
+      const proseItem = { id: 'msg_m3', type: 'agentMessage', text: marker };
+      mock = mockClient({
+        account: null,
+        config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+        onRequest(method) {
+          if (method === 'model/list') return { data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'] }], nextCursor: null };
+          if (method === 'thread/start') return undefined;
+          if (method !== 'turn/start') return;
+          queueMicrotask(() => {
+            // billion-context emits its receipt as one complete delta under a synthetic item id.
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: markerItem.id, delta: marker } });
+            // The CLI may repeat the degraded completion (item/completed then turn.items); the
+            // fragment must stay hidden both times and never become a stray block.
+            mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: markerCompleted } });
+            mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: markerCompleted } });
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: statusItem.id, delta: statusItem.text } });
+            mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: statusItem } });
+            // A synthetic-prefixed id is not enough: text that is not a standalone receipt stays.
+            const plainItem = { id: 'msg-proxy-1796783343367-2', type: 'agentMessage', text: 'plain prose under a synthetic id' };
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: plainItem.id, delta: plainItem.text } });
+            mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: plainItem } });
+            // The same text under a normal model item id is ordinary output and stays visible.
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: proseItem.id, delta: marker } });
+            mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: proseItem } });
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: quoteItem.id, delta: quoteItem.text } });
+            mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: quoteItem } });
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: unconfirmedItem.id, delta: unconfirmedItem.text } });
+            mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: unconfirmedItem } });
+            for (const receipt of [cacheReportItem, noBlocksItem, noMatchItem]) {
+              mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: receipt.id, delta: receipt.text } });
+              mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: receipt } });
+            }
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: answerItem.id, delta: answer } });
+            mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: answerItem } });
+            mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [answerItem, markerCompleted, statusItem] } } });
+          });
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        },
+      });
+      return mock.client;
+    };
+    open.bridgePreferences = () => ({ mcpBridge: false, billionContext: true, billionContextOrigin: '' });
+    open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+    open.inspectCodexHome = async () => ({ upstream: { kind: 'provider', provider: 'sub2api', baseUrl: 'https://up.example/v1' }, mcpServers: [] });
+    return open;
+  };
+
+  const relayAdapter = createAdapter(FakeLlmAdapter, { open: withMarkerTurn(true), bridge: fakeBridge });
+  const relayed = await collect(relayAdapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  const relayedText = relayed.filter(c => c.type === 'text-delta').map(c => c.text).join('');
+  assert.equal(relayedText, 'plain prose under a synthetic id' + marker + quoteItem.text + unconfirmedItem.text + answer, 'a standalone ACP receipt must not reach the answer transcript');
+  assert.deepEqual(relayed.filter(c => c.type === 'block-start').map(c => c.index), [0, 1, 2, 3, 4], 'hidden items must not desynchronise block indices');
+  assert.equal(relayed.filter(c => c.type === 'block-end' && c.block.type === 'text').length, 5);
+  assert.equal(relayed.at(-1).reason.kind, 'stop');
+  await relayAdapter.dispose();
+
+  // A direct CLI turn never sees a billion-context receipt on the wire; the same id/text shape is
+  // ordinary model output there and must stay visible with its completed snapshot intact.
+  const directAdapter = createAdapter(FakeLlmAdapter, { open: withMarkerTurn(false) });
+  const direct = await collect(directAdapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  const directText = direct.filter(c => c.type === 'text-delta').map(c => c.text).join('');
+  assert.equal(directText, marker + statusItem.text + 'plain prose under a synthetic id' + marker + quoteItem.text + unconfirmedItem.text + cacheReportItem.text + noBlocksItem.text + noMatchItem.text + answer);
+  await directAdapter.dispose();
+});
+
+test('bili-relay hidden receipts count toward the text and item limits', async () => {
+  const bridge = {
+    hasTools: () => false,
+    resolveBiliOrigin: () => 'http://127.0.0.1:9',
+    async createRoute() { return { token: 'rt_limit', mcpUrl: 'http://127.0.0.1:9/mcp', relayBaseUrl: 'http://127.0.0.1:9/bili-relay' }; },
+    bindRoute() {}, unbindStep() {}, deleteRoute() {},
+  };
+  const makeOpen = emit => {
+    let mock;
+    const open = async () => {
+      mock = mockClient({
+        account: null,
+        config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+        onRequest(method) {
+          if (method === 'model/list') return { data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'] }], nextCursor: null };
+          if (method === 'thread/start') return undefined;
+          if (method !== 'turn/start') return;
+          queueMicrotask(() => emit(mock));
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        },
+      });
+      return mock.client;
+    };
+    open.bridgePreferences = () => ({ mcpBridge: false, billionContext: true, billionContextOrigin: '' });
+    open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+    open.inspectCodexHome = async () => ({ upstream: { kind: 'provider', provider: 'sub2api', baseUrl: 'https://up.example/v1' }, mcpServers: [] });
+    return open;
+  };
+
+  // One jumbo receipt (> 8 MiB) must fail like any oversized text response.
+  const hugeAdapter = createAdapter(FakeLlmAdapter, { open: makeOpen(mock => {
+    mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'msg-proxy-1796783343367-0', delta: '\n📦 [ACP] Compressed ' + 'x'.repeat(8 * 1024 * 1024 + 1) + '\n' } });
+  }), bridge });
+  await assert.rejects(collect(hugeAdapter.stream(baseOptions({ model: 'gpt-5.4' })), err => err?.code === 'CODEX_STREAM_LIMIT'));
+  await hugeAdapter.dispose();
+
+  // A receipt flood must fail once the combined visible + hidden item count reaches the limit.
+  const floodAdapter = createAdapter(FakeLlmAdapter, { open: makeOpen(async mock => {
+    for (let i = 0; i < 2049; i++) {
+      mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: `msg-proxy-1796783343367-${i}`, delta: '\n📦 [ACP] Compressed folded\n' } });
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  }), bridge });
+  await assert.rejects(collect(floodAdapter.stream(baseOptions({ model: 'gpt-5.4' })), err => err?.code === 'CODEX_STREAM_LIMIT'));
+  await floodAdapter.dispose();
+});
+
+const markerRelayHarness = emit => {
+  let mock;
+  const bridge = {
+    hasTools: () => false,
+    resolveBiliOrigin: () => 'http://127.0.0.1:9',
+    async createRoute() { return { token: 'rt_dedupe', mcpUrl: 'http://127.0.0.1:9/mcp', relayBaseUrl: 'http://127.0.0.1:9/bili-relay' }; },
+    bindRoute() {}, unbindStep() {}, deleteRoute() {},
+  };
+  const open = async () => {
+    mock = mockClient({
+      account: null,
+      config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+      onRequest(method) {
+        if (method === 'model/list') return { data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'] }], nextCursor: null };
+        if (method === 'thread/start') return undefined;
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => { Promise.resolve(emit(mock)).catch(() => {}); });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    return mock.client;
+  };
+  open.bridgePreferences = () => ({ mcpBridge: false, billionContext: true, billionContextOrigin: '' });
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  open.inspectCodexHome = async () => ({ upstream: { kind: 'provider', provider: 'sub2api', baseUrl: 'https://up.example/v1' }, mcpServers: [] });
+  return { open, bridge };
+};
+
+test('bili-relay deduplicates repeated receipt completion snapshots without recharging the budget', async () => {
+  // A single 5 MiB receipt plus two identical item/completed replays would exceed 8 MiB if each
+  // snapshot were charged again; completion replays of an already hidden id must be free.
+  const receipt = '\n📦 [ACP] Compressed ' + 'x'.repeat(5 * 1024 * 1024) + '\n';
+  const receiptId = 'msg-proxy-1796783343367-0';
+  const answerItem = { id: 'msg-proxy-2-3d8755eca6fa4cce', type: 'agentMessage', text: 'ACK', phase: 'final_answer' };
+  const { open, bridge } = markerRelayHarness(mock => {
+    mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: receiptId, delta: receipt } });
+    for (let i = 0; i < 2; i++) {
+      mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: receiptId, type: 'agentMessage', text: receipt } } });
+    }
+    mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: answerItem.id, delta: answerItem.text } });
+    mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: answerItem } });
+    mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [answerItem] } } });
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge });
+  const chunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('');
+  assert.equal(text, 'ACK', 'a receipt completion replay must not be charged or exposed');
+  assert.deepEqual(chunks.filter(c => c.type === 'block-start').map(c => c.index), [0]);
+  await adapter.dispose();
+});
+
+test('bili-relay counts a hidden receipt toward the 2048-item budget', async () => {
+  const { open, bridge } = markerRelayHarness(async mock => {
+    mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'msg-proxy-1796783343367-0', delta: '\n📦 [ACP] Compressed one\n' } });
+    for (let i = 0; i < 2048; i++) {
+      mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: `m_${i}`, delta: `line ${i}\n` } });
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge });
+  await assert.rejects(collect(adapter.stream(baseOptions({ model: 'gpt-5.4' }))), err => err?.code === 'CODEX_STREAM_LIMIT' && err.message.includes('response exceeded its text limit'), 'the 2049th new item must be rejected even though the receipt is hidden');
+  await adapter.dispose();
+});
+
+test('bili-relay deduplicates a receipt completion replay when the item budget is already full', async () => {
+  const answerItem = { id: 'msg-proxy-2-3d8755eca6fa4cce', type: 'agentMessage', text: 'ACK', phase: 'final_answer' };
+  const receipt = '\n📦 [ACP] Compressed one\n';
+  const receiptId = 'msg-proxy-1796783343367-1';
+  // 1 visible answer + 2047 hidden receipts fill the 2048-item budget; replaying one receipt's
+  // item/completed at that point must be treated as a completion, not as item number 2049.
+  const { open, bridge } = markerRelayHarness(async mock => {
+    mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: answerItem.id, delta: answerItem.text } });
+    mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: answerItem } });
+    for (let i = 0; i < 2047; i++) {
+      mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: `msg-proxy-1796783343367-${i + 1}`, delta: receipt } });
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: receiptId, type: 'agentMessage', text: receipt } } });
+    mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [answerItem] } } });
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge });
+  const chunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('');
+  assert.equal(text, 'ACK');
+  assert.deepEqual(chunks.filter(c => c.type === 'block-start').map(c => c.index), [0]);
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  await adapter.dispose();
+});
+
+test('bili-relay reuses the hidden item slot when a real extension appears at a full budget', async () => {
+  const receiptId = 'msg-proxy-1796783343367-0';
+  const answerItem = { id: 'msg-proxy-2-3d8755eca6fa4cce', type: 'agentMessage', text: 'ACK', phase: 'final_answer' };
+  const { open, bridge } = markerRelayHarness(async mock => {
+    mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: answerItem.id, delta: answerItem.text } });
+    mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: receiptId, delta: '\n📦 [ACP] Compressed one\n' } });
+    for (let i = 0; i < 2046; i++) {
+      mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: `m_${i}`, delta: `line ${i}\n` } });
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: receiptId, delta: ' extended\n' } });
+    mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [answerItem] } } });
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge });
+  const chunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('');
+  assert.equal(text, 'ACK' + Array.from({ length: 2046 }, (_, i) => `line ${i}\n`).join('') + ' extended\n');
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  await adapter.dispose();
+});
+
+test('bili-relay receipt-only turn still fails EMPTY_RESPONSE instead of stopping with no answer', async () => {
+  const marker = '\n📦 [ACP] Compressed m00001–m00067 → 1 block(s), ~103418 tokens saved.\n';
+  const markerCompleted = { id: 'msg-proxy-1796783343367-0', type: 'agentMessage', text: '\n' };
+  let mock;
+  const bridge = {
+    hasTools: () => false,
+    resolveBiliOrigin: () => 'http://127.0.0.1:9',
+    async createRoute() { return { token: 'rt_empty', mcpUrl: 'http://127.0.0.1:9/mcp', relayBaseUrl: 'http://127.0.0.1:9/bili-relay' }; },
+    bindRoute() {}, unbindStep() {}, deleteRoute() {},
+  };
+  const open = async () => {
+    mock = mockClient({
+      account: null,
+      config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+      onRequest(method) {
+        if (method === 'model/list') return { data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'] }], nextCursor: null };
+        if (method === 'thread/start') return undefined;
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: markerCompleted.id, delta: marker } });
+          mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: markerCompleted } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [markerCompleted] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    return mock.client;
+  };
+  open.bridgePreferences = () => ({ mcpBridge: false, billionContext: true, billionContextOrigin: '' });
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  open.inspectCodexHome = async () => ({ upstream: { kind: 'provider', provider: 'sub2api', baseUrl: 'https://up.example/v1' }, mcpServers: [] });
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge });
+  await assert.rejects(collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })), err => err?.code === 'EMPTY_RESPONSE'));
+  await adapter.dispose();
+});
+
+test('bili-relay keeps a hidden receipt across a dynamic tool step in the same turn', async () => {
+  const marker = '\n📦 [ACP] Compressed m00001–m00067 → 1 block(s), ~103418 tokens saved.\n';
+  const answer = 'ACK';
+  const markerItem = { id: 'msg-proxy-1796783343367-0', type: 'agentMessage', text: marker };
+  const markerCompleted = { ...markerItem, text: '\n' };
+  const answerItem = { id: 'msg-proxy-2-1', type: 'agentMessage', text: answer, phase: 'final_answer' };
+  let mock;
+  const bridge = {
+    hasTools: () => false,
+    resolveBiliOrigin: () => 'http://127.0.0.1:9',
+    async createRoute() { return { token: 'rt_step', mcpUrl: 'http://127.0.0.1:9/mcp', relayBaseUrl: 'http://127.0.0.1:9/bili-relay' }; },
+    bindRoute() {}, unbindStep() {}, deleteRoute() {},
+  };
+  let turnStarts = 0;
+  const open = async () => {
+    mock = mockClient({
+      account: null,
+      config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+      onRequest(method) {
+        if (method === 'model/list') return { data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'] }], nextCursor: null };
+        if (method === 'thread/start') return undefined;
+        if (method !== 'turn/start') return;
+        turnStarts += 1;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: markerItem.id, delta: marker } });
+          mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: markerCompleted } });
+          mock.emitToolCall({ params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_marker_step', tool: 'read_file', arguments: '{"path":"a.txt"}' } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+      onToolReply({ totalReplies }) {
+        if (totalReplies !== 1) return;
+        queueMicrotask(() => {
+          // Replayed snapshot of the receipt after output() was rebuilt for this step.
+          mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: markerCompleted } });
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: answerItem.id, delta: answer } });
+          mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: answerItem } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [markerCompleted, answerItem] } } });
+        });
+      },
+    });
+    return mock.client;
+  };
+  open.bridgePreferences = () => ({ mcpBridge: false, billionContext: true, billionContextOrigin: '' });
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  open.inspectCodexHome = async () => ({ upstream: { kind: 'provider', provider: 'sub2api', baseUrl: 'https://up.example/v1' }, mcpServers: [] });
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge });
+  const tools = [toolSchema('read_file')];
+  const sessionId = 'marker_cross_step';
+  const step1 = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4', sessionId, tools })));
+  assert.equal(step1.at(-1).reason.kind, 'tool-calls');
+  assert.equal(step1.filter(c => c.type === 'block-end').some(c => c.block.type === 'tool-call'), true, 'tool calls stay on the normal path');
+  assert.equal(step1.filter(c => c.type === 'text-delta').map(c => c.text).join(''), '');
+  const step2Messages = [
+    ...baseOptions().messages,
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'call_marker_step', name: 'read_file', arguments: '{"path":"a.txt"}' }] },
+    { role: 'tool', toolCallId: 'call_marker_step', content: [{ type: 'text', text: 'A' }] },
+  ];
+  const step2 = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4', sessionId, tools, messages: step2Messages })));
+  const text = step2.filter(c => c.type === 'text-delta').map(c => c.text).join('');
+  assert.equal(text, answer, 'a replayed blank receipt snapshot must not open a new block');
+  assert.deepEqual(step2.filter(c => c.type === 'block-start').map(c => c.index), [0]);
+  assert.equal(turnStarts, 1, 'the same active turn is steered, not restarted');
   await adapter.dispose();
 });
 
@@ -5611,6 +6014,7 @@ test('the billion-context relay path replays full history instead of lossy local
   });
   const big = 'z'.repeat(600_000);
   const routes = [];
+  const binds = [];
   const bridge = {
     hasTools: () => false,
     resolveBiliOrigin: () => 'http://127.0.0.1:8787',
@@ -5619,7 +6023,7 @@ test('the billion-context relay path replays full history instead of lossy local
       routes.push(route);
       return route;
     },
-    bindRoute: () => {},
+    bindRoute(_token, patch) { binds.push(patch); },
     unbindStep: () => {},
     deleteRoute: () => {},
   };
@@ -5637,6 +6041,8 @@ test('the billion-context relay path replays full history instead of lossy local
   })));
   assert.equal(chunks.at(-1).reason.kind, 'stop');
   assert.equal(routes.length, 1);
+  assert.equal(routes[0].useBili, true, 'a healthy Bili relay keeps the relay lane on');
+  assert.equal(binds.find(bind => Object.hasOwn(bind, 'useBili')).useBili, true);
   const injected = mock.requests.find(r => r.method === 'thread/inject_items').params.items;
   // No local elision: the relay (billion-context) folds on the wire and keeps originals recoverable.
   assert.equal(injected[0].content[0].text, `first ${big}`);
@@ -5784,6 +6190,46 @@ test('bili preference without an actual relay route still bounds the replay', as
   assert.ok(joined.includes('characters elided by the DSH replay budget') || joined.includes('Earlier DSH conversation history was condensed locally'));
 });
 
+test('an MCP-only bridge with a bili preference but no upstream keeps host tools and bounded replay', async () => {
+  const mock = answeringMockClient();
+  const big = 'z'.repeat(600_000);
+  const routeOpts = [];
+  const binds = [];
+  const bridge = {
+    hasTools: () => true,
+    resolveBiliOrigin: () => 'http://127.0.0.1:8787',
+    async createRoute(opts) {
+      routeOpts.push(opts);
+      return { token: 'route_mcp', mcpUrl: 'http://127.0.0.1:9/mcp/mcp', relayBaseUrl: 'http://127.0.0.1:9/bili-relay/mcp' };
+    },
+    bindRoute(_token, patch) { binds.push(patch); },
+    unbindStep: () => {},
+    deleteRoute: () => {},
+  };
+  const open = async () => mock.client;
+  open.cacheKey = () => 'k-mcp-only';
+  open.bridgePreferences = () => ({ mcpBridge: true, billionContext: true, billionContextOrigin: '' });
+  // A bridge opened for MCP tools only: there is no upstream base_url to relay, so the Bili lane
+  // is not physically there even though the preference is on.
+  open.inspectCodexHome = async () => ({ upstream: {}, mcpServers: [] });
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge });
+  await collect(adapter.stream(baseOptions({
+    tools: [toolSchema()],
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: `first ${big}` }] },
+      { role: 'assistant', content: [{ type: 'text', text: `second ${big}` }] },
+      { role: 'user', content: [{ type: 'text', text: 'current request' }] },
+    ],
+  })));
+  assert.equal(routeOpts.length, 1, 'the MCP bridge still needs a route for host tools');
+  assert.equal(routeOpts[0].useBili, false, 'a preference without a relay must not claim the Bili lane');
+  assert.equal(binds.find(bind => Object.hasOwn(bind, 'useBili')).useBili, false, 'the route must not filter host tools behind the Bili proxy');
+  const injected = mock.requests.find(r => r.method === 'thread/inject_items').params.items;
+  const joined = JSON.stringify(injected);
+  assert.equal(joined.includes(`first ${big}`), false, 'without a physical relay the local bound stays in force');
+  assert.ok(joined.includes('characters elided by the DSH replay budget') || joined.includes('Earlier DSH conversation history was condensed locally'));
+});
+
 test('trailing tool-result images bind to their own source message and keep localImage placeholders', async () => {
   const mock = answeringMockClient();
   const open = async () => mock.client;
@@ -5836,7 +6282,9 @@ test('current-tail images are read once and bound to the emitted output item', a
   })));
   assert.equal(reads, 1);
   const output = mock.requests.find(r => r.method === 'thread/inject_items').params.items.find(item => item.type === 'function_call_output');
-  assert.deepEqual(output.output[0], { type: 'input_text', text: 'captured' });
+  // The retained replay text keeps the historical image marker as the order/source hint; the real
+  // image travels next to it, so the current image stays visible without a second placeholder.
+  assert.deepEqual(output.output[0], { type: 'input_text', text: 'captured\n[Image #1: shot.png]' });
   assert.equal(output.output[1].type, 'input_image');
   assert.match(output.output[1].image_url, /^data:image\/png;base64,/);
 });
@@ -5898,10 +6346,174 @@ test('a leading system preamble does not shift current-turn tool-result image bi
   assert.ok(output, 'the tool result must stay a native function_call_output');
   assert.equal(output.call_id, 'call_1');
   assert.ok(Array.isArray(output.output));
-  assert.equal(output.output[0].text, 'captured');
+  assert.equal(output.output[0].text, 'captured\n[Image #1: shot.png]');
   assert.match(output.output[1].image_url, /^data:image\/png;base64,/);
   const start = mock.requests.find(r => r.method === 'thread/start').params;
   assert.match(start.developerInstructions, /global preamble/);
   const turn = mock.requests.find(r => r.method === 'turn/start').params;
   assert.equal(turn.input[0].type, 'text');
+});
+
+test('a continuing tool round keeps the last user image readable and older images archival', async () => {
+  const reads = [];
+  const mock = answeringMockClient();
+  const open = async () => mock.client;
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'high', idleTimeoutMs: 60000 });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    getAttachments: () => ({
+      async readImageRequest(ref) {
+        reads.push(ref.attachmentId);
+        return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
+      },
+    }),
+  });
+  const chunks = await collect(adapter.stream(baseOptions({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'older' }, { type: 'image', attachment: { attachmentId: 'old', name: 'old.png' } }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'prior answer' }] },
+      { role: 'user', content: [{ type: 'text', text: 'current tool request' }, { type: 'image', attachment: { attachmentId: 'current', name: 'current.png' } }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' }] },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'captured' }, { type: 'image', attachment: { attachmentId: 'toolimg', name: 'tool.png' } }] },
+    ],
+  })));
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  // The last user message belongs to the tool round still in flight, so it shares the current-turn
+  // image quota; the user turn before it is finished history and must never be opened again.
+  assert.deepEqual(reads, ['current', 'toolimg']);
+  const injected = mock.requests.find(r => r.method === 'thread/inject_items').params.items;
+  const userItems = injected.filter(item => item.type === 'message' && item.role === 'user');
+  const current = userItems.find(item => item.content[0].text.startsWith('current tool request'));
+  assert.equal(current.content.length, 2);
+  assert.equal(current.content[1].type, 'input_image');
+  assert.match(current.content[1].image_url, /^data:image\/png;base64,/);
+  const older = userItems.find(item => item.content[0].text.startsWith('older'));
+  assert.equal(older.content.length, 1);
+  assert.ok(older.content[0].text.includes('[Image #1: old.png]'), 'archived history keeps its placeholder only');
+  const output = injected.find(item => item.type === 'function_call_output');
+  assert.equal(output.output[0].text, 'captured\n[Image #1: tool.png]');
+  assert.equal(output.output[1].type, 'input_image');
+  // The shared user message travels bound to the continuity tail, not duplicated onto turn/start.
+  assert.equal(mock.requests.find(r => r.method === 'turn/start').params.input.length, 1);
+});
+
+test('an unreadable image in the continuing round keeps its placeholder and never fails the resume', async () => {
+  const mock = answeringMockClient();
+  const open = async () => mock.client;
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'high', idleTimeoutMs: 60000 });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    getAttachments: () => ({
+      async readImageRequest() {
+        throw new Error('archived attachment is gone');
+      },
+    }),
+  });
+  const chunks = await collect(adapter.stream(baseOptions({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'older' }, { type: 'image', attachment: { attachmentId: 'old', name: 'old.png' } }] },
+      { role: 'user', content: [{ type: 'text', text: 'current tool request' }, { type: 'image', attachment: { attachmentId: 'lost', name: 'current.png' } }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' }] },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'captured' }, { type: 'image', attachment: { attachmentId: 'lost-tool', name: 'tool.png' } }] },
+    ],
+  })));
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  const injected = mock.requests.find(r => r.method === 'thread/inject_items').params.items;
+  const current = injected.find(item => item.type === 'message' && item.content[0].text.startsWith('current tool request'));
+  // No real image could be read, so the historical placeholder stays the only visible trace.
+  assert.equal(current.content.length, 1);
+  assert.ok(current.content[0].text.includes('[Image #1: current.png]'));
+});
+
+test('long tool text plus an image is still trimmed by the replay budget before image inflation', async () => {
+  let reads = 0;
+  const mock = answeringMockClient();
+  const open = async () => mock.client;
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'high', idleTimeoutMs: 60000 });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    getAttachments: () => ({
+      async readImageRequest() {
+        reads += 1;
+        return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
+      },
+    }),
+  });
+  const huge = 'h'.repeat(1_000_000);
+  await collect(adapter.stream(baseOptions({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'go' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' }] },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: `huge ${huge}` }, { type: 'image', attachment: { attachmentId: 'img', name: 'shot.png' } }] },
+    ],
+  })));
+  assert.equal(reads, 1);
+  const output = mock.requests.find(r => r.method === 'thread/inject_items').params.items.find(item => item.type === 'function_call_output');
+  assert.equal(Array.isArray(output.output), true);
+  // The image backfill must reuse the retained replay text, never the raw 1M-char message: the
+  // budget elision stays in force while the real image still travels next to it.
+  assert.ok(output.output[0].text.includes('characters elided by the DSH replay budget'));
+  assert.ok(output.output[0].text.length < huge.length);
+  assert.equal(output.output[1].type, 'input_image');
+});
+
+test('a preserved relay turn over the 30 MiB body wall degrades to the bounded replay', async () => {
+  const mock = answeringMockClient();
+  const big = '中'.repeat(8_000_000);
+  const routes = [];
+  const bridge = {
+    hasTools: () => false,
+    resolveBiliOrigin: () => 'http://127.0.0.1:8787',
+    createRoute: async opts => {
+      const route = { token: `route_${routes.length + 1}`, mcpUrl: `http://127.0.0.1:9/mcp/${routes.length + 1}`, relayBaseUrl: `http://127.0.0.1:9/bili-relay/${routes.length + 1}`, ...opts };
+      routes.push(route);
+      return route;
+    },
+    bindRoute: () => {},
+    unbindStep: () => {},
+    deleteRoute: () => {},
+  };
+  const open = async () => mock.client;
+  open.cacheKey = () => 'k-relay-wall';
+  open.bridgePreferences = () => ({ mcpBridge: false, billionContext: true, billionContextOrigin: '' });
+  open.inspectCodexHome = async () => ({ upstream: { baseUrl: 'https://upstream.example/v1' }, mcpServers: [] });
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'high', idleTimeoutMs: 60000 });
+  const reads = [];
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    bridge,
+    getAttachments: () => ({
+      async readImageRequest(ref) {
+        reads.push(ref.attachmentId);
+        // The largest payload the per-turn budget allows (2 MB per image with five images).
+        return { mediaType: 'image/png', data: new Uint8Array(2_000_000) };
+      },
+    }),
+  });
+  const images = [1, 2, 3, 4, 5].map(n => ({ type: 'image', attachment: { attachmentId: `img${n}`, name: `img${n}.png` } }));
+  const chunks = await collect(adapter.stream(baseOptions({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: big }] },
+      { role: 'user', content: [{ type: 'text', text: 'latest request' }, ...images] },
+    ],
+  })));
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  assert.equal(routes.length, 1, 'the physical relay lane is active, so the first plan preserved everything');
+  assert.deepEqual(reads, ['img1', 'img2', 'img3', 'img4', 'img5']);
+  const injected = mock.requests.find(r => r.method === 'thread/inject_items').params.items;
+  const joined = JSON.stringify(injected);
+  // The preserved history (~24 MB of CJK wire text) plus the latest turn's images (~14 MB of base64)
+  // would exceed the 30 MiB relay body wall, so the whole plan must fall back to the bounded replay
+  // instead of sending a body the relay will refuse.
+  assert.ok(joined.includes('characters elided by the DSH replay budget'));
+  assert.ok(joined.length < 200_000, 'history must be locally bounded rather than preserved in full');
+  assert.equal(joined.includes(big), false);
+  const turn = mock.requests.find(r => r.method === 'turn/start').params;
+  // turn/start speaks the app-server RPC input shape ({ type: 'image', url }); the Responses
+  // replay item shape ({ type: 'input_image', image_url }) only appears in injected history.
+  const turnImages = turn.input.filter(part => part.type === 'image');
+  assert.equal(turnImages.length, 5, 'the degraded plan still sends all five current-turn images');
+  assert.ok(turnImages.every(part => /^data:image\/png;base64,/.test(part.url)));
+  assert.ok(turn.input[0].text.startsWith('latest request'));
+  assert.ok(turn.input[0].text.includes('[Image #5: img5.png]'));
 });

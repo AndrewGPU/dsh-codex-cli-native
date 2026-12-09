@@ -176,9 +176,9 @@ test('bridge Streamable HTTP MCP executes DSH tools, handles deferred retry, and
   }
 });
 
-test('bridge bili-relay injects DSH attribution headers, streams SSE, and falls back direct when bili-proxy is down', async () => {
+test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back direct when bili-proxy is down, and restores the proxy lane after recovery', async () => {
   const receivedByBili = [];
-  const biliServer = http.createServer((req, res) => {
+  const biliHandler = (req, res) => {
     const chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('end', () => {
@@ -187,13 +187,20 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, and falls 
       res.write('event: response.output_text.delta\ndata: {"delta":"hi"}\n\n');
       res.end();
     });
-  });
+  };
+  const biliServers = [];
+  const addBiliServer = () => {
+    const srv = http.createServer(biliHandler);
+    biliServers.push(srv);
+    return srv;
+  };
+  const biliServer = addBiliServer();
   const directReceived = [];
   const directServer = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('end', () => {
-      directReceived.push({ url: req.url, headers: req.headers });
+      directReceived.push({ url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ direct: true }));
     });
@@ -205,18 +212,54 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, and falls 
   const directPort = directServer.address().port;
 
   let biliClosed = false;
-  const closeBili = () => {
+  const closeBili = async () => {
     if (biliClosed) return Promise.resolve();
     biliClosed = true;
-    biliServer.closeAllConnections?.();
-    return new Promise(r => biliServer.close(r));
+    const srv = biliServers.pop();
+    if (!srv) return Promise.resolve();
+    srv.closeAllConnections?.();
+    await new Promise(r => srv.close(r));
+  };
+  // Restart the proxy on its original port: the route must observe the same-origin success and hand
+  // the compression surface back, with no added probe or retry.
+  const restartBili = async () => {
+    biliClosed = false;
+    const srv = addBiliServer();
+    await new Promise((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen(biliPort, '127.0.0.1', resolve);
+    });
   };
   const closeDirect = () => {
     directServer.closeAllConnections?.();
     return new Promise(r => directServer.close(r));
   };
   let biliOrigin = `http://127.0.0.1:${biliPort}`;
-  const bridge = createBridge({ discoverBiliOrigin: () => biliOrigin });
+  const acpSchemas = [
+    { name: 'compress', description: 'Compress', parameters: { type: 'object', properties: {} } },
+    { name: 'search_context', description: 'Search', parameters: { type: 'object', properties: {} } },
+    { name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } },
+  ];
+  // Exactly the outdated definitions Codex could have cached while the proxy was down: two
+  // proxy-owned DSH ACP tools under their wire names, one unowned bridge tool, one foreign-server
+  // tool that merely shares the `compress` stem. Only the two bridge-owned entries may disappear.
+  const cachedToolDefs = [
+    { type: 'function', name: 'mcp__dsh_tools__compress', description: 'cached', parameters: { type: 'object', properties: {} } },
+    { type: 'function', name: 'mcp__dsh_tools__search_context', description: 'cached', parameters: { type: 'object', properties: {} } },
+    { type: 'function', name: 'mcp__dsh_tools__read', description: 'keep', parameters: { type: 'object', properties: {} } },
+    { type: 'function', name: 'mcp__other__compress', description: 'foreign', parameters: { type: 'object', properties: {} } },
+  ];
+  const recoveryTurn = {
+    model: 'gpt-6-astra',
+    input: [],
+    tools: cachedToolDefs,
+    tool_choice: { type: 'function', name: 'mcp__dsh_tools__compress' },
+  };
+  const bridge = createBridge({
+    discoverBiliOrigin: () => biliOrigin,
+    getTools: () => ({ schemas: () => acpSchemas }),
+  });
+  let sseReq = null;
   try {
     const route = await bridge.createRoute({
       upstreamBaseUrl: `http://127.0.0.1:${directPort}/v1`,
@@ -227,7 +270,24 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, and falls 
       model: 'gpt-6-astra',
       contextWindow: 272000,
       purpose: 'conversation',
+      schemas: acpSchemas,
     });
+
+    const sseEvents = [];
+    let sseBuffer = '';
+    const listedNames = async () => {
+      const list = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 90, method: 'tools/list', params: {} });
+      return list.json.result.tools.map(tool => tool.name);
+    };
+    const waitForSseEvents = async count => {
+      const deadline = Date.now() + 2000;
+      while (sseEvents.length < count) {
+        if (Date.now() > deadline) assert.fail(`timed out waiting for ${count} list_changed frame(s)`);
+        await new Promise(r => setTimeout(r, 10));
+      }
+    };
+    // A discovered proxy claims the compression surface before any relay proves it is live.
+    assert.deepEqual(await listedNames(), ['read']);
 
     const resp = await httpPostJson(`${route.relayBaseUrl}/responses`, { model: 'gpt-6-astra', input: [] }, { Authorization: 'Bearer sk-test' });
     assert.equal(resp.status, 200);
@@ -241,15 +301,76 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, and falls 
     assert.equal(receivedByBili[0].headers['x-bili-plugin-context-window'], '272000');
     assert.equal(receivedByBili[0].headers.authorization, 'Bearer sk-test');
 
-    // Shut down mock bili-proxy: relay degrades cleanly to direct upstream instead of failing.
+    // Open the SSE control channel first so the restored surface can be observed as a push.
+    sseReq = http.get(route.mcpUrl);
+    await new Promise((resolve, reject) => {
+      sseReq.on('response', res => {
+        res.on('data', chunk => {
+          sseBuffer += chunk.toString('utf8');
+          const marker = 'notifications/tools/list_changed';
+          while (sseBuffer.includes(marker)) {
+            sseEvents.push(marker);
+            sseBuffer = sseBuffer.slice(sseBuffer.indexOf(marker) + marker.length);
+          }
+        });
+        resolve();
+      });
+      sseReq.on('error', reject);
+    });
+
+    // Shut down mock bili-proxy: relay degrades cleanly to direct upstream instead of failing, and
+    // the fallback keeps Codex's cached tools (including the forced tool_choice) byte-for-byte.
     await closeBili();
-    const fallback = await httpPostJson(`${route.relayBaseUrl}/responses`, { model: 'gpt-6-astra', input: [] }, { Authorization: 'Bearer sk-test' });
+    const fallback = await httpPostJson(`${route.relayBaseUrl}/responses`, recoveryTurn, { Authorization: 'Bearer sk-test' });
     assert.equal(fallback.status, 200);
     assert.deepEqual(fallback.json, { direct: true });
     assert.equal(directReceived.length, 1);
     assert.equal(directReceived[0].url, '/v1/responses');
+    assert.deepEqual(JSON.parse(directReceived[0].body), recoveryTurn);
     assert.equal(bridge.status().stats.biliFallbacks, 1);
+    // A truly unreachable proxy immediately returns the ACP tools and announces the change once.
+    await waitForSseEvents(1);
+    assert.deepEqual(await listedNames(), ['compress', 'read', 'search_context']);
+    assert.equal(bridge.status().stats.biliRequests, 1);
+    assert.equal(bridge.status().stats.mcpListChangedPushes, 1);
+
+    // Metadata-only re-binds with identical ownership values keep the unreachable evidence and do
+    // not rebuild or push the surface again.
+    bridge.bindRoute(route.token, {
+      sessionId: 'dsh-sess-99',
+      upstreamBaseUrl: `http://127.0.0.1:${directPort}/v1`,
+      biliOriginOverride: '',
+    });
+    assert.deepEqual(await listedNames(), ['compress', 'read', 'search_context']);
+    assert.equal(bridge.status().stats.mcpListChangedPushes, 1);
+
+    // A real same-origin relay success (not a new probe) hands the surface back and pushes again.
+    // Boundary: the relay that proves recovery is also the refresh trigger, so a tools/list racing
+    // that same request can still see the pre-recovery surface until the push arrives. No extra
+    // probe or retry is introduced for this window.
+    await restartBili();
+    const recovered = await httpPostJson(`${route.relayBaseUrl}/responses`, recoveryTurn, { Authorization: 'Bearer sk-test' });
+    assert.equal(recovered.status, 200);
+    assert.equal(recovered.headers['x-dsh-codex-bili-routed'], '1');
+    assert.equal(receivedByBili.length, 2);
+    assert.equal(receivedByBili[1].headers['x-bili-plugin'], 'dsh');
+    assert.equal(receivedByBili[1].headers['x-bili-plugin-conversation'], 'dsh-sess-99');
+    assert.equal(receivedByBili[1].headers['x-bili-plugin-compression'], 'proxy');
+    // The recovery packet must not forward the stale DSH wire definitions to Bili: only the
+    // unowned bridge tool and the foreign same-stem tool survive, and the forced tool_choice is
+    // dropped because the definition it named no longer exists. Everything else stays identical.
+    const proxiedBody = JSON.parse(receivedByBili[1].body);
+    assert.deepEqual(proxiedBody.tools.map(tool => tool.name), ['mcp__dsh_tools__read', 'mcp__other__compress']);
+    assert.equal(proxiedBody.tool_choice, undefined);
+    const proxiedRest = { ...proxiedBody };
+    delete proxiedRest.tools;
+    delete proxiedRest.tool_choice;
+    assert.deepEqual(proxiedRest, { model: 'gpt-6-astra', input: [] });
+    assert.equal(bridge.status().stats.biliRequests, 2);
+    await waitForSseEvents(2);
+    assert.deepEqual(await listedNames(), ['read']);
   } finally {
+    sseReq?.destroy();
     await bridge.close();
     await closeBili();
     await closeDirect();
@@ -1193,6 +1314,47 @@ test('bridge bili routes always request the proxy compression lane and hide the 
     const noSessionHeaders = received.at(-1);
     assert.equal(noSessionHeaders['x-bili-plugin'], undefined);
     assert.equal(noSessionHeaders['x-bili-plugin-compression'], undefined);
+
+    // MCP-only routes have no physical relay, so a discovered proxy must not claim the compression
+    // surface; the relay rejects the request before any Bili attempt is made.
+    const mcpOnlyRoute = await bridge.createRoute({ upstreamBaseUrl: '', useBili: true });
+    bridge.bindRoute(mcpOnlyRoute.token, { sessionId: 'sess_mcp_only', schemas: acpSchemas });
+    assert.deepEqual(
+      (await listedToolNames(mcpOnlyRoute)).sort(),
+      ['acp_cache', 'acp_status', 'compress', 'decompress', 'read', 'search_context'],
+    );
+    const mcpOnlyRelay = await httpPostJson(`${mcpOnlyRoute.relayBaseUrl}/responses`, { input: [] });
+    assert.equal(mcpOnlyRelay.status, 502);
+    assert.equal(received.length, 2);
+
+    // Ownership also depends on the relay base URL; a real change flips the surface and the digest
+    // drives exactly one list_changed per active SSE route, while identical re-binds stay silent.
+    const sseReq = http.get(biliRoute.mcpUrl);
+    await new Promise((resolve, reject) => {
+      sseReq.on('response', res => {
+        res.on('data', () => {});
+        resolve();
+      });
+      sseReq.on('error', reject);
+    });
+    const pushesBefore = bridge.status().stats.mcpListChangedPushes;
+    bridge.bindRoute(biliRoute.token, { upstreamBaseUrl: '' });
+    assert.deepEqual(
+      (await listedToolNames(biliRoute)).sort(),
+      ['acp_cache', 'acp_status', 'compress', 'decompress', 'read', 'search_context'],
+    );
+    assert.equal(bridge.status().stats.mcpListChangedPushes, pushesBefore + 1);
+    bridge.bindRoute(biliRoute.token, { upstreamBaseUrl: 'https://example.test/v1' });
+    assert.deepEqual(await listedToolNames(biliRoute), ['read']);
+    assert.equal(bridge.status().stats.mcpListChangedPushes, pushesBefore + 2);
+    bridge.bindRoute(biliRoute.token, {
+      sessionId: 'sess_bili',
+      upstreamBaseUrl: 'https://example.test/v1',
+      biliOriginOverride: '',
+    });
+    assert.deepEqual(await listedToolNames(biliRoute), ['read']);
+    assert.equal(bridge.status().stats.mcpListChangedPushes, pushesBefore + 2);
+    sseReq.destroy();
 
     // An unreachable proxy leaves the relay on the direct path, so filtering here would remove a
     // working host tool (search_context) without any Bili replacement.
