@@ -2,9 +2,9 @@
 import { readFileSync } from 'node:fs';
 
 // Keep the advertised client version in lock-step with the package manifest; fall back when unreadable.
-let PLUGIN_VERSION = '0.2.4';
+let PLUGIN_VERSION = '0.2.5';
 try {
-  PLUGIN_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '0.2.4';
+  PLUGIN_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '0.2.5';
 } catch { /* keep fallback */ }
 
 const MAX_LINE = 24 * 1024 * 1024;

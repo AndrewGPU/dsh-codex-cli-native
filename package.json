@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-cli-native",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "private": true,
   "description": "Use the local official Codex CLI for a separate DSH chat route",
   "type": "module",

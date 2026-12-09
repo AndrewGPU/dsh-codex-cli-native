@@ -21,9 +21,9 @@ const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26', '20
 const PLUGIN_VERSION = (() => {
   try {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    return text(pkg?.version) ? pkg.version : '0.2.4';
+    return text(pkg?.version) ? pkg.version : '0.2.5';
   } catch {
-    return '0.2.4';
+    return '0.2.5';
   }
 })();
 const DEFER_TOOL_NAME = 'defer_execute_tool';
