@@ -32,18 +32,33 @@ export function hasCodeModeOnly(models) {
   return Array.isArray(models) && models.some(model => model?.tool_mode === 'code_mode_only');
 }
 
+const hasMultiAgentVersion = model => model?.multi_agent_version !== undefined && model?.multi_agent_version !== null;
+
 // Returns { catalog, patched } where catalog is null when no entry needs rewriting.
 export function patchCatalog(catalog) {
   const models = Array.isArray(catalog?.models) ? catalog.models : null;
   if (!models) return { catalog: null, patched: 0 };
   let patched = 0;
   const next = models.map(model => {
-    if (model?.tool_mode !== 'code_mode_only') return model;
+    const direct = model?.tool_mode === 'code_mode_only';
+    const delegated = hasMultiAgentVersion(model);
+    if (!direct && !delegated) return model;
     patched += 1;
-    // Direct exposure also advertises Codex's own write tool. File edits must keep going
-    // through the dsh_tools bridge so DSH approvals and the workspace file policy stay in
-    // charge, so the patched models drop apply_patch from their surface.
-    return { ...model, tool_mode: 'direct', apply_patch_tool_type: null };
+    return {
+      ...model,
+      // Direct exposure also advertises Codex's own write tool. File edits must keep going
+      // through the dsh_tools bridge so DSH approvals and the workspace file policy stay in
+      // charge, so the patched models drop apply_patch from their surface.
+      ...(direct ? { tool_mode: 'direct', apply_patch_tool_type: null } : {}),
+      // Codex advertises spawn_agent / followup_task / wait_agent / list_agents from the
+      // model's own `multi_agent_version`, not from `features.multi_agent`: in CLI 0.176+
+      // the feature is deprecated and stays enabled, so the flag no longer removes the
+      // collaboration toolset. A model that keeps it can spawn a sub-agent mid-turn; the
+      // app-server then reports `subAgentActivity` items the DSH adapter must stop, aborting
+      // the whole turn. Clearing the version removes the tools and their delegation
+      // instructions, keeping all tool use on the dsh_tools bridge.
+      ...(delegated ? { multi_agent_version: null, multi_agent_reasoning_effort: null } : {}),
+    };
   });
   if (!patched) return { catalog: null, patched: 0 };
   return { catalog: { ...catalog, models: next }, patched };

@@ -30,6 +30,7 @@
 ## 安全边界
 
 - 启动参数禁用原生 shell/文件/web_search；仅当本地 bridge 启用且事件 server 精确为 `dsh_tools` 时接受 MCP，其余 native 动作通知会中止本轮。通知不能证明此前未发生执行。插件不改用户 `config.toml` 中的 `mcp_servers` 配置，并在启动时校验 `config/read` 返回的 `mcp_servers`（无本地 bridge 时同样禁用 `dsh_tools`），发现未屏蔽服务时自动重试禁用一次否则 fail-closed 拒绝启动；本插件提供的 DSH 工具仍由宿主权限与审批管理。
+- 插件生成的模型目录补丁除了改用直连工具面（`tool_mode: direct`）外，还会清除每个模型上的 `multi_agent_version`：CLI 0.176+ 起 `multi_agent` 已是 deprecated 且仍默认开启，单靠 `features.multi_agent=false` 已移不掉 `spawn_agent` / `followup_task` / `wait_agent` / `list_agents` 等协作工具，模型可能中途派生子代理，随后 app-server 回传的 `subAgentActivity` 项会被适配器判为越界动作而中止整轮。清除后子代理工具与其派发指令一并消失，工具调用仍只走 `dsh_tools` 桥；若补丁无法写入（目录只读、CLI 不兼容等）则保持原工具面，此时仍以阻塞 `subAgentActivity` 的 fail-closed 行为为准。
 - 插件不读取 App Cookie 或账号令牌；仅在启动时读取 `auth.json` 判断是否存在 API Key（只保留布尔值，不保存、不外传凭据）。模型请求由本机 `codex app-server` 发起；可选本机回环中继只转发到本机 `billion-context` 或用户在 `config.toml` 中原配置的上游。插件不干扰 `dsh-codex-subscription`。请仅使用信任的官方 Codex CLI 二进制及配置。
 - 图片输入会内联进模型请求：本地附件由 DSH 缩放后转成 base64 data URL；DSH 侧若传入 `https://` 远程图片 URL，该 URL 会原样转发给 Codex 后端（可能包含带签名的私有链接）。敏感图片请以本地附件方式发送。
 - 单轮内联图片总量上限 16.1 MB（按字节计，约等于 12 MB 原始图片字节；单条 `https://` URL 上限 8 MiB 字符、其字节数同样计入该预算），超出时本轮以 `CODEX_REQUEST_REJECTED` 中止，不会触发传输层上限。
@@ -51,7 +52,7 @@ DSH 界面里的失败提示会带上稳定的 `code`，便于区分「Codex 越
 
 | code | 含义 | 是否可重试 |
 | --- | --- | --- |
-| `CODEX_NATIVE_ACTION` | Codex 试图执行文本聊天之外的越界动作（diff、hook、审批、sandbox 等），本轮已中止 | 否，需重启对话 |
+| `CODEX_NATIVE_ACTION` | Codex 试图执行文本聊天之外的越界动作（diff、hook、审批、sandbox、Codex 子代理活动 `subAgentActivity` 等），本轮已中止 | 否，需重启对话 |
 | `CODEX_PROTOCOL_MISMATCH` | app-server 返回了插件未识别的数据结构，或 config/read、thread 等返回值与请求不符（通常是 CLI 版本不兼容） | 否，检查 CLI 版本 |
 | `CODEX_MODEL_REROUTED` | Codex 服务端中途改派了模型 | 否 |
 | `SERVER` | Codex 服务端过载或内部错误 | 否 |

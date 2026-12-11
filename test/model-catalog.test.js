@@ -50,6 +50,32 @@ test('patchCatalog returns a null catalog when nothing needs rewriting', () => {
   assert.deepEqual(patchCatalog({ models: 'nope' }), { catalog: null, patched: 0 });
 });
 
+test('patchCatalog drops the collaboration toolset from models that declare multi_agent_version', () => {
+  const input = cache([
+    { slug: 'direct', tool_mode: 'direct', multi_agent_version: 'v2', multi_agent_reasoning_effort: 'xhigh' },
+    { slug: 'code-mode', tool_mode: 'code_mode_only', multi_agent_version: 'v1', multi_agent_reasoning_effort: 'high' },
+    { slug: 'plain' },
+  ]);
+  const { catalog, patched } = patchCatalog(input);
+  assert.equal(patched, 2);
+  // Codex 0.176 advertises spawn_agent / followup_task / wait_agent from the model metadata,
+  // not from the (now deprecated, still enabled) multi_agent feature, so the rewrite must
+  // clear the version or a model-spawned sub-agent aborts the turn on subAgentActivity.
+  for (const slug of ['direct', 'code-mode']) {
+    const model = catalog.models.find(model => model.slug === slug);
+    assert.equal(model.multi_agent_version, null);
+    assert.equal(model.multi_agent_reasoning_effort, null);
+  }
+  // A direct-surface model keeps its tool mode; only the delegation keys are cleared.
+  assert.equal(catalog.models[0].tool_mode, 'direct');
+  assert.equal(Object.hasOwn(catalog.models[0], 'apply_patch_tool_type'), false);
+  assert.equal(catalog.models[1].tool_mode, 'direct');
+  assert.equal(catalog.models[1].apply_patch_tool_type, null);
+  assert.equal(Object.hasOwn(catalog.models[2], 'multi_agent_version'), false);
+  // The rewrite is stable: a second pass finds nothing left to patch.
+  assert.deepEqual(patchCatalog(catalog), { catalog: null, patched: 0 });
+});
+
 test('hasCodeModeOnly detects the code-mode marker', () => {
   assert.equal(hasCodeModeOnly([{ tool_mode: 'code_mode_only' }]), true);
   assert.equal(hasCodeModeOnly([{ tool_mode: 'direct' }, {}]), false);
