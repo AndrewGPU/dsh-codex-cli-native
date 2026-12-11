@@ -1,0 +1,42 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+
+const root = new URL('../', import.meta.url);
+const read = path => readFile(new URL(path, root), 'utf8');
+
+test('public npm metadata keeps host peers external and disables automatic host installation', async () => {
+  const pkg = JSON.parse(await read('package.json'));
+  assert.equal(pkg.name, 'dsh-codex-cli-native');
+  assert.notEqual(pkg.private, true);
+  assert.deepEqual(pkg.publishConfig, { access: 'public', registry: 'https://registry.npmjs.org/' });
+  assert.equal(pkg.repository.url, 'git+https://github.com/AndrewGPU/dsh-codex-cli-native.git');
+  assert.equal(pkg.engines.dsh, pkg.peerDependencies['@deepseek-ai/dsh-llm']);
+  assert.deepEqual(pkg.peerDependenciesMeta, {
+    '@deepseek-ai/dsh-llm': { optional: true },
+    '@deepseek-ai/schemastery': { optional: true },
+  });
+  assert.deepEqual(Object.keys(pkg.dependencies ?? {}), []);
+  assert.deepEqual(Object.keys(pkg.devDependencies ?? {}), []);
+  assert.deepEqual(pkg.bundledDependencies ?? pkg.bundleDependencies ?? [], []);
+  assert.deepEqual(pkg.scripts, { test: 'node --test' }, 'publishing and installation must not add lifecycle hooks');
+  assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml');
+});
+
+test('npm installation documentation and the exact shipped allowlist match the package version', async () => {
+  const pkg = JSON.parse(await read('package.json'));
+  const readme = await read('README.md');
+  const notesPath = `docs/release-notes-${pkg.version}.md`;
+  const notes = await read(notesPath);
+  assert.ok(readme.includes(`npm install ${pkg.name}@${pkg.version}`));
+  assert.ok(notes.includes(`npm install ${pkg.name}@${pkg.version}`));
+  assert.ok(readme.includes(`https://www.npmjs.com/package/${pkg.name}`));
+  assert.ok(readme.includes(notesPath));
+  assert.ok(readme.includes('不会自动向正在运行的 DSH 登记插件'));
+  assert.ok(readme.includes('64 位 SHA-256'));
+  assert.deepEqual(pkg.files, [
+    'index.js', 'client.js', 'src/', 'cordis.patch.yml', 'locale/', 'icon.svg',
+    'LICENSE', 'THIRD_PARTY_NOTICES.md', 'docs/licensing.md', 'docs/releasing.md',
+    'docs/market-entry.yml.example', 'docs/release-notes-0.2.6.md', notesPath,
+  ]);
+});

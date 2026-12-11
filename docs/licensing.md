@@ -1,6 +1,6 @@
 # 依赖、来源与公开分发许可审计
 
-核对日期：2026-12-12。对象：`dsh-codex-cli-native` `0.2.6` 的当前工作区，以及实际 macOS DSH `0.2.3-alpha.4` 的依赖。本文是基于明确分发边界的工程许可检查，不是对全部代码权属、所有宿主版本、App 再分发或服务条款作出的法律保证。
+核对日期：2026-12-12。对象：`dsh-codex-cli-native` `0.2.6` 的首次发布及 `0.2.7` 的 npm 分发配置补充，以及实际 macOS DSH `0.2.3-alpha.4` 的依赖。本文是基于明确分发边界的工程许可检查，不是对全部代码权属、所有宿主版本、App 再分发或服务条款作出的法律保证。
 
 ## 1. 结论及适用范围
 
@@ -13,7 +13,7 @@
 
 | 组件 | 本次可核对版本 / 使用方式 | 许可证据与判断 | 是否随插件分发 |
 | --- | --- | --- | --- |
-| 本插件实现、语言文件及简单终端 SVG | `0.2.6`；本仓库运行文件 | 本次为自有内容添加根 MIT；未把其他软件、账号或商标纳入授权 | 是 |
+| 本插件实现、语言文件及简单终端 SVG | `0.2.6` / `0.2.7`；本仓库运行文件 | 本次为自有内容添加根 MIT；未把其他软件、账号或商标纳入授权 | 是 |
 | `@deepseek-ai/dsh-llm` | 实际宿主 `0.2.3-alpha.4`；继承 / 使用宿主 `LlmAdapter` API | 实际发行包的 `package.json` 声明 MIT，`LICENSE` 为 `Copyright (c) 2026 DeepSeek` | 否，宿主 peer |
 | `@deepseek-ai/schemastery` | 实际宿主 `3.20.0-alpha.3`；配置 Schema API | 实际发行包的 `package.json` 声明 MIT，`LICENSE` 为 `Copyright (c) 2021-present Shigma` | 否，宿主 peer |
 | React | 实际前端 `19.3.1`；通过 ModuleLoader 的 `require('react')` 使用 | 实际 `dsh-client-ui-react/lib/client.react.js` 含 Meta MIT 头及 `exports.version` 字面值；精确 `v19.3.1` 许可全文已核对，不从后端根 React 包缺失推断 | 否 |
@@ -24,6 +24,8 @@
 | `dsh-agy-link` | 本机可核对发行版 `0.6.158`；配置及文档中明确的桥接设计参考 | 实际发行包随附 MIT，`Copyright (c) 2026 dsh-agy-link contributors`；已保守完整保留声明，不抹去原权利人 | 不捆绑其包或资源，保留参考署名 |
 
 本仓库没有 `dependencies`、`devDependencies` 或 vendored SDK，也没有构建 / 安装脚本。运行文件的外部导入只有两项后端宿主 peer、前端宿主 React，以及 Node 内建模块；其他相对导入指向本仓库文件。MCP / JSON-RPC 协议名、消息字段及运行时读取的模型数据不是本次复制分发第三方 SDK 的证据。
+
+`0.2.7` 仅增加 npm / 市场分发元数据、说明和保护测试，不新增运行依赖或捆绑内容；两个宿主 peer 在安装器层面标为 optional，以避免 npm 自动复制宿主，并未移除运行时 API 要求或放宽兼容范围。npm 与 GitHub 安装归档都保留同样的 MIT、第三方全文和显著出处要求；新增分发渠道不扩大第三方再分发权，也不包含用户配置。
 
 ## 3. 可复核的本机证据
 

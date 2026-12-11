@@ -4,11 +4,11 @@
 
 ## 公开发布信息
 
-- **维护者**：andrew <freegpu1@gmail.com>；包名 `dsh-codex-cli-native`，当前版本 `0.2.6`。
-- **分发方式**：推荐 GitHub 源码 / Release 归档 + awesome-dsh-plugin 社区收录；不强制发布 npm，上传 GitHub 不会自动上架。
+- **维护者**：andrew <freegpu1@gmail.com>；包名 `dsh-codex-cli-native`，当前版本 `0.2.7`；`v0.2.6` 保留为首个正式 GitHub Release。
+- **分发方式**：npm registry + GitHub 源码 / Release 归档 + awesome-dsh-plugin 社区收录。公开包名为 `dsh-codex-cli-native`，npm 是否已可用以 registry 的实际版本为准；npm / GitHub 发布不会自动通过社区审核。
 - **许可证**：本插件自有代码采用 [MIT](LICENSE)，允许使用、修改及分发，须保留版权和许可声明。参考来源、宿主依赖与外部程序的边界见 [第三方声明](THIRD_PARTY_NOTICES.md) 和 [依赖许可审计](docs/licensing.md)；根许可证不重新授权 DSH、React、Codex、ChatGPT.app 或其他外部软件，也不授予账号、服务或商标使用权。
 - **仓库信息**：[AndrewGPU/dsh-codex-cli-native](https://github.com/AndrewGPU/dsh-codex-cli-native)、[Issues](https://github.com/AndrewGPU/dsh-codex-cli-native/issues)；正式版本、固定源码及归档摘要见 [GitHub Releases](https://github.com/AndrewGPU/dsh-codex-cli-native/releases)。
-- **作者发布材料**：[发布与收录指南](docs/releasing.md)、[社区投稿 YAML 模板](docs/market-entry.yml.example)、[0.2.6 发布说明](docs/release-notes-0.2.6.md)。插件自有代码为 MIT；第三方声明随归档保留。Release 与社区收录相互独立，审核和市场同步状态须另行核对。
+- **作者发布材料**：[发布与收录指南](docs/releasing.md)、[社区投稿 YAML 模板](docs/market-entry.yml.example)、[0.2.7 发布说明](docs/release-notes-0.2.7.md)、[0.2.6 首发说明](docs/release-notes-0.2.6.md)。插件自有代码为 MIT；第三方声明随归档保留。Release 与社区收录相互独立，审核和市场同步状态须另行核对。
 
 ## 可选集成出处
 
@@ -26,15 +26,29 @@
 
 - **先准备 DSH 和 Codex CLI**：本插件是适配器，不附带 Codex 可执行文件，也不会替你下载 CLI、登录 ChatGPT 或配置 API Key。请先通过可信官方渠道安装 Codex CLI，并在其自身环境中完成鉴权或自定义 Provider 配置，确认 `codex app-server` 可启动。已对 macOS `ChatGPT.app` 内 `codex-cli 0.177.0-alpha.2.1` 完成隔离初始化 / 无登录验收（临时 `CODEX_HOME`、文件凭据存储），未读取现有账号、未发模型请求；这不等于实际账户聊天或所有模型均已实测，也不承诺 Windows 支持。
 - **宿主兼容性**：已验收宿主为 DSH `0.2.3-alpha.4`，由宿主提供同版 `@deepseek-ai/dsh-llm` 与 `@deepseek-ai/schemastery` `3.20.0-alpha.3`。当前 `engines.dsh` 与 `dsh-llm` peer 声明均为 `>=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3`，schemastery peer 为 `~3.19.0 || ~3.20.0-alpha.3`。**声明范围不等于范围内所有版本均已实测**；新增 DSH 预发布分支以已验收的 `alpha.4` 为下限，不声明 `alpha.1` 支持。实际安装以包的声明及宿主检查为准。
-- **依赖边界**：插件没有 npm runtime `dependencies`，官方 host peers 由 DSH 提供；不要为加载插件复制一套宿主包。`billion-context` 是可选增强，不是安装前置，未运行时自动直连。
+- **依赖边界**：插件没有 npm runtime `dependencies`，官方 host peers 由 DSH 提供；安装器层面将这两项 peer 标为 optional，避免 npm 在空目录自动复制一套宿主。这不表示运行时可缺少 DSH / peer API，也不放宽版本范围。`billion-context` 是可选增强，不是安装前置，未运行时自动直连。
 
 ## 安装入口（终端用户）
 
-### 市场一键安装（收录并同步后）
+### npm 安装
 
-若你的 DSH 已启用 **dsh-market / dsh-m**，在其社区目录搜索 `dsh-codex-cli-native`，核对仓库、版本及兼容性后点击安装，并按宿主提示重新加载或重启。**本仓库尚未确认已上架**；搜索不到不代表本地插件不可用，也不要安装名字相近但来源不同的条目。
+npm registry 出现该版本后，可用公开包名安装（不是 GitHub 仓库地址）：
 
-「一键安装」只负责安装 DSH 插件，不包含安装 Codex CLI、账号登录或模型额度。市场可能使用缓存，社区 PR 合并也不等于立即出现在所有客户端。DSH 原生 **插件 → 发现 → 索引源** 与 dsh-market 社区目录是不同入口；GitHub-only 插件需要相应社区条目或作者提供的自定义 format-1 索引，不能假设会进入社区的 npm 索引导出。
+```bash
+npm install dsh-codex-cli-native@0.2.7
+```
+
+包页面：[dsh-codex-cli-native](https://www.npmjs.com/package/dsh-codex-cli-native)。也可用 `npm view dsh-codex-cli-native version` 查询 registry 当前版本。包中只有插件代码、声明和资源，不安装 CLI、宿主或用户配置。
+
+注意：在任意项目目录运行 `npm install` 只下载包，不会自动向正在运行的 DSH 登记插件。推荐通过下述市场入口安装；若自行用 npm 下载，请在 DSH **插件 → 添加插件** 加载对应的 `node_modules/dsh-codex-cli-native` bundle 目录，并按宿主提示重载。不要使用全局安装，也不要混用 npm 去改写 DSH 由 pnpm 管理的日常 profile / 锁文件。
+
+### 市场一键安装（收录、npm 映射并同步后）
+
+若你的 DSH 已启用 **dshmarket / dsh-m**，在其社区目录搜索 `dsh-codex-cli-native`，核对仓库、版本及兼容性后点击安装，并按宿主提示重新加载或重启。**本仓库尚未确认已上架**；搜索不到不代表包不可安装，也不要安装名字相近但来源不同的条目。
+
+两个市场共用社区收录，但安装器不同：dshmarket 在有效 npm 映射存在时优先用 npm，否则可使用 Release tarball；dsh-m 的 npm 安装路径依赖社区生成目录中的 npm 包名与版本映射，单纯合并 GitHub-only 条目不够。本仓库 GitHub 使用 64 位 SHA-256，而旧版 dsh-m 的 GitHub 安装路径只接受 40 位 SHA；应选择已关联的 **npm 版本**，不能截断提交号或强行改用 GitHub 安装。npm 关联、目录发布和客户端缓存刷新均须另行验证；作者须按 [npm 关联与同步流程](docs/releasing.md#npm-关联及目录发布必须另行验收) 完成探测、目录新版本发布和实际 npm 字段核对，不能只改社区源 YAML。
+
+「一键安装」只负责安装 DSH 插件，不包含安装 Codex CLI、账号登录或模型额度。市场可能使用缓存，社区 PR 合并也不等于立即出现在所有客户端。DSH 原生 **插件 → 发现 → 索引源** 与社区市场是不同入口；有 npm 分发也不代表未经收录和生成便自动出现在 Discover。
 
 ### 本地目录安装（未收录时）
 
@@ -119,4 +133,4 @@ ELECTRON_RUN_AS_NODE=1 "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSe
 
 测试不读取用户账号，不发送真实模型请求。
 
-发布准备验收：2026-12-11 首次默认基线为 252 项、251 通过、0 失败、1 跳过（隔离真实 CLI 初始化测试默认需 `DSH_TEST_CODEX_EXECUTABLE` 显式开启）；2026-12-12 补齐公开材料后显式开启为 252/252 通过。随后补齐许可证及 3 项许可保护测试，再使用 macOS App Electron 运行时、真实宿主 peers 与上述 `codex-cli 0.177.0-alpha.2.1` 复验，全套 **255 通过、0 失败、0 跳过**（约 6.8 秒）。真实 CLI 部分仅验证临时账户目录下初始化并返回未登录，不代表真实账户聊天或全部模型可用。正式发版前增加发布材料一致性测试，同样条件下全套 **256 通过、0 失败、0 跳过**（约 6.8 秒）。
+发布准备验收：2026-12-11 首次默认基线为 252 项、251 通过、0 失败、1 跳过（隔离真实 CLI 初始化测试默认需 `DSH_TEST_CODEX_EXECUTABLE` 显式开启）；2026-12-12 补齐公开材料后显式开启为 252/252 通过。随后补齐许可证及 3 项许可保护测试，再使用 macOS App Electron 运行时、真实宿主 peers 与上述 `codex-cli 0.177.0-alpha.2.1` 复验，全套 **255 通过、0 失败、0 跳过**（约 6.8 秒）。真实 CLI 部分仅验证临时账户目录下初始化并返回未登录，不代表真实账户聊天或全部模型可用。正式发版前增加发布材料一致性测试，同样条件下全套 **256 通过、0 失败、0 跳过**（约 6.8 秒）。`0.2.7` 增加 2 项 npm 分发保护测试后，同样条件下 **258 通过、0 失败、0 跳过**（约 6.8 秒）；不扩大真实 CLI 与账号验收范围。
