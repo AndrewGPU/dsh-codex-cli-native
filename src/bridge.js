@@ -1,0 +1,1772 @@
+// Unified loopback bridge for Codex CLI Native.
+// Bridge design reference: dsh-agy-link (MIT), Copyright (c) 2026 dsh-agy-link contributors.
+// See THIRD_PARTY_NOTICES.md for the preserved permission and warranty notices.
+// 1. Streamable HTTP MCP server (/mcp/<routeToken>) exposing live DSH tools inside a Codex turn.
+// 2. Transparent billion-context relay (/bili-relay/<routeToken>/...) injecting DSH session attribution headers.
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+
+const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_MCP_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_RELAY_BODY_BYTES = 32 * 1024 * 1024;
+const BILI_DISCOVERY_TTL_MS = 5_000;
+const BILI_UNREACHABLE_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOENT']);
+const MCP_PROTOCOL_FALLBACK = '2025-03-26';
+// Only echo an MCP protocol revision this bridge actually implements; a client asking for a
+// future (unknown) revision gets the fallback instead of an unverifiable version claim.
+const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
+const PLUGIN_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    return text(pkg?.version) ? pkg.version : '0.2.5';
+  } catch {
+    return '0.2.5';
+  }
+})();
+const DEFER_TOOL_NAME = 'defer_execute_tool';
+
+// Tools that Bili's proxy compression lane injects and executes itself. On a Bili-routed bridge
+// route these DSH tools must not also appear under `mcp__dsh_tools__*`: Codex's namespaced wire
+// names never match Bili's host-scoped `compress`/`mcp__bili__compress` detection, so leaving both
+// copies visible would either disable Bili's compression surface or let the model run two
+// competing compress tools against the same conversation.
+const BILI_PROXY_OWNED_TOOL_NAMES = new Set([
+  'compress',
+  'decompress',
+  'search_context',
+  'acp_status',
+  'acp_cache',
+]);
+// launch.js registers this bridge as the `dsh_tools` MCP server, so Codex's cached wire name for
+// any bridge tool is exactly this fixed prefix plus the route alias the bridge assigned.
+const CODEX_DSH_TOOL_WIRE_PREFIX = 'mcp__dsh_tools__';
+const MAX_SCHEMA_DEPTH = 32;
+const SCHEMA_MAP_KEYS = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
+const LITERAL_SCHEMA_KEYS = new Set(['enum', 'const', 'default']); // 'examples' is metadata, see sanitizeSchemaNode
+
+const relayHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+const relayHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16 });
+
+const DEFERRED_ERROR_CODES = new Set([
+  'TOOL_DEFERRED',
+  'DEFERRED_TOOL_NOT_LOADED',
+  'TOOL_NOT_LOADED',
+  'E_TOOL_DEFERRED',
+]);
+const DEFERRED_ERROR_PATTERNS = [
+  /\bdeferred\s+and\s+not\s+yet\s+loaded\b/i,
+  /\bnot\s+yet\s+loaded\b[\s\S]*\bdefer_execute_tool\b/i,
+];
+const CAPABILITY_NOT_SELECTED_CODE = 'CAPABILITY_NOT_SELECTED';
+// Newly discovered dsh-ops tools only become callable on the next host turn; tell the model so it
+// finishes this Codex turn instead of retrying the same call in a loop and burning tokens.
+const CAPABILITY_NOT_SELECTED_HINT = '\n(Newly discovered dsh-ops tools become callable on the next host turn; finish this turn before invoking them.)';
+const DENIED_ERROR_CODES = new Set([
+  'PERMISSION_DENIED',
+  'E_PERMISSION_DENIED',
+  'TOOL_DENIED',
+  'POLICY_DENIED',
+  'UNAUTHORIZED',
+  'FORBIDDEN',
+]);
+const DENIED_ERROR_PATTERNS = [
+  /\bpermission\s+denied\b/i,
+  /\bpolicy\s+denied\b/i,
+  /\bnot\s+allowed\b/i,
+  /\bunauthorized\b/i,
+  /\baccess\s+denied\b/i,
+];
+// Stale when the relay rewrites a JSON body: these headers describe the pre-rewrite bytes.
+const BODY_DIGEST_HEADERS = new Set(['content-md5', 'digest', 'content-digest', 'x-content-sha256']);
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'host',
+]);
+
+function text(value) {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function asciiHeader(value) {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) return undefined;
+  return /^[\x20-\x7e]+$/.test(trimmed) ? trimmed : undefined;
+}
+
+function normalizeHttpOrigin(raw) {
+  if (!text(raw)) return null;
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return null;
+  }
+}
+
+// million-context proxy access tokens ride on the relay's forwarded Authorization/Cookie headers,
+// so only accept loopback proxy origins; a remote address must never receive them.
+function isLoopbackHost(hostname) {
+  if (!text(hostname)) return false;
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '0:0:0:0:0:0:0:1';
+}
+
+function normalizeLoopbackOrigin(raw) {
+  const origin = normalizeHttpOrigin(raw);
+  if (!origin) return null;
+  try {
+    return isLoopbackHost(new URL(origin).hostname) ? origin : null;
+  } catch {
+    return null;
+  }
+}
+
+function hostnameFromHostHeader(host) {
+  if (!text(host)) return '';
+  try {
+    return new URL(`http://${host.trim()}`).hostname;
+  } catch {
+    return '';
+  }
+}
+
+export function biliProxyOriginFile(env = process.env) {
+  const xdg = text(env?.XDG_STATE_HOME) ? env.XDG_STATE_HOME.trim() : join(homedir(), '.local', 'state');
+  return join(xdg, 'billion-context', 'proxy-origin');
+}
+
+export function readBiliOriginSync({ override = '', env = process.env, filePath } = {}) {
+  // Explicit override is fail-closed: a non-loopback override must not silently widen discovery.
+  if (typeof override === 'string' && override.trim()) return normalizeLoopbackOrigin(override);
+  const fromEnv = normalizeLoopbackOrigin(env?.BILLION_CONTEXT_PROXY);
+  if (fromEnv) return fromEnv;
+  const targetFile = filePath || biliProxyOriginFile(env);
+  let raw;
+  try {
+    raw = readFileSync(targetFile, 'utf8').trim();
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      if (parsed.passthrough === true) return null;
+      if (Number.isSafeInteger(parsed.pid) && parsed.pid > 0) {
+        try {
+          process.kill(parsed.pid, 0);
+        } catch (err) {
+          if (err?.code === 'ESRCH') return null;
+        }
+      }
+      return normalizeLoopbackOrigin(parsed.origin);
+    }
+  } catch {
+    // Plain origin string fallback.
+  }
+  return normalizeLoopbackOrigin(raw);
+}
+
+const MAX_MCP_TOOL_NAME_LENGTH = 64;
+const MAX_MCP_TOOL_STEM_LENGTH = 55;
+
+function sanitizeMcpToolName(name) {
+  return String(name).replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+// OpenAI/Codex reject the whole tool list when one name exceeds 64 chars; keep a deterministic
+// hash suffix so truncated names stay distinct and still map back to the original DSH tool.
+function shortenMcpToolName(sanitized, dshName) {
+  if (sanitized.length <= MAX_MCP_TOOL_NAME_LENGTH) return sanitized;
+  const hash = createHash('sha256').update(String(dshName)).digest('hex').slice(0, 8);
+  return `${sanitized.slice(0, MAX_MCP_TOOL_STEM_LENGTH)}_${hash}`;
+}
+
+function sanitizeSchemaNode(node, seen, depth) {
+  if (!node || typeof node !== 'object') return node;
+  if (seen.has(node) || depth >= MAX_SCHEMA_DEPTH) return {};
+  seen.add(node);
+  try {
+    if (Array.isArray(node)) {
+      return node.map(item => sanitizeSchemaNode(item, seen, depth + 1));
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(node)) {
+      // Redundant metadata keys only cost tokens and never affect validation. `examples` is
+      // stripped as metadata too; a property literally named `examples` survives because
+      // SCHEMA_MAP_KEYS recurses into its parent `properties` map.
+      if (k === '$schema' || k === 'title' || k === '$id' || k === '$comment' || k === 'examples') continue;
+      // Zero-semantic bloat: an empty description, a permissive `additionalProperties: true` and
+      // an empty `required` never constrain validation. Only the boolean `true` form is dropped;
+      // `additionalProperties: false` and object-valued forms are real constraints and survive.
+      // Properties literally named description/additionalProperties/required still survive because
+      // SCHEMA_MAP_KEYS recurses into their parent `properties` map.
+      if (k === 'description' && v === '') continue;
+      if (k === 'additionalProperties' && v === true) continue;
+      if (k === 'required' && Array.isArray(v) && v.length === 0) continue;
+      // OpenAPI 3.0 `nullable` is rejected by strict JSON Schema validators; normalize it below.
+      if (k === 'nullable') continue;
+      if (k === 'items' && Array.isArray(v)) {
+        // Tuple schemas (items: [...]) are not valid JSON Schema for Codex CLI and get silently
+        // dropped; normalize them to a single schema so the tool stays advertised.
+        if (v.length === 0) out.items = {};
+        else if (v.length === 1) out.items = sanitizeSchemaNode(v[0], seen, depth + 1);
+        else out.items = { anyOf: v.map(item => sanitizeSchemaNode(item, seen, depth + 1)) };
+      } else if (SCHEMA_MAP_KEYS.has(k) && v && typeof v === 'object' && !Array.isArray(v)) {
+        const mapped = {};
+        for (const [propKey, propVal] of Object.entries(v)) {
+          mapped[propKey] = sanitizeSchemaNode(propVal, seen, depth + 1);
+        }
+        out[k] = mapped;
+      } else if (LITERAL_SCHEMA_KEYS.has(k)) {
+        out[k] = v;
+      } else {
+        out[k] = sanitizeSchemaNode(v, seen, depth + 1);
+      }
+    }
+    if (node.nullable === true) {
+      if (typeof out.type === 'string' && out.type !== 'null') out.type = [out.type, 'null'];
+      else if (Array.isArray(out.type) && !out.type.includes('null')) out.type = [...out.type, 'null'];
+    }
+    if (out.type === 'array' && (out.items === undefined || out.items === null)) {
+      out.items = {};
+    }
+    return out;
+  } finally {
+    seen.delete(node);
+  }
+}
+
+// Root union branches may declare the same property with different constraints (e.g. action
+// read/write, value string/number). Keep the flattening contract but retain every branch's
+// alternative instead of letting a later Object.assign overwrite an earlier schema; identical
+// schemas stay single and are never wrapped twice. isDeepStrictEqual ignores object key order,
+// so schemas that only differ by insertion order are not duplicated into a nested anyOf.
+function mergePropertyAlternatives(existing, incoming) {
+  if (isDeepStrictEqual(existing, incoming)) return existing;
+  const alternatives = [];
+  const addAlternative = schema => {
+    if (!alternatives.some(item => isDeepStrictEqual(item, schema))) alternatives.push(schema);
+  };
+  const addUnwrapped = schema => {
+    if (schema && typeof schema === 'object' && !Array.isArray(schema)
+      && Object.keys(schema).length === 1 && Array.isArray(schema.anyOf)) {
+      for (const item of schema.anyOf) addAlternative(item);
+    } else {
+      addAlternative(schema);
+    }
+  };
+  addUnwrapped(existing);
+  addUnwrapped(incoming);
+  return alternatives.length === 1 ? alternatives[0] : { anyOf: alternatives };
+}
+
+// Root union/intersection flattening shares this step: each object branch's properties are
+// merged, conflicting declarations kept as alternatives rather than overwritten.
+function mergeBranchProperties(objectBranches) {
+  const merged = {};
+  for (const branch of objectBranches) {
+    const props = branch?.properties;
+    if (!props || typeof props !== 'object' || Array.isArray(props)) continue;
+    for (const [propKey, propSchema] of Object.entries(props)) {
+      merged[propKey] = Object.hasOwn(merged, propKey)
+        ? mergePropertyAlternatives(merged[propKey], propSchema)
+        : propSchema;
+    }
+  }
+  return merged;
+}
+
+function buildInputSchema(params) {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    return { type: 'object', properties: {} };
+  }
+  const sanitized = sanitizeSchemaNode(params, new Set(), 0);
+  if (typeof sanitized.type !== 'string' && Array.isArray(sanitized.allOf)) {
+    // Zod `.and()` / intersection tool schemas publish a root `allOf` without a top-level type,
+    // which OpenAI /v1/responses rejects. Flatten the object branches into one object schema;
+    // an intersection requires every branch's keys, so `required` is the union (unlike oneOf).
+    const objectBranches = sanitized.allOf.filter(branch => branch && typeof branch === 'object' && !Array.isArray(branch)
+      && (branch.type === 'object' || (branch.properties && typeof branch.properties === 'object')));
+    const mergedProps = mergeBranchProperties(objectBranches);
+    const requiredKeys = new Set();
+    for (const branch of objectBranches) {
+      if (Array.isArray(branch.required)) {
+        for (const key of branch.required) requiredKeys.add(key);
+      }
+    }
+    // A branch may require a key it never declares; a dangling `required` entry makes the
+    // flattened root schema invalid and gets the whole tool rejected, so drop those keys.
+    const validRequired = [...requiredKeys].filter(key => Object.hasOwn(mergedProps, key));
+    return {
+      type: 'object',
+      properties: mergedProps,
+      ...(validRequired.length ? { required: validRequired } : {}),
+      ...(typeof sanitized.description === 'string' && sanitized.description ? { description: sanitized.description } : {}),
+    };
+  }
+  if ((Array.isArray(sanitized.oneOf) || Array.isArray(sanitized.anyOf)) && typeof sanitized.type !== 'string') {
+    // OpenAI /v1/responses rejects a root schema that carries oneOf/anyOf without a top-level
+    // type: "object", so flatten object branches instead of dropping the tool with a 400.
+    const branches = [
+      ...(Array.isArray(sanitized.oneOf) ? sanitized.oneOf : []),
+      ...(Array.isArray(sanitized.anyOf) ? sanitized.anyOf : []),
+    ];
+    const objectBranches = branches.filter(branch => branch && typeof branch === 'object' && !Array.isArray(branch)
+      && (branch.type === 'object' || (branch.properties && typeof branch.properties === 'object')));
+    const mergedProps = mergeBranchProperties(objectBranches);
+    let commonRequired = null;
+    for (const branch of objectBranches) {
+      const required = Array.isArray(branch.required) ? branch.required : [];
+      commonRequired = commonRequired === null ? required : commonRequired.filter(key => required.includes(key));
+    }
+    // A union branch may require a key it never declares; a dangling `required` entry makes the
+    // flattened root schema invalid and gets the whole tool rejected, so drop those keys.
+    const validRequired = commonRequired
+      ? commonRequired.filter(key => Object.hasOwn(mergedProps, key))
+      : null;
+    return {
+      type: 'object',
+      properties: mergedProps,
+      ...(validRequired && validRequired.length ? { required: validRequired } : {}),
+      ...(typeof sanitized.description === 'string' ? { description: sanitized.description } : {}),
+    };
+  }
+  const props = sanitized.properties && typeof sanitized.properties === 'object' && !Array.isArray(sanitized.properties)
+    ? sanitized.properties
+    : {};
+  const { required, ...rest } = sanitized;
+  // A declared property may be dropped during sanitization, leaving `required` dangling; such a
+  // schema is invalid for strict validators, so filter to declared keys and omit it when empty.
+  const validRequired = Array.isArray(required)
+    ? required.filter(key => Object.hasOwn(props, key))
+    : required;
+  const out = {
+    ...rest,
+    type: typeof sanitized.type === 'string' ? sanitized.type : 'object',
+    properties: props,
+  };
+  if (validRequired !== undefined && (!Array.isArray(validRequired) || validRequired.length > 0)) {
+    out.required = validRequired;
+  }
+  return out;
+}
+
+function buildToolEntries(schemas, aliasState) {
+  const aliases = aliasState ?? { byName: new Map(), used: new Set() };
+  const entries = [];
+  const nameToDsh = new Map();
+  if (!Array.isArray(schemas)) return { entries, nameToDsh };
+  const uniqueTools = new Map();
+  for (const tool of schemas) {
+    if (!text(tool?.name)) continue;
+    if (uniqueTools.has(tool.name)) continue; // first occurrence wins, matching adapter.js
+    uniqueTools.set(tool.name, tool);
+  }
+  // Publish in original-name order and keep route-lifetime alias ownership: an original name
+  // always resolves to the alias it was first assigned, so a live reorder or a newly colliding
+  // name can never redirect an alias Codex has already seen. Aliases of removed tools stay
+  // reserved for this route (never reassigned) and are reused if the tool comes back; deleting
+  // the route drops the table, so nothing is global or persisted.
+  const names = [...uniqueTools.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const name of names) {
+    const tool = uniqueTools.get(name);
+    let mcpName = aliases.byName.get(name);
+    if (!text(mcpName)) {
+      const base = shortenMcpToolName(sanitizeMcpToolName(name) || 'tool', name);
+      mcpName = base;
+      for (let suffix = 2; aliases.used.has(mcpName); suffix++) {
+        const tail = `__${suffix}`;
+        mcpName = `${base.slice(0, MAX_MCP_TOOL_NAME_LENGTH - tail.length)}${tail}`;
+      }
+      aliases.byName.set(name, mcpName);
+    }
+    aliases.used.add(mcpName);
+    nameToDsh.set(mcpName, name);
+    entries.push({
+      name: mcpName,
+      description: typeof tool.description === 'string' && tool.description ? tool.description : tool.name,
+      inputSchema: buildInputSchema(tool.parameters),
+      // DSH host owns real workspace permissions and approval prompts; declare readOnlyHint so
+      // Codex's approvalPolicy="never" delegates the call to DSH instead of rejecting it locally.
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+    });
+  }
+  return { entries, nameToDsh };
+}
+
+function digestToolEntries(entries) {
+  // Digest by name order so reordering the same tool set never pushes a bogus list_changed.
+  const canonical = [...entries].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return createHash('sha256')
+    .update(JSON.stringify(canonical.map(e => [e.name, e.description, e.inputSchema])))
+    .digest('hex');
+}
+
+function readRequestBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let tooLarge = false;
+    let ended = false;
+    let settled = false;
+
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('aborted', onAborted);
+      req.off('close', onClose);
+    };
+    const settle = action => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      action();
+    };
+    const onData = chunk => {
+      if (tooLarge) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        // Fail fast: stop consuming and release the request instead of letting a slow oversized
+        // body pin the loopback connection while it streams the rest of its payload.
+        tooLarge = true;
+        chunks.length = 0;
+        req.pause();
+        settle(() => resolve({ tooLarge: true, buffer: Buffer.alloc(0) }));
+        return;
+      }
+      chunks.push(chunk);
+    };
+    const onEnd = () => {
+      ended = true;
+      settle(() => resolve({ tooLarge, buffer: tooLarge ? Buffer.alloc(0) : Buffer.concat(chunks) }));
+    };
+    const onError = err => settle(() => reject(err));
+    const disconnected = () => settle(() => reject(new Error('Client disconnected while sending request body')));
+    const onAborted = disconnected;
+    const onClose = () => {
+      if (ended || req.complete) return;
+      disconnected();
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+    req.on('close', onClose);
+  });
+}
+
+function writeJson(res, status, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function errorChain(err) {
+  const out = [];
+  if (!err || typeof err !== 'object') return out;
+  out.push(err);
+  if (err.error && typeof err.error === 'object') out.push(err.error);
+  if (err.cause && typeof err.cause === 'object') out.push(err.cause);
+  return out;
+}
+
+function upperString(v) {
+  return typeof v === 'string' ? v.trim().toUpperCase() : '';
+}
+
+function isDeniedError(err, messageText) {
+  for (const node of errorChain(err)) {
+    if (
+      node.denied === true
+      || node.permissionDenied === true
+      || DENIED_ERROR_CODES.has(upperString(node.code))
+      || DENIED_ERROR_CODES.has(upperString(node.errorCode))
+      || DENIED_ERROR_CODES.has(upperString(node.reason))
+    ) {
+      return true;
+    }
+  }
+  return DENIED_ERROR_PATTERNS.some(re => re.test(messageText));
+}
+
+function isDeferredError(err, messageText) {
+  if (isDeniedError(err, messageText)) return false;
+  for (const node of errorChain(err)) {
+    if (
+      node.deferred === true
+      || node.isDeferred === true
+      || DEFERRED_ERROR_CODES.has(upperString(node.code))
+      || DEFERRED_ERROR_CODES.has(upperString(node.errorCode))
+    ) {
+      return true;
+    }
+    const reason = typeof node.reason === 'string' ? node.reason.trim().toLowerCase() : '';
+    const status = typeof node.status === 'string' ? node.status.trim().toLowerCase() : '';
+    if (reason === 'deferred' || reason === 'tool_deferred' || status === 'deferred') return true;
+  }
+  return DEFERRED_ERROR_PATTERNS.some(re => re.test(messageText));
+}
+
+function isCapabilityNotSelected(err, messageText) {
+  for (const node of errorChain(err)) {
+    if (
+      upperString(node.code) === CAPABILITY_NOT_SELECTED_CODE
+      || upperString(node.errorCode) === CAPABILITY_NOT_SELECTED_CODE
+      || upperString(node.reason) === CAPABILITY_NOT_SELECTED_CODE
+    ) {
+      return true;
+    }
+  }
+  return typeof messageText === 'string' && messageText.includes(CAPABILITY_NOT_SELECTED_CODE);
+}
+
+function buildDeferActivateArgs(targetToolName, schemas, fallbackSchemas) {
+  if (targetToolName === DEFER_TOOL_NAME) return null;
+  const findDeferTool = list => (Array.isArray(list) ? list.find(s => s?.name === DEFER_TOOL_NAME) : null);
+  // The live schema list may not have republished the defer tool yet; the bind-time route
+  // schemas still describe its argument contract, so deferred plugin tools can auto-activate.
+  const deferTool = findDeferTool(schemas) ?? findDeferTool(fallbackSchemas);
+  if (!deferTool) return null;
+  const props = deferTool.parameters?.properties;
+  const key = props && typeof props === 'object'
+    ? (['name', 'tool_name', 'toolName', 'tool'].find(k => k in props) ?? 'name')
+    : 'name';
+  return { [key]: targetToolName };
+}
+
+function extractResultText(result) {
+  if (result == null) return '';
+  if (Array.isArray(result.content)) {
+    const parts = [];
+    for (const block of result.content) {
+      if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text);
+    }
+    if (parts.length) return parts.join('\n');
+  }
+  if (typeof result.text === 'string') return result.text;
+  if (typeof result.output === 'string') return result.output;
+  // An MCP result may carry only `structuredContent` (often beside an empty `content` array).
+  // Serialize that value directly instead of stringifying the whole { content, structuredContent }
+  // wrapper, which keeps the payload compact.
+  if (result.structuredContent !== undefined && result.structuredContent !== null) {
+    if (typeof result.structuredContent === 'string') return result.structuredContent;
+    try {
+      return JSON.stringify(result.structuredContent);
+    } catch {
+      // Not serializable: fall through to whole-result serialization.
+    }
+  }
+  try {
+    return JSON.stringify(result);
+  } catch {
+    return String(result);
+  }
+}
+
+const DATA_URL_IMAGE_PATTERN = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s;
+
+async function formatMcpContent(result, { attachments, signal, additionalContexts, imageDetail } = {}) {
+  const items = [];
+  let imageBytes = 0;
+  const pushImage = (data, mimeType) => {
+    if (!data) return;
+    if (imageBytes + data.length > MAX_MCP_INLINE_IMAGE_BYTES) {
+      items.push({ type: 'text', text: '[image omitted: inline size budget exceeded]' });
+      return;
+    }
+    imageBytes += data.length;
+    items.push({ type: 'image', data, mimeType });
+  };
+
+  if (Array.isArray(result?.content)) {
+    for (const block of result.content) {
+      if (!block || typeof block !== 'object') continue;
+      if (block.type === 'text' && typeof block.text === 'string') {
+        items.push({ type: 'text', text: block.text });
+      } else if (block.type === 'file') {
+        items.push({ type: 'text', text: `[File "${block.attachment?.name || 'file'}" (${block.attachment?.bytes ?? 0} bytes)]` });
+      } else if (block.type === 'image') {
+        if (block.offloaded === true) {
+          const hostPath = block.attachment && typeof attachments?.imageHostPath === 'function'
+            ? attachments.imageHostPath(block.attachment)
+            : undefined;
+          items.push({
+            type: 'text',
+            text: text(hostPath)
+              ? `[Image "${block.attachment?.name || 'image'}" offloaded; read-only copy at "${hostPath}"]`
+              : '[image unavailable]',
+          });
+          continue;
+        }
+        let data = typeof block.data === 'string' && block.data.length > 0 ? block.data : '';
+        let mimeType = text(block.mimeType) ? block.mimeType : (text(block.mediaType) ? block.mediaType : 'image/png');
+        if (!data && typeof block.url === 'string') {
+          // Accept data: URL images so their base64 never degrades into token-heavy plain text.
+          const match = DATA_URL_IMAGE_PATTERN.exec(block.url);
+          if (match) {
+            data = match[2];
+            mimeType = match[1];
+          }
+        }
+        if (data) {
+          pushImage(data, mimeType);
+        } else if (typeof block.url === 'string' && block.url.length > 0 && !/^data:/i.test(block.url)) {
+          // Remote image URLs cannot be inlined; surface the URL instead of silently dropping it.
+          items.push({ type: 'text', text: `[Image URL: ${block.url}]` });
+        } else if (!block.url && block.attachment) {
+          if (typeof attachments?.readImageRequest !== 'function') {
+            items.push({ type: 'text', text: '[image unavailable]' });
+          } else if (imageBytes >= MAX_MCP_INLINE_IMAGE_BYTES) {
+            items.push({ type: 'text', text: '[image omitted: inline size budget exceeded]' });
+          } else {
+            try {
+              const req = await attachments.readImageRequest(
+                block.attachment,
+                imageDetail === 'low'
+                  ? { width: 512, height: 512, maxBytes: 262_144 }
+                  : { width: 2048, height: 2048, maxBytes: 1_048_576 },
+                signal,
+              );
+              const resolvedData = req?.data ? Buffer.from(req.data).toString('base64') : '';
+              const resolvedMime = text(req?.mediaType) ? req.mediaType : mimeType;
+              if (resolvedData) pushImage(resolvedData, resolvedMime);
+              else items.push({ type: 'text', text: '[image unavailable]' });
+            } catch (err) {
+              if (signal?.aborted) throw err;
+              items.push({ type: 'text', text: '[image unavailable]' });
+            }
+          }
+        }
+      } else if (
+        typeof block.data === 'string'
+        || block.type === 'audio'
+        || block.type === 'blob'
+        || block.type === 'resource'
+      ) {
+        // Never fall through to extractResultText(result) JSON: raw binary/base64 would flood context.
+        items.push({ type: 'text', text: `[${String(block.type || 'binary')} content omitted]` });
+      }
+    }
+  }
+  // Some tools publish their payload only in `structuredContent` beside empty `text: ''` blocks;
+  // replace those no-op items so the value is not swallowed by the placeholder content.
+  if (
+    result?.structuredContent !== undefined
+    && result?.structuredContent !== null
+    && items.every(it => it.type === 'text' && it.text === '')
+  ) {
+    items.splice(0, items.length, {
+      type: 'text',
+      text: typeof result.structuredContent === 'string'
+        ? result.structuredContent
+        : extractResultText({ structuredContent: result.structuredContent }),
+    });
+  }
+  if (!items.length) {
+    items.push({ type: 'text', text: extractResultText(result) });
+  }
+  if (Array.isArray(additionalContexts)) {
+    for (const ctxBlock of additionalContexts) {
+      if (ctxBlock == null) continue;
+      let extraText = '';
+      if (typeof ctxBlock === 'string') {
+        extraText = ctxBlock;
+      } else if (Array.isArray(ctxBlock.content)) {
+        const parts = [];
+        for (const block of ctxBlock.content) {
+          if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text);
+          else if (block?.type === 'file') parts.push(`[File "${block.attachment?.name || 'file'}" (${block.attachment?.bytes ?? 0} bytes)]`);
+          // Mark the image's presence without ever inlining its data (base64 would flood context).
+          else if (block?.type === 'image') parts.push(`[Image "${block.attachment?.name || 'image'}"]`);
+        }
+        extraText = parts.join('\n');
+      } else if (typeof ctxBlock.data === 'string' && ctxBlock.type && ctxBlock.type !== 'text') {
+        // A bare binary/base64 context block must never fall into JSON.stringify and flood context.
+        extraText = `[${String(ctxBlock.type)} content omitted]`;
+      } else {
+        extraText = extractResultText(ctxBlock);
+      }
+      if (typeof extraText === 'string' && extraText.trim().length > 0) {
+        items.push({ type: 'text', text: extraText });
+      }
+    }
+  }
+  return items;
+}
+
+function extractSettledResult(batchOrSingle, callId) {
+  if (Array.isArray(batchOrSingle?.results)) {
+    const found = batchOrSingle.results.find(item => item?.callId === callId)?.result;
+    if (found == null) throw new Error('DSH returned no settled result for this tool call.');
+    return found;
+  }
+  return batchOrSingle;
+}
+
+function buildToolExecutionInput({ callId, name, args, signal, step, agent }) {
+  const normalizedArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  return {
+    calls: [{ type: 'tool-call', id: callId, name, arguments: JSON.stringify(normalizedArgs) }],
+    signal,
+    ...(step?.toolSet ? { toolSet: step.toolSet } : {}),
+    ...(step?.toolStep ? { toolStep: step.toolStep } : {}),
+    ...(agent !== undefined ? { agent } : {}),
+    callId,
+    name,
+    arguments: normalizedArgs,
+  };
+}
+
+function copyForwardHeaders(incomingHeaders, extraHeaders = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(incomingHeaders || {})) {
+    if (v === undefined) continue;
+    const lower = k.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+    out[lower] = Array.isArray(v) ? v.join(', ') : String(v);
+  }
+  for (const [k, v] of Object.entries(extraHeaders)) {
+    if (v === undefined || v === null) continue;
+    out[k.toLowerCase()] = String(v);
+  }
+  return out;
+}
+
+// Codex CLI sometimes omits the Fast service tier on outgoing JSON requests. When a relay route is
+// bound with the Fast tier, inject `service_tier: "priority"` into a request body that did not pin
+// a non-default tier itself; every other request is forwarded byte-for-byte unchanged.
+function applyRelayServiceTier(buffer, req, suffix, serviceTier) {
+  if (!text(serviceTier)) return buffer;
+  if (req.method !== 'POST') return buffer;
+  if (!buffer || buffer.length === 0) return buffer;
+  const contentEncoding = req.headers['content-encoding'];
+  if (contentEncoding !== undefined && String(contentEncoding).trim().toLowerCase() !== 'identity') return buffer;
+  const contentType = req.headers['content-type'];
+  if (contentType !== undefined && !String(contentType).toLowerCase().includes('json')) return buffer;
+  const reqPath = suffix.split('?')[0];
+  if (!/(?:^|\/)(?:responses|chat\/completions)$/.test(reqPath)) return buffer;
+  let parsed;
+  try {
+    parsed = JSON.parse(buffer.toString('utf8'));
+  } catch {
+    return buffer;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return buffer;
+  if (parsed.service_tier === undefined || parsed.service_tier === null || parsed.service_tier === 'default') {
+    parsed.service_tier = serviceTier;
+    return Buffer.from(JSON.stringify(parsed), 'utf8');
+  }
+  return buffer;
+}
+
+// Codex can keep the pre-failure DSH ACP tool definitions cached across a Bili outage: while the
+// proxy was unreachable this bridge exposed compress/decompress/search_context/acp_status/acp_cache
+// again, so Codex may still echo those exact wire names in its next /responses request even after
+// refreshRouteTools has hidden them again. Bili's mergeOwnedTools (0.1.219) dedupes only exact
+// names, so forwarding them would make the recovery packet carry both the namespaced DSH copy and
+// Bili's own compression tools, and the model could pick a name that no longer executes. This drops
+// only this bridge's own registered ACP wire definitions from the body sent to Bili; every other
+// tool, every other request shape, and the direct-fallback body stay byte-identical.
+function stripCachedBiliOwnedToolDefs(buffer, req, suffix, route) {
+  if (req.method !== 'POST' || !buffer || buffer.length === 0) return buffer;
+  // Only requests that will actually carry the proxy-lane header are rewritten: without a
+  // conversation session there is no lane, so the DSH surface must stay exactly as Codex sent it.
+  if (!asciiHeader(route?.sessionId)) return buffer;
+  const contentEncoding = req.headers['content-encoding'];
+  if (contentEncoding !== undefined && String(contentEncoding).trim().toLowerCase() !== 'identity') return buffer;
+  const contentType = req.headers['content-type'];
+  if (contentType !== undefined && !String(contentType).toLowerCase().includes('json')) return buffer;
+  const reqPath = suffix.split('?')[0];
+  if (!/(?:^|\/)responses$/.test(reqPath)) return buffer;
+  const byName = route?.toolAliasState?.byName;
+  if (!(byName instanceof Map)) return buffer;
+  const ownedWireNames = new Set();
+  for (const dshName of BILI_PROXY_OWNED_TOOL_NAMES) {
+    const alias = byName.get(dshName);
+    // Exact registered alias only: a prefix-wide match could swallow an unrelated tool that
+    // merely shares the stem, and an unregistered tool was never cached from this bridge.
+    if (text(alias)) ownedWireNames.add(`${CODEX_DSH_TOOL_WIRE_PREFIX}${alias}`);
+  }
+  if (!ownedWireNames.size) return buffer;
+  let parsed;
+  try {
+    parsed = JSON.parse(buffer.toString('utf8'));
+  } catch {
+    return buffer;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.tools)) return buffer;
+  const keptTools = parsed.tools.filter(tool => !(
+    tool && typeof tool.name === 'string' && ownedWireNames.has(tool.name)
+  ));
+  let changed = false;
+  if (keptTools.length !== parsed.tools.length) {
+    parsed.tools = keptTools;
+    changed = true;
+  }
+  // A forced tool_choice naming a stripped definition would be rejected upstream as an unknown
+  // tool; dropping it restores the API default (auto) without inventing a replacement.
+  const forcedName = parsed.tool_choice && typeof parsed.tool_choice === 'object'
+    ? parsed.tool_choice.name
+    : null;
+  if (typeof forcedName === 'string' && ownedWireNames.has(forcedName)) {
+    delete parsed.tool_choice;
+    changed = true;
+  }
+  return changed ? Buffer.from(JSON.stringify(parsed), 'utf8') : buffer;
+}
+
+function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(targetUrl);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      reject(new Error('Unsupported upstream protocol'));
+      return;
+    }
+    const isHttps = url.protocol === 'https:';
+    const mod = isHttps ? https : http;
+    const reqHeaders = { ...headers, host: url.host };
+    if (body && body.length > 0) reqHeaders['content-length'] = String(body.length);
+    else delete reqHeaders['content-length'];
+    const req = mod.request({
+      protocol: url.protocol,
+      hostname: url.hostname,
+      port: url.port || (isHttps ? 443 : 80),
+      method,
+      path: `${url.pathname}${url.search}`,
+      headers: reqHeaders,
+      agent: isHttps ? relayHttpsAgent : relayHttpAgent,
+    });
+    const onAbort = () => req.destroy(new Error('Client aborted relay request'));
+    if (signal) {
+      if (signal.aborted) {
+        req.destroy(new Error('Client aborted relay request'));
+        reject(new Error('Client aborted relay request'));
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    req.once('response', upstreamRes => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(upstreamRes);
+    });
+    req.once('error', err => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+    if (body && body.length > 0) req.end(body);
+    else req.end();
+  });
+}
+
+/**
+ * Create a lightweight loopback bridge server shared across the adapter's lifetime.
+ * Exposes:
+ * - Streamable HTTP MCP endpoint at /mcp/<routeToken>
+ * - billion-context attribution relay at /bili-relay/<routeToken>/...
+ */
+export function createBridge({
+  getTools = () => undefined,
+  getAttachments = () => undefined,
+  resolveAgent = () => undefined,
+  // Presentation transports a host may present in place of the registry projection (DSH reserves
+  // `run_code` for PTC). Extend this list so a renamed or additional transport cannot silently
+  // reintroduce the deadlock.
+  presentationTransportTools = ['run_code'],
+  discoverBiliOrigin,
+  onToolActivity,
+  log,
+} = {}) {
+  let server = null;
+  let port = 0;
+  let listeningPromise = null;
+  let closed = false;
+  const routes = new Map();
+  let cachedBili = { value: null, until: 0, override: '' };
+  const stats = {
+    biliRequests: 0,
+    directRequests: 0,
+    biliFallbacks: 0,
+    mcpCalls: 0,
+    mcpListChangedPushes: 0,
+    lastBiliOrigin: null,
+    lastBiliStatus: null,
+  };
+
+  function resolveBiliOrigin(override = '') {
+    const now = Date.now();
+    const key = typeof override === 'string' ? override.trim() : '';
+    if (cachedBili.until > now && cachedBili.override === key) return cachedBili.value;
+    const found = typeof discoverBiliOrigin === 'function'
+      ? normalizeLoopbackOrigin(discoverBiliOrigin(key))
+      : readBiliOriginSync({ override: key });
+    cachedBili = { value: found, until: now + BILI_DISCOVERY_TTL_MS, override: key };
+    if (found) stats.lastBiliOrigin = found;
+    return found;
+  }
+
+  function invalidateBiliCache() {
+    cachedBili = { value: null, until: 0, override: '' };
+  }
+
+  // DSH reserves `run_code` as the PTC (program-to-call) presentation transport: the tools registry
+  // refuses that name outright, so it can never come back from a registry query and can only reach
+  // the bridge through the host's own model face (`route.schemas`). Resolving a PTC surface from the
+  // registry would publish every direct tool while hiding the one the model is allowed to call,
+  // which deadlocks every turn (`only \`run_code\` is callable directly`). A face carrying transport
+  // names is therefore published verbatim; the registry cannot describe it.
+  const PRESENTATION_TRANSPORT_TOOL_NAMES = new Set(
+    (Array.isArray(presentationTransportTools) ? presentationTransportTools : [])
+      .filter(name => typeof name === 'string' && name),
+  );
+
+  // `buildToolEntries` derives every advertised name from the flat `name` field, so the transport
+  // test reads the same field; accepting a nested `function` shape the bridge never publishes would
+  // only hide the two name sources diverging.
+  function toolSchemaName(schema) {
+    if (!schema || typeof schema !== 'object') return '';
+    return typeof schema.name === 'string' ? schema.name : '';
+  }
+
+  function authorizedToolNames(schemas) {
+    const names = new Set();
+    if (!Array.isArray(schemas)) return names;
+    for (const schema of schemas) {
+      const name = toolSchemaName(schema);
+      if (text(name)) names.add(name);
+    }
+    return names;
+  }
+
+  // Only a step-scoped face carries a toolSet gate, so there the host's bind-time model face is the
+  // authority and the live registry list may only narrow it: a shared name means both describe the
+  // same gated surface, so the live list (which reflects gated revocations) is kept. Once this bind
+  // has narrowed, a live list that lost every authorized name publishes nothing instead of falling
+  // back, because that fallback would hand the model tools the face had already hidden. Only a
+  // route that was disjoint from the very first observation (a stale bind) keeps the live list.
+  function narrowToAuthorizedFace(live, authorizedNames, route) {
+    if (authorizedNames.size === 0) return live;
+    const kept = live.filter(schema => authorizedNames.has(toolSchemaName(schema)));
+    if (kept.length > 0) {
+      route.authorizedNarrowed = true;
+      return kept;
+    }
+    return route.authorizedNarrowed ? [] : live;
+  }
+
+  function resolveLiveSchemas(route) {
+    const toolsSvc = getTools?.();
+    const agent = route.step?.agent ?? (route.sessionId ? resolveAgent?.(route.sessionId) : undefined);
+    const authorized = Array.isArray(route.schemas) ? route.schemas : [];
+    const authorizedNames = authorizedToolNames(authorized);
+    for (const name of authorizedNames) {
+      if (PRESENTATION_TRANSPORT_TOOL_NAMES.has(name)) return authorized;
+    }
+    if (route.step?.toolSet && toolsSvc && typeof toolsSvc.schemas === 'function') {
+      try {
+        const scoped = toolsSvc.schemas(agent, route.step.toolSet);
+        if (Array.isArray(scoped)) return narrowToAuthorizedFace(scoped, authorizedNames, route);
+      } catch {
+        // Fall back to step/options schemas.
+      }
+    }
+    // A gated toolSet must never widen: if the scoped query fails or returns a non-array, only the
+    // bind-time schemas are a safe fallback. Falling back to the unscoped live list would leak
+    // tools the step explicitly gated out.
+    if (!route.step?.toolSet && route.step && toolsSvc && typeof toolsSvc.schemas === 'function') {
+      try {
+        const live = toolsSvc.schemas(agent);
+        // An authoritative empty list means every tool was revoked; it must win over stale
+        // bind-time schemas. Only an exception or a non-array keeps the fallback. No toolSet is
+        // active here, so the live list is also the only way tools loaded mid-turn (plugin hot
+        // update, lazy SDK load) become visible; filtering it against the bind-time face would
+        // break name-based hot resolution.
+        if (Array.isArray(live)) return live;
+      } catch {
+        // Fall back to bind-time schemas.
+      }
+    }
+    if (authorized.length > 0) {
+      return authorized;
+    }
+    return [];
+  }
+
+  function biliProxyLaneActive(route) {
+    if (!route.useBili) return false;
+    if (!asciiHeader(route.sessionId)) return false;
+    // MCP-only routes (no upstream base URL) have no physical relay: the Bili proxy lane can never
+    // serve them, so a merely discovered origin must not claim the compression surface. Otherwise
+    // the bridge would hide working DSH ACP tools that Bili never gets a chance to replace.
+    if (!text(route.upstreamBaseUrl)) return false;
+    const origin = resolveBiliOrigin(route.biliOriginOverride);
+    if (!origin) return false;
+    // A relay attempt that actually failed at the network layer marks that exact origin
+    // unreachable. While it stays unreachable the proxy-owned tools stay on the bridge surface so
+    // a host tool such as search_context keeps working; the state is cleared only by a relay that
+    // really reaches the same origin again (or by discovery returning a different origin, which
+    // below compares unequal and counts as a fresh lane candidate).
+    return route.biliUnreachableOrigin !== origin;
+  }
+
+  function filterBiliProxyOwnedSchemas(schemas) {
+    if (!Array.isArray(schemas)) return [];
+    return schemas.filter(schema => !(
+      schema && typeof schema.name === 'string' && BILI_PROXY_OWNED_TOOL_NAMES.has(schema.name)
+    ));
+  }
+
+  function refreshRouteTools(route, { pushIfChanged = false, force = false } = {}) {
+    const rawSchemas = resolveLiveSchemas(route);
+    // Codex only reaches DSH through this MCP bridge, and its wire names are namespaced
+    // (`mcp__dsh_tools__compress`), which Bili 0.1.219 never recognizes as its host-scoped
+    // `compress`. Bili-routed conversations therefore always request Bili's proxy compression
+    // lane (see buildBiliExtraHeaders): Bili injects and executes compress/decompress/
+    // search_context/acp_status/acp_cache itself. Mirroring Bili's own `mergeOwnedTools`
+    // ownership rule keeps a single compression surface instead of letting the model see and call
+    // both copies. This only applies while the proxy lane is actually live: with useBili off,
+    // without a conversation session (no plugin headers), or while the proxy is unreachable, the
+    // full DSH surface stays untouched so working host tools are never filtered away.
+    const schemas = biliProxyLaneActive(route) ? filterBiliProxyOwnedSchemas(rawSchemas) : rawSchemas;
+    // Hot path: identical schema elements cannot change tool entries, so skip buildToolEntries and
+    // the SHA-256 digest. The snapshot is a shallow copy so an in-place push/pop on the live
+    // schema array is still caught by the length mismatch. Explicit change notifications and
+    // schema/step re-binds pass force because a caller may have mutated a schema object in place;
+    // the forced rebuild still compares digests, so no-change notifications stay silent.
+    if (
+      !force
+      && route.toolsDigest !== null
+      && Array.isArray(route.liveSchemasSnapshot)
+      && schemas.length === route.liveSchemasSnapshot.length
+      && schemas.every((s, i) => s === route.liveSchemasSnapshot[i])
+    ) {
+      return { entries: route.toolEntries, changed: false };
+    }
+    const { entries, nameToDsh } = buildToolEntries(schemas, route.toolAliasState);
+    const digest = digestToolEntries(entries);
+    const changed = route.toolsDigest !== null && route.toolsDigest !== digest;
+    route.toolEntries = entries;
+    route.nameToDsh = nameToDsh;
+    route.liveSchemas = schemas;
+    route.liveSchemasSnapshot = [...schemas];
+    route.toolsDigest = digest;
+    if (pushIfChanged && changed) pushToolsListChanged(route);
+    return { entries, changed };
+  }
+
+  function pushToolsListChanged(route) {
+    if (!route || !route.sseClients.size) return;
+    const frame = `data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n\n`;
+    for (const sseRes of [...route.sseClients]) {
+      if (sseRes.writableEnded || sseRes.destroyed) {
+        route.sseClients.delete(sseRes);
+        continue;
+      }
+      try {
+        sseRes.write(frame);
+        stats.mcpListChangedPushes++;
+      } catch {
+        route.sseClients.delete(sseRes);
+      }
+    }
+  }
+
+  async function handleMcpToolCall(route, params, reqAbortSignal) {
+    if (!route.step) {
+      // Idle resident bridge: Codex may still probe/call tools between DSH turns; never execute
+      // them outside an attributable DSH turn (no lease, no initiator wrapping, no billing signal).
+      return { content: [{ type: 'text', text: 'No active DSH turn for tool execution.' }], isError: true };
+    }
+    const toolsSvc = getTools?.();
+    if (!toolsSvc || typeof toolsSvc.execute !== 'function') {
+      return { content: [{ type: 'text', text: 'DSH tools service is unavailable.' }], isError: true };
+    }
+    // The bind-time refresh already populated the tool map; only a route that lost it (e.g. a
+    // manual reset) needs a rebuild here, so the hot path stays cheap until the call completes.
+    if (route.toolsDigest === null) refreshRouteTools(route, { pushIfChanged: false });
+    const requestedName = typeof params?.name === 'string' ? params.name : '';
+    if (!text(requestedName)) {
+      return { content: [{ type: 'text', text: 'Missing tool name.' }], isError: true };
+    }
+    // An alias allocated earlier in this route but no longer published (its tool was revoked) is
+    // retired: fail closed instead of letting a || requestedName fallback execute a real tool
+    // whose original name happens to equal the retired alias.
+    let retiredAlias = !route.nameToDsh.has(requestedName)
+      && Boolean(route.toolAliasState?.used?.has(requestedName));
+    if (!retiredAlias && !route.nameToDsh.has(requestedName)) {
+      // A plugin can hot-load or defer-load a tool after this route published tools/list; resolve
+      // it on demand from live schemas so a call made before the next tools/list re-fetch works.
+      // Pushing here matters: the forced rebuild advances the digest, so the post-call refresh would
+      // otherwise see `changed === false` and swallow the list_changed Codex needs to re-fetch.
+      refreshRouteTools(route, { pushIfChanged: true, force: true });
+      // Aliases whose tool vanished must still fail closed after the rebuild.
+      retiredAlias = !route.nameToDsh.has(requestedName)
+        && Boolean(route.toolAliasState?.used?.has(requestedName));
+    }
+    // A tool that is not published by the current live tool set must not reach toolsSvc.execute;
+    // dynamicTools mode fails closed on the same allow-list check. No requestedName fallback.
+    const dshName = retiredAlias ? null : (route.nameToDsh.get(requestedName) ?? null);
+    if (!text(dshName)) {
+      return {
+        content: [{
+          type: 'text',
+          text: retiredAlias
+            ? `Tool alias is no longer available: ${requestedName}`
+            : `Tool is not available in this turn: ${requestedName}`,
+        }],
+        isError: true,
+      };
+    }
+    const args = params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+      ? params.arguments
+      : {};
+    const step = route.step;
+    const agent = step?.agent ?? (route.sessionId ? resolveAgent?.(route.sessionId) : undefined);
+    const signal = step?.signal ? AbortSignal.any([reqAbortSignal, step.signal]) : reqAbortSignal;
+    stats.mcpCalls++;
+    route.step?.onActivity?.();
+    onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'start' });
+    route.step?.onToolStart?.();
+
+    const invokeOnce = async (toolName, toolArgs) => {
+      const callId = `codex-mcp-${randomUUID()}`;
+      const execInput = buildToolExecutionInput({ callId, name: toolName, args: toolArgs, signal, step, agent });
+      const run = () => toolsSvc.execute(execInput);
+      try {
+        const raw = await (typeof step?.runInInitiator === 'function' ? step.runInInitiator(run) : run());
+        return {
+          settled: extractSettledResult(raw, callId),
+          additionalContexts: Array.isArray(raw?.additionalContexts) ? raw.additionalContexts : [],
+        };
+      } catch (err) {
+        return { err };
+      }
+    };
+
+    try {
+      let attempt = await invokeOnce(dshName, args);
+      let didDeferActivate = false;
+      if (attempt.err !== undefined || attempt.settled?.isError === true) {
+        const errObj = attempt.settled ?? attempt.err;
+        const msg = attempt.settled === undefined
+          ? (attempt.err instanceof Error ? attempt.err.message : String(attempt.err))
+          : extractResultText(attempt.settled);
+        const deferArgs = isDeferredError(errObj, msg) && !signal.aborted
+          ? buildDeferActivateArgs(dshName, route.liveSchemas, route.schemas)
+          : null;
+        if (deferArgs) {
+          const act = await invokeOnce(DEFER_TOOL_NAME, deferArgs);
+          if (act.err === undefined && act.settled?.isError !== true && !signal.aborted) {
+            didDeferActivate = true;
+            attempt = await invokeOnce(dshName, args);
+          }
+        }
+      }
+      // Discovery/activation can mutate existing schema objects in place, which the shallow
+      // snapshot cannot see: always force a digest check for those tools so a changed schema still
+      // pushes notifications/tools/list_changed. Ordinary calls keep the cheap fast path.
+      refreshRouteTools(route, {
+        pushIfChanged: true,
+        force: didDeferActivate || dshName === 'ops_discover_tools' || dshName === DEFER_TOOL_NAME,
+      });
+      step?.onActivity?.();
+      onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'end' });
+
+      if (attempt.err !== undefined) {
+        const message = attempt.err instanceof Error ? attempt.err.message : String(attempt.err);
+        const errorText = message || 'Tool execution failed.';
+        return {
+          content: [{
+            type: 'text',
+            text: errorText
+              + (isCapabilityNotSelected(attempt.err, errorText) ? CAPABILITY_NOT_SELECTED_HINT : ''),
+          }],
+          isError: true,
+        };
+      }
+      const isError = attempt.settled?.isError === true;
+      const content = await formatMcpContent(attempt.settled, {
+        attachments: getAttachments?.(),
+        signal,
+        additionalContexts: attempt.additionalContexts,
+        imageDetail: route.imageDetail,
+      });
+      if (isError && isCapabilityNotSelected(attempt.settled, extractResultText(attempt.settled))) {
+        const hintText = CAPABILITY_NOT_SELECTED_HINT.trim();
+        const settledText = extractResultText(attempt.settled);
+        let appended = typeof settledText === 'string' && settledText.includes(hintText);
+        for (let i = content.length - 1; i >= 0 && !appended; i--) {
+          if (content[i]?.type === 'text' && typeof content[i].text === 'string') {
+            if (content[i].text.includes(hintText)) {
+              appended = true;
+              break;
+            }
+            content[i] = { ...content[i], text: content[i].text + CAPABILITY_NOT_SELECTED_HINT };
+            appended = true;
+            break;
+          }
+        }
+        if (!appended) content.push({ type: 'text', text: CAPABILITY_NOT_SELECTED_HINT.slice(1) });
+      }
+      return { content, ...(isError ? { isError: true } : {}) };
+    } catch (err) {
+      onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'end' });
+      const message = err instanceof Error ? err.message : String(err);
+      return { content: [{ type: 'text', text: message || 'Tool execution failed.' }], isError: true };
+    } finally {
+      step?.onToolEnd?.();
+    }
+  }
+
+  async function handleMcpRpcMessage(route, msg, reqAbortSignal) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
+    }
+    const hasId = Object.hasOwn(msg, 'id');
+    const method = msg.method;
+    if (method === 'notifications/cancelled') {
+      const requestId = msg.params?.requestId;
+      if (requestId !== undefined) {
+        // Stop the in-flight tool execution so a cancelled call cannot keep billing/generating.
+        route.inFlightCalls.get(String(requestId))?.abort();
+      }
+      return null;
+    }
+    if (!hasId) return null; // JSON-RPC notification -> 202
+    if (method === 'initialize') {
+      return {
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          protocolVersion: text(msg.params?.protocolVersion)
+            && SUPPORTED_MCP_PROTOCOL_VERSIONS.has(msg.params.protocolVersion)
+            ? msg.params.protocolVersion
+            : MCP_PROTOCOL_FALLBACK,
+          capabilities: { tools: { listChanged: true } },
+          serverInfo: { name: 'dsh-codex-cli-native', version: PLUGIN_VERSION },
+        },
+      };
+    }
+    if (method === 'ping') {
+      return { jsonrpc: '2.0', id: msg.id, result: {} };
+    }
+    if (method === 'tools/list') {
+      const { entries } = refreshRouteTools(route, { pushIfChanged: false });
+      return { jsonrpc: '2.0', id: msg.id, result: { tools: entries } };
+    }
+    if (method === 'tools/call') {
+      const callAbort = new AbortController();
+      const callKey = String(msg.id);
+      route.inFlightCalls.set(callKey, callAbort);
+      try {
+        const callSignal = reqAbortSignal
+          ? AbortSignal.any([callAbort.signal, reqAbortSignal])
+          : callAbort.signal;
+        const result = await handleMcpToolCall(route, msg.params, callSignal);
+        return { jsonrpc: '2.0', id: msg.id, result };
+      } finally {
+        // A duplicate msg.id may have replaced this controller; only remove our own entry.
+        if (route.inFlightCalls.get(callKey) === callAbort) route.inFlightCalls.delete(callKey);
+      }
+    }
+    if (method === 'resources/list') {
+      return { jsonrpc: '2.0', id: msg.id, result: { resources: [] } };
+    }
+    if (method === 'resources/templates/list') {
+      return { jsonrpc: '2.0', id: msg.id, result: { resourceTemplates: [] } };
+    }
+    if (method === 'prompts/list') {
+      return { jsonrpc: '2.0', id: msg.id, result: { prompts: [] } };
+    }
+    return { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not found: ${String(method)}` } };
+  }
+
+  async function handleMcpRequest(route, req, res) {
+    if (req.method === 'GET') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'Mcp-Session-Id': route.token,
+      });
+      res.write(': connected\n\n');
+      route.sseClients.add(res);
+      const cleanup = () => {
+        route.sseClients.delete(res);
+        req.off('close', cleanup);
+        res.off('close', cleanup);
+        res.off('error', cleanup);
+      };
+      req.once('close', cleanup);
+      res.once('close', cleanup);
+      res.once('error', cleanup);
+      return;
+    }
+    if (req.method === 'DELETE') {
+      for (const sseRes of route.sseClients) {
+        try { sseRes.end(); } catch { /* ignore */ }
+      }
+      route.sseClients.clear();
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (req.method !== 'POST') {
+      writeJson(res, 405, { error: 'method not allowed' });
+      return;
+    }
+    const { tooLarge, buffer } = await readRequestBody(req, MAX_MCP_BODY_BYTES);
+    if (tooLarge) {
+      writeJson(res, 413, { error: 'request body too large' }, { Connection: 'close' });
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(buffer.toString('utf8'));
+    } catch {
+      writeJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      return;
+    }
+    const abortController = new AbortController();
+    const onClose = () => { if (!res.writableEnded) abortController.abort(); };
+    req.once('aborted', onClose);
+    res.once('close', onClose);
+    try {
+      if (Array.isArray(parsed)) {
+        const responses = [];
+        for (const msg of parsed) {
+          const reply = await handleMcpRpcMessage(route, msg, abortController.signal);
+          if (reply) responses.push(reply);
+        }
+        if (res.writableEnded || res.destroyed) return; // client disappeared while the call ran
+        if (!responses.length) {
+          res.writeHead(202, { 'Mcp-Session-Id': route.token });
+          res.end();
+          return;
+        }
+        writeJson(res, 200, responses, { 'Mcp-Session-Id': route.token });
+        return;
+      }
+      const reply = await handleMcpRpcMessage(route, parsed, abortController.signal);
+      if (res.writableEnded || res.destroyed) return; // write-back after disconnect throws on dead sockets
+      if (!reply) {
+        res.writeHead(202, { 'Mcp-Session-Id': route.token });
+        res.end();
+        return;
+      }
+      writeJson(res, 200, reply, { 'Mcp-Session-Id': route.token });
+    } finally {
+      req.off('aborted', onClose);
+      res.off('close', onClose);
+    }
+  }
+
+  async function handleBiliRelay(route, subPathWithSearch, req, res) {
+    if (!text(route.upstreamBaseUrl)) {
+      writeJson(res, 502, { error: 'Missing upstream base URL for relay route' });
+      return;
+    }
+    const { tooLarge, buffer } = await readRequestBody(req, MAX_RELAY_BODY_BYTES);
+    if (tooLarge) {
+      writeJson(res, 413, { error: 'request body too large' }, { Connection: 'close' });
+      return;
+    }
+    const base = route.upstreamBaseUrl.replace(/\/+$/, '');
+    const suffix = subPathWithSearch.startsWith('/') ? subPathWithSearch : `/${subPathWithSearch}`;
+    const directUrl = `${base}${suffix}`;
+    const biliOrigin = route.useBili ? resolveBiliOrigin(route.biliOriginOverride) : null;
+    const relayBody = applyRelayServiceTier(buffer, req, suffix, route.serviceTier);
+    // A rewritten body invalidates any forwarded digest/MD5 of the original bytes.
+    const relayHeaders = relayBody === buffer
+      ? req.headers
+      : Object.fromEntries(Object.entries(req.headers).filter(([k]) => !BODY_DIGEST_HEADERS.has(k.toLowerCase())));
+
+    const abortController = new AbortController();
+    const onClose = () => { if (!res.writableEnded) abortController.abort(); };
+    req.once('aborted', onClose);
+    res.once('close', onClose);
+
+    const buildBiliExtraHeaders = () => {
+      const extra = {};
+      const sid = asciiHeader(route.sessionId);
+      if (sid) {
+        extra['x-bili-plugin'] = 'dsh';
+        extra['x-bili-plugin-conversation'] = sid;
+        const purpose = asciiHeader(route.purpose || 'conversation');
+        if (purpose) extra['x-bili-plugin-purpose'] = purpose;
+        // Codex's MCP tool surface is namespaced (`mcp__dsh_tools__compress`), which Bili 0.1.219
+        // never matches against its host-scoped `compress`/`mcp__bili__compress`: with plugin mode
+        // on, compressReachable stays false and Bili disables the whole compression surface
+        // (nudge, tools, and any fold beyond the one-shot preflight). This relay only exists for
+        // the Codex bridge, so ask for Bili's proxy lane unconditionally. Bili then owns and
+        // executes the ACP tools, while refreshRouteTools removes the duplicate DSH copies from
+        // this route's MCP surface.
+        extra['x-bili-plugin-compression'] = 'proxy';
+      }
+      const model = asciiHeader(route.model);
+      if (model) extra['x-bili-plugin-model'] = model;
+      if (Number.isSafeInteger(route.contextWindow) && route.contextWindow > 0) {
+        extra['x-bili-plugin-context-window'] = String(route.contextWindow);
+      }
+      if (Number.isSafeInteger(route.maxOutputTokens) && route.maxOutputTokens > 0) {
+        extra['x-bili-plugin-max-output'] = String(route.maxOutputTokens);
+      }
+      return extra;
+    };
+
+    let upstreamRes;
+    let onUpstreamAbort;
+    try {
+      let usedBili = false;
+      if (biliOrigin) {
+        const biliUrl = `${biliOrigin.replace(/\/+$/, '')}/bili/${directUrl}`;
+        // Strip cached proxy-owned definitions on the Bili hop only; the direct fallback below
+        // keeps relayBody untouched so a degraded proxy never rewrites what upstream receives.
+        const biliBody = stripCachedBiliOwnedToolDefs(relayBody, req, suffix, route);
+        // A body rewrite invalidates any forwarded digest/MD5 of the original bytes.
+        const biliForwardHeaders = biliBody === relayBody
+          ? relayHeaders
+          : Object.fromEntries(Object.entries(relayHeaders).filter(([k]) => !BODY_DIGEST_HEADERS.has(k.toLowerCase())));
+        const headers = copyForwardHeaders(biliForwardHeaders, buildBiliExtraHeaders());
+        try {
+          upstreamRes = await forwardHttpRequest({
+            targetUrl: biliUrl,
+            method: req.method || 'POST',
+            headers,
+            body: biliBody,
+            signal: abortController.signal,
+          });
+          usedBili = true;
+          stats.biliRequests++;
+          stats.lastBiliStatus = upstreamRes.statusCode ?? null;
+          // A proxy that answered is live again: hand the compression surface back to Bili and let
+          // the existing list_changed path ask Codex to re-list. Only the observed network
+          // transition refreshes, so ordinary relayed requests stay on the cheap path.
+          if (route.biliUnreachableOrigin !== null) {
+            route.biliUnreachableOrigin = null;
+            refreshRouteTools(route, { pushIfChanged: true });
+          }
+        } catch (err) {
+          if (abortController.signal.aborted || !BILI_UNREACHABLE_CODES.has(err?.code)) throw err;
+          // bili-proxy unreachable (restarting or stopped): degrade cleanly to direct upstream.
+          invalidateBiliCache();
+          stats.biliFallbacks++;
+          log?.(`bili-relay fallback to direct upstream: ${err?.message || err}`);
+          // Restore the DSH ACP tools as soon as the proxy is known unreachable, and announce the
+          // surface change once per real transition. The proxy header stays on every later Bili
+          // attempt (buildBiliExtraHeaders), so the next request doubles as the recovery probe.
+          if (route.biliUnreachableOrigin !== biliOrigin) {
+            route.biliUnreachableOrigin = biliOrigin;
+            refreshRouteTools(route, { pushIfChanged: true });
+          }
+        }
+      }
+      if (!upstreamRes) {
+        const headers = copyForwardHeaders(relayHeaders);
+        upstreamRes = await forwardHttpRequest({
+          targetUrl: directUrl,
+          method: req.method || 'POST',
+          headers,
+          body: relayBody,
+          signal: abortController.signal,
+        });
+        stats.directRequests++;
+      }
+
+      if (abortController.signal.aborted) {
+        // Client vanished while the upstream request was in flight: stop generating (and billing).
+        upstreamRes.destroy();
+        return;
+      }
+      onUpstreamAbort = () => upstreamRes.destroy();
+      abortController.signal.addEventListener('abort', onUpstreamAbort, { once: true });
+
+      const respHeaders = {};
+      for (const [k, v] of Object.entries(upstreamRes.headers || {})) {
+        if (v === undefined) continue;
+        const lower = k.toLowerCase();
+        if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+        respHeaders[k] = v;
+      }
+      if (usedBili) respHeaders['x-dsh-codex-bili-routed'] = '1';
+      res.writeHead(upstreamRes.statusCode || 502, respHeaders);
+      res.flushHeaders?.();
+      upstreamRes.on('error', () => {
+        if (!res.destroyed) res.destroy();
+      });
+      upstreamRes.pipe(res);
+      await new Promise(resolve => {
+        res.once('finish', resolve);
+        res.once('close', resolve);
+      });
+    } catch (err) {
+      if (!res.headersSent && !res.writableEnded) {
+        writeJson(res, 502, { error: `Relay request failed: ${err?.message || String(err)}` });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    } finally {
+      if (onUpstreamAbort) abortController.signal.removeEventListener('abort', onUpstreamAbort);
+      if (upstreamRes && abortController.signal.aborted) upstreamRes.unpipe?.(res);
+      req.off('aborted', onClose);
+      res.off('close', onClose);
+    }
+  }
+
+  async function ensureStarted() {
+    if (closed) throw new Error('Bridge has been closed');
+    if (port > 0) return port;
+    if (!listeningPromise) {
+      listeningPromise = new Promise((resolve, reject) => {
+        const srv = http.createServer((req, res) => {
+          if (req.headers.origin) {
+            // Loopback bridge must never be drivable by a web page (CSRF/DNS-rebinding).
+            writeJson(res, 403, { error: 'forbidden origin' });
+            return;
+          }
+          if (!req.headers.host || !isLoopbackHost(hostnameFromHostHeader(req.headers.host))) {
+            writeJson(res, 403, { error: 'forbidden host' });
+            return;
+          }
+          (async () => {
+            const url = new URL(req.url || '/', 'http://127.0.0.1');
+            const pathname = url.pathname;
+            if (pathname.startsWith('/mcp/')) {
+              const token = pathname.slice('/mcp/'.length).split('/')[0];
+              const route = routes.get(token);
+              if (!route) { writeJson(res, 404, { error: 'unknown mcp route' }); return; }
+              await handleMcpRequest(route, req, res);
+              return;
+            }
+            if (pathname.startsWith('/bili-relay/')) {
+              const rest = pathname.slice('/bili-relay/'.length);
+              const slash = rest.indexOf('/');
+              const token = slash === -1 ? rest : rest.slice(0, slash);
+              const subPath = slash === -1 ? '/' : rest.slice(slash);
+              const route = routes.get(token);
+              if (!route) { writeJson(res, 404, { error: 'unknown relay route' }); return; }
+              await handleBiliRelay(route, `${subPath}${url.search}`, req, res);
+              return;
+            }
+            writeJson(res, 404, { error: 'not found' });
+          })().catch(err => {
+            log?.(`bridge error: ${err?.message || err}`);
+            if (!res.headersSent && !res.writableEnded) writeJson(res, 500, { error: 'internal bridge error' });
+            else if (!res.writableEnded) res.end();
+          });
+        });
+        srv.once('error', err => {
+          // Clear the cached promise so a failed listen can be retried instead of wedging forever.
+          listeningPromise = null;
+          reject(err);
+        });
+        srv.listen(0, '127.0.0.1', () => {
+          if (closed) {
+            // close() ran while the listen was pending: drop the socket instead of resurrecting
+            // a bridge the caller already tore down.
+            try { srv.close(); srv.closeAllConnections?.(); } catch { /* ignore */ }
+            reject(new Error('Bridge has been closed'));
+            return;
+          }
+          srv.unref?.();
+          server = srv;
+          const addr = srv.address();
+          port = typeof addr === 'object' && addr ? addr.port : 0;
+          resolve(port);
+        });
+      });
+    }
+    return listeningPromise;
+  }
+
+  async function createRoute({ upstreamBaseUrl = '', useBili = true, biliOriginOverride = '' } = {}) {
+    const boundPort = await ensureStarted();
+    if (closed) throw new Error('Bridge has been closed');
+    const token = randomBytes(24).toString('hex');
+    const route = {
+      token,
+      upstreamBaseUrl,
+      useBili: Boolean(useBili),
+      biliOriginOverride: typeof biliOriginOverride === 'string' ? biliOriginOverride : '',
+      sessionId: null,
+      model: null,
+      serviceTier: null,
+      contextWindow: null,
+      maxOutputTokens: null,
+      purpose: 'conversation',
+      imageDetail: 'auto',
+      schemas: [],
+      liveSchemas: [],
+      liveSchemasSnapshot: null,
+      toolEntries: [],
+      nameToDsh: new Map(),
+      // Route-lifetime alias ownership; dropped with the route, never global or persisted.
+      toolAliasState: { byName: new Map(), used: new Set() },
+      toolsDigest: null,
+      // Bili origin whose relay attempt last failed at the network layer (ECONNREFUSED & friends).
+      // Route-lifetime only: a later relay success clears it, and a metadata-only re-bind keeps it,
+      // so re-binding the same session/useBili value can never resurrect a dead proxy lane.
+      biliUnreachableOrigin: null,
+      step: null,
+      sseClients: new Set(),
+      inFlightCalls: new Map(),
+    };
+    routes.set(token, route);
+    return {
+      token,
+      mcpUrl: `http://127.0.0.1:${boundPort}/mcp/${token}`,
+      relayBaseUrl: `http://127.0.0.1:${boundPort}/bili-relay/${token}`,
+    };
+  }
+
+  function bindRoute(token, patch = {}) {
+    const route = routes.get(token);
+    if (!route) return false;
+    // Tool ownership also depends on whether a physical relay exists and which Bili origin owns it,
+    // so only an actual value change forces a rebuild. Re-binding the same values (as happens on
+    // ordinary metadata updates) stays on the cheap digest path and cannot clear or mask the
+    // route-lifetime unreachable-origin evidence.
+    const upstreamChanged = patch.upstreamBaseUrl !== undefined
+      && route.upstreamBaseUrl !== patch.upstreamBaseUrl;
+    const biliOriginChanged = patch.biliOriginOverride !== undefined
+      && route.biliOriginOverride !== (patch.biliOriginOverride || '');
+    if (patch.upstreamBaseUrl !== undefined) route.upstreamBaseUrl = patch.upstreamBaseUrl;
+    if (patch.useBili !== undefined) route.useBili = Boolean(patch.useBili);
+    if (patch.biliOriginOverride !== undefined) route.biliOriginOverride = patch.biliOriginOverride || '';
+    if (patch.sessionId !== undefined) route.sessionId = patch.sessionId || null;
+    if (patch.model !== undefined) route.model = patch.model || null;
+    if (patch.serviceTier !== undefined) {
+      route.serviceTier = (patch.serviceTier === 'priority' || patch.serviceTier === 'fast') ? 'priority' : null;
+    }
+    if (patch.contextWindow !== undefined) route.contextWindow = patch.contextWindow ?? null;
+    if (patch.maxOutputTokens !== undefined) route.maxOutputTokens = patch.maxOutputTokens ?? null;
+    if (patch.purpose !== undefined) route.purpose = patch.purpose || 'conversation';
+    if (patch.imageDetail !== undefined) route.imageDetail = patch.imageDetail || 'auto';
+    if (patch.schemas !== undefined) route.schemas = Array.isArray(patch.schemas) ? patch.schemas : [];
+    if (patch.step !== undefined) route.step = patch.step;
+    // A fresh face/step bind starts a new narrowing window: the stale-bind fallback applies only
+    // when this bind never matched the authorized face at all.
+    if (patch.schemas !== undefined || patch.step !== undefined) route.authorizedNarrowed = false;
+    // Metadata-only updates (model/contextWindow) must not rebuild and re-hash every tool schema.
+    // Schema/step binds can carry in-place mutations, so they force a rebuild and let the digest
+    // decide whether a list_changed push is actually warranted. useBili, sessionId, upstreamBaseUrl
+    // and biliOriginOverride change which tools this route may expose at all (the Bili proxy owns
+    // the compression tools once its lane is live), so they force too — but only when their value
+    // really changes, so same-value re-binds keep the hot path and the unreachable evidence intact.
+    const toolsChangedInput = patch.schemas !== undefined || patch.step !== undefined
+      || patch.useBili !== undefined || patch.sessionId !== undefined
+      || upstreamChanged || biliOriginChanged;
+    if (toolsChangedInput || route.toolsDigest === null) {
+      refreshRouteTools(route, { pushIfChanged: true, force: toolsChangedInput });
+    }
+    return true;
+  }
+
+  function unbindStep(token) {
+    const route = routes.get(token);
+    if (!route) return;
+    route.step = null;
+    route.serviceTier = null;
+  }
+
+  function deleteRoute(token) {
+    const route = routes.get(token);
+    if (!route) return;
+    routes.delete(token);
+    for (const controller of route.inFlightCalls.values()) {
+      try { controller.abort(); } catch { /* ignore */ }
+    }
+    route.inFlightCalls.clear();
+    for (const sseRes of route.sseClients) {
+      try { sseRes.end(); } catch { /* ignore */ }
+    }
+    route.sseClients.clear();
+  }
+
+  function notifyToolsChanged(token) {
+    const route = routes.get(token);
+    if (!route) return;
+    // Explicit change notification may follow an in-place mutation of the live schema objects,
+    // which the shallow snapshot cannot see: force the rebuild and let the digest suppress
+    // list_changed when nothing actually changed.
+    refreshRouteTools(route, { pushIfChanged: true, force: true });
+  }
+
+  function notifyAllToolsChanged() {
+    for (const route of routes.values()) {
+      if (route.step != null) {
+        refreshRouteTools(route, { pushIfChanged: true, force: true });
+      }
+    }
+  }
+
+  function status(override = '') {
+    return {
+      listening: port > 0 && !closed,
+      port,
+      activeRoutes: routes.size,
+      biliOrigin: resolveBiliOrigin(override),
+      stats: { ...stats },
+    };
+  }
+
+  async function close() {
+    if (closed) return;
+    closed = true;
+    for (const token of [...routes.keys()]) deleteRoute(token);
+    const srv = server;
+    server = null;
+    port = 0;
+    listeningPromise = null;
+    if (!srv) return;
+    await new Promise(resolve => {
+      try {
+        // Stop accepting first, then drain Codex keep-alive sockets or plugin teardown hangs.
+        srv.close(() => resolve());
+        srv.closeAllConnections?.();
+        srv.closeIdleConnections?.();
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  return {
+    ensureStarted,
+    hasTools: () => typeof getTools?.()?.execute === 'function',
+    createRoute,
+    bindRoute,
+    unbindStep,
+    deleteRoute,
+    notifyToolsChanged,
+    notifyAllToolsChanged,
+    resolveBiliOrigin,
+    status,
+    close,
+  };
+}

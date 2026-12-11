@@ -1,0 +1,152 @@
+# GitHub 发布、社区收录与自定义索引
+
+本指南面向插件作者；终端用户先看 [README 安装入口](../README.md#安装入口终端用户)。四件事相互独立：
+
+| 目标 | 由谁操作 | 交付物 / 入口 |
+| --- | --- | --- |
+| 安装并使用 | 用户 | DSH 插件目录或市场条目；另行准备 Codex CLI 与鉴权 |
+| 发布源码与安装归档 | 作者 | 公开 GitHub 仓库、固定提交、可选 Release `.tgz` |
+| 社区收录 | 作者提 PR，社区维护者审核 | awesome-dsh-plugin 的单条 YAML；市场同步后才可搜索 |
+| 自定义原生索引 | 作者维护，用户自行添加 | DSH format-1 JSON；不是社区 YAML |
+
+## 1. 本项目的发布边界
+
+- 当前包版本为 `0.2.6`，`private: true`；公开仓库为 [AndrewGPU/dsh-codex-cli-native](https://github.com/AndrewGPU/dsh-codex-cli-native)，`origin` 为 `git@github.com:AndrewGPU/dsh-codex-cli-native.git`。源码、Release 和社区收录是独立步骤；实际发布以 GitHub tag、Release 附件和收录 PR 为准，不用本指南推断审核状态。
+- 代码以 JavaScript 源码交付，不需编译；没有 npm runtime `dependencies`，无安装脚本。`@deepseek-ai/dsh-llm` 与 `@deepseek-ai/schemastery` 是由 DSH 提供的 host peers，不应打包一套宿主替代品。
+- 已验收宿主为 DSH `0.2.3-alpha.4`，对应 `dsh-llm` 同版、schemastery `3.20.0-alpha.3`。当前 `engines.dsh` 与 `dsh-llm` peer 均为 `>=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3`；schemastery peer 为 `~3.19.0 || ~3.20.0-alpha.3`。**声明范围不等于范围内所有版本都已实测**；DSH 新增预发布分支从已验收的 `alpha.4` 开始，不臆称 `alpha.1` 支持。后续发版仍须核对实际声明与验收记录。
+- Codex CLI 二进制及鉴权由用户准备；本插件不下载 Codex、不代登录。`billion-context` 可选，未运行时自动降级直连。macOS `ChatGPT.app` 内 `codex-cli 0.177.0-alpha.2.1` 仅完成隔离初始化 / 无登录验收：显式设置 `DSH_TEST_CODEX_EXECUTABLE`，临时 `CODEX_HOME` 与 `cli_auth_credentials_store=file`，隔离真实 CLI 测试单项 1/1 通过，未读取现有账号或发送模型请求。这不等于实际账户聊天 / 所有模型实测，也不承诺 Windows 支持。
+- 保留 `package.json` 的运行文件白名单：`index.js`、`client.js`、`src/`、`cordis.patch.yml`、`locale/`、`icon.svg`；另精确纳入 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`docs/licensing.md`、本指南、`docs/market-entry.yml.example` 和 `docs/release-notes-0.2.6.md`，使许可文件及包内 README 的发布材料链接可用，不要扩大为整个 docs 目录。npm 仍会自动包含包元数据、README 等默认文件，必须检查实际归档。
+- `private: true` 禁止误用 `npm publish`，**不阻止 `npm pack` 或通过 GitHub 分发 `.tgz`**。npm registry 发布是另一项决策，不是 GitHub 发布或社区收录的前置；本指南不要求移除 `private`。
+- 许可核查发现 `billion-context` 实际为 MIT 正文 + 产品出处附加条款，不能仅按其包字段写成纯 MIT。发布时保留 README 的显著集成出处与 [第三方完整条款](../THIRD_PARTY_NOTICES.md)；仅外部调用 Codex 不表示获准重分发 ChatGPT.app 或其捆绑二进制。
+
+## 2. 作者发布 GitHub 源码与归档
+
+### 公开元信息：已确认
+
+| 字段 | 当前状态 / 发布前操作 |
+| --- | --- |
+| `author` | 已填写 `andrew <freegpu1@gmail.com>`，与用户指定的提交身份一致 |
+| `license` | 本插件自有代码已按本轮维护者要求采用 `MIT`，并添加根目录许可全文；保留 `THIRD_PARTY_NOTICES.md` 中的第三方权利及许可，发布前复查 [依赖许可审计](licensing.md)。根 MIT 不覆盖外部宿主、CLI、服务或第三方商标 |
+| `repository` | 已填写 `{ "type": "git", "url": "git+https://github.com/AndrewGPU/dsh-codex-cli-native.git" }` |
+| `homepage` | 已填写 `https://github.com/AndrewGPU/dsh-codex-cli-native#readme` |
+| `bugs.url` | 已填写 `https://github.com/AndrewGPU/dsh-codex-cli-native/issues`，只读 GitHub 元数据已确认启用 Issues |
+
+维护者已确认仓库地址和本插件 MIT 许可。首次推送前应检查远端已有历史，不能因本地曾改写提交身份而默认可以强推覆盖。2026-12-12 核对发现远端对象格式为 SHA-256、本地原历史为 SHA-1，不能直接 fetch / push 混用；发布时在独立 SHA-256 checkout 导入并核验本地历史，保留远端初始化提交，以非强推方式集成。原工作区及原提交不被覆盖。许可证及第三方声明随源码保留，来源或分发范围变化时须重新审查。
+
+[社区投稿 YAML 示例](market-entry.yml.example) 与 [0.2.6 发布说明](release-notes-0.2.6.md) 已填真实仓库、MIT 及审计边界。模板使用固定版本的 Release tarball，提交社区前须验证该附件真实存在、可下载且摘要一致。完整发布提交、实际附件大小及 SHA-256 写入 GitHub Release 正文和独立摘要附件，不回填到被归档包含的文件中，避免摘要自引用。
+
+### 发布前核对
+
+1. 当前 owner / 仓库为 `AndrewGPU/dsh-codex-cli-native`；发布前检查公开许可、来源署名及发布权限。记录包含最终改动的真实完整提交，不使用旧 HEAD、缩写值或不兼容对象格式的值。本仓库远端完整对象 ID 为 64 位 SHA-256；下文原生索引的 40 位要求是宿主限制，不可通过截断提交值规避。
+2. 确认 `package.json` 声明 `dsh.bundle.patch: ./cordis.patch.yml`，该 patch 中插件名为 `dsh-codex-cli-native`，插入 id 为 `codex-cli-native`。仅有 `dsh.client` 不足以形成可安装 bundle。
+3. 在能解析真实宿主 peers 的环境中运行测试，见 [README 测试说明](../README.md#测试)。测试不读取用户账号，也不发送真实模型请求。缺依赖时先修复解析环境，不要把空白 Node 环境的失败写成通过。
+4. 检查工作树与发布内容，不要包含 `auth.json`、`config.toml`、`.codex`、`.dsh`、API Key、Cookie、账号缓存、私有日志或个人目录绝对路径。尤其检查 README、源码、fixture 和归档；通用系统安装路径示例不属于个人数据，但运行时使用用户目录不意味着应将该目录发布。`.gitignore` 已排除根目录常见账号配置与本地 `.tgz`；忽略规则不会移除已被 Git 跟踪的内容，也不代替归档审查。
+
+以下仅为作者在仓库根目录执行的本地打包命令，**测试通过后**再打包；它们不推送、不创建 Release、不安装插件：
+
+```bash
+# 前提：真实 host peers 已可解析
+node --test
+npm pack --dry-run --ignore-scripts
+npm pack --ignore-scripts
+# 当前版本的产物名；升级版本后同时替换
+tar -tzf dsh-codex-cli-native-0.2.6.tgz
+```
+
+检查 dry-run 清单与实际归档：白名单所列运行代码、语言资源、图标和 patch 应齐全；账户目录、测试输出及临时文件不应出现。展开到独立的审查目录，逐项检查文件内容（仅看文件名不能排除凭据与绝对本机路径），并确认归档内包名、版本和 peers 正确。不要通过删掉 `files` 白名单来解决漏包。
+
+### 经授权后由作者在 GitHub 完成
+
+- 发布已经审查的源码，记录远端对象格式下的完整提交 ID，并固定 tag。源码本身无需 build；避免把可变分支当作可复现安装版本，禁止强推覆盖未经确认的远端历史。
+- 创建 `v0.2.6` Release，将从同一源码生成并审查的 `dsh-codex-cli-native-0.2.6.tgz` 作为附件；以 [版本发布说明](release-notes-0.2.6.md) 为正文，另附真实提交、测试环境及结果、附件大小、归档 SHA-256。同时上传 `SHA256SUMS.txt`。macOS 可用 `shasum -a 256 dsh-codex-cli-native-0.2.6.tgz` 生成摘要，不照抄其他构建的值。创建后重新下载附件、核对摘要和 tag 指向，之后再提交社区 tarball。
+- 在可信网络和单独授权的测试 profile 中验收发布产物的加载、patch 激活、UI 入口和 `/codex-cli-status`。不要在用户的日常 profile 上悄悄做安装验收；本文没有执行此验收。
+
+本版本使用如下固定 tag + 带版本文件名的附件地址；投稿前验证实际下载和摘要，不能只验证 URL 格式：
+
+```text
+https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.2.6/dsh-codex-cli-native-0.2.6.tgz
+```
+
+若换仓库名也要同步替换。使用固定 tag + 带版本文件名；不要把 `releases/latest/download/` 与带版本文件名拼接，否则下一次发版可能静默失效。
+
+## 3. 申请 awesome-dsh-plugin 社区收录
+
+以提交时的 [贡献指南](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/blob/main/contributing.md) 与 [条目校验实现](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/blob/main/scripts/lib/entries.mjs) 为准；每次投稿须复核字段、人工审核门槛和 CI，不将历史本地检查当作当前规则。
+
+### 前置与流程
+
+仓库创建时间为 `2026-12-12 00:50:19 +08:00`。按“创建满 1 天”规则，最早到 **`2026-12-13 00:50:19 +08:00`** 后才满足年龄门槛；未到该时间不得将这项前置勾为完成。先公开包含代码和许可材料的真实版本，并添加 `dsh-plugin` topic。如先提交明确标注等待年龄门槛的草稿 PR，仍须服从社区维护者的处理，不能把草稿、CI 通过或 PR 提交视为正式收录。
+
+1. 公开仓库应有真实可用代码、`dsh.bundle`、持续维护，并添加 GitHub `dsh-plugin` topic；仓库创建满 **1 天**。CI 通过只是前置，维护者还会核对描述、分类、重复条目和源码。
+2. 在社区仓库新增一个文件：`data/plugins/AndrewGPU__dsh-codex-cli-native.yml`（以实际 owner / 仓库大小写及 URL 推出的 slug 为准）。一个 PR 最多新增 3 条，本项目只需一条；不要修改无关插件。
+3. 不要手改社区生成的 README；合并后维护者流程自动生成并重建网站。需要本地预览时，遵循该社区指南的生成/校验命令，不要把这一步与本插件的测试混为一谈。
+4. 等待维护者审核；合并、目录发布、市场缓存刷新是不同阶段。未实际搜索并核对来源前，不对用户承诺已经上架。
+
+已提供与 MIT、仓库地址和 `v0.2.6` 对齐的 [投稿示例](market-entry.yml.example)。验证 Release 附件可下载后复制到社区仓库的 `data/plugins/AndrewGPU__dsh-codex-cli-native.yml`；如未来迁移仓库或升级版本，同步修改 URL、name、文件名及版本化 tarball。社区 YAML 没有 license 字段；不要添加非标准字段，许可全文与外部依赖边界由插件仓库及归档保留。内容如下：
+
+```yaml
+url: https://github.com/AndrewGPU/dsh-codex-cli-native
+name: AndrewGPU/dsh-codex-cli-native
+category: model
+description:
+  en: 'MIT-licensed DSH adapter for a separately installed official Codex CLI, with DSH tools and image input.'
+  zh: '采用 MIT 许可的 DSH 适配器，通过另行安装的官方 Codex CLI 提供对话、DSH 工具及图片输入。'
+tarball: https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.2.6/dsh-codex-cli-native-0.2.6.tgz
+```
+
+模板基于当前字段规则：`description.en` 必填、非空、单行，指南要求以句号结尾；`zh` 可选，省略时维护者可补。文件里不要写注释。只使用已定义的 `url`、`name`、`category`、`description`，以及可选的 `icon` / `tarball`；**不要杜撰 `npm`、`commit` 等 YAML 字段**。
+
+### 源码还是 tarball
+
+本项目源码可直接安装，故 `tarball` 不是必填。若希望市场优先提供经过审查的打包产物，可在真实 Release 发布后增加：
+
+```yaml
+tarball: https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.2.6/dsh-codex-cli-native-0.2.6.tgz
+```
+
+社区要求 HTTPS 的 GitHub Release 托管归档。不能拿本地路径、任意下载站或不存在的附件凑数。可选 `icon` 必须为 GitHub 托管的 PNG/JPG/JPEG/WebP 位图；本项目 `icon.svg` 是插件本体图标，**不能原样拿作社区 YAML 的 icon**，省略可回退为作者头像。
+
+### 用户最终在哪里安装
+
+- **dsh-market / dsh-m 社区目录**：收录并同步后，用户搜索名称、核对来源、点击安装；是否需要重载/重启以宿主提示为准。构建审批或 peer 风险提示不等于安装成功，不应教用户无条件绕过。
+- **DSH 原生 Discover**：社区 [README](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin#readme) 给出的 `https://cdn.jsdelivr.net/npm/dsh-plugin-catalog/index.json` 是 format-1 导出，当前只覆盖有已知 npm 版本的条目。**GitHub-only 条目不保证进入这份导出**；可使用社区市场入口、本地目录，或下一节的作者自定义索引。
+- 安装第三方插件会执行代码；被收录不是安全审计，用户仍应审查仓库与产物。
+
+## 4. 自定义 DSH 原生索引（与社区 YAML 分开）
+
+对于兼容对象格式的仓库，作者可另行维护原生索引；它不是把上一节 YAML 转成同名 JSON，也不是 dsh-m 内部精选注册表。**本仓库当前远端为 SHA-256，而下述宿主 Git source 只接受 40 位 SHA-1，故当前不提供本仓库可安装的 format-1 Git 索引。**不能截断、伪造 SHA 或拿本地 SHA-1 提交冒充远端可用提交；本次社区收录使用真实 Release tarball，原生索引须等宿主支持对应对象格式或采用另行验证的兼容分发方案。
+
+以下规则依据宿主 `@deepseek-ai/dsh-plugin-market-index` `0.2.3-alpha.4` 的实际 `parseMarketIndex` / `marketInstallTarget` 实现核对。故意只列生成步骤，不提供未经实际版本/提交核验的完整可安装 JSON：
+
+1. 生成 format-1 JSON：顶层 `format` 为数字 `1`，具备 `title` 和 `plugins` 数组。单个插件使用包名 `dsh-codex-cli-native`，提供非空 `versions`；每个版本写真实精确 SemVer、真实发布的 Unix **秒** `publishTimestamp`，以及安装 `source`。
+2. 当前 GitHub 源码模式用 `source.type: git`，`source.url` 为不含凭据、query、fragment 的规范 HTTPS 仓库地址，`source.commit` 为真实的 **40 位小写十六进制 SHA**。不要填 tag、分支、缩写 SHA 或 `.tgz` URL；format-1 的 Git source 不接受 tarball。根目录插件无需 `path`。
+3. `engines.dsh` 应与该版本包的实际声明一致。若添加分类，在顶层 `metadata.categories` 声明对应 id，再由插件 `metadata.category` 引用；不能照搬社区 YAML 的 `category` 就假定有效。多语言文本若用对象则必须有 `en`。
+4. 用目标宿主版本的 `parseMarketIndex(document, absoluteIndexUrl)` 验证生成文档，再用 `marketInstallTarget` 核对得到的 Git 安装目标确实固定到该 SHA。语法校验不验证远端仓库、提交、版本元数据真实性或 bundle 可运行性，仍需审查与经授权的独立安装验收。
+5. 将校验后的 JSON 发布在用户能读取的 HTTPS 地址。在 DSH **插件 → 发现（Discover）→ 索引源（Index sources）** 添加这个文档地址，再搜索并核对插件/版本。索引文档 URL 与 `source.url`（插件仓库）不是同一个概念。
+6. 后续版本新增精确版本记录并更新 SHA/时间/兼容声明；不要改写旧版本对应提交。维护自定义索引不等于完成社区收录。
+
+普通 Node 不能把 macOS App 的 `app.asar` 当普通目录直接读取；如需检查随 App 打包的实际 schema，可使用 App 自带 Electron Node 运行时做只读检查。独立 Node 项目则需可解析到对应版本的索引校验包，不要照抄某台机器的 asar 绝对路径到发布内容中。
+
+## 5. 每次发版的验收记录
+
+### 0.2.6 发布准备的已知结果（2026-12-11，2026-12-12 复核）
+
+在真实宿主 peers 与 macOS App Electron 运行时上完成全套测试：首次默认模式为 **252 tests / 251 pass / 0 fail / 1 skip**；显式设置 `DSH_TEST_CODEX_EXECUTABLE` 指向 `codex-cli 0.177.0-alpha.2.1` 后，首次及补齐公开材料后的复核均为 **252 tests / 252 pass / 0 fail / 0 skip**（约 6.7 秒）。2026-12-12 同时单独复跑原失败的 MCP 集成测试（1/1 通过），并通过 45 个标准 SemVer 边界检查。隔离 CLI 用临时 `CODEX_HOME` 和文件凭据存储，仅验证初始化 / 无登录，不读取现有账号、不发模型请求，不构成真实账户聊天或所有模型验收。
+
+2026-12-12 补齐标准 MIT、第三方声明及 3 项许可保护测试后，在相同运行时和隔离 CLI 条件下再次全套复验：**255 tests / 255 pass / 0 fail / 0 skip**（约 6.8 秒）。正式发版前新增发布材料一致性测试，同条件下复验 **256 tests / 256 pass / 0 fail / 0 skip**（约 6.8 秒）。
+
+`files` 白名单精确包含发布指南、社区投稿模板、版本发布说明及 3 份许可 / 审计材料，其余运行文件模式保持不变；这不替代实际归档审查、发布与安装验收。下面是每次发版都应重新核对的清单，而非已完成全部发布步骤的声明。
+
+### 发版清单
+
+- [ ] 已确认自有代码的发布权限；包声明与 MIT 全文一致，保留完整第三方声明；来源、依赖或分发范围变化后已重新核对许可及 NOTICE 义务。
+- [ ] 已确定真实公开仓库，补齐 `repository`、`homepage` 和可用的反馈入口；占位符未混入正式发布元数据。
+- [ ] 真实宿主 peers 解析成功，测试结果与运行时已记录。
+- [ ] 版本、`engines.dsh` / peers、patch、白名单一致；未宣称未经验证的 CLI 或平台支持。
+- [ ] `npm pack --ignore-scripts` 产物已审查，包含 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`docs/licensing.md`；无 `node_modules`、宿主 / CLI / App 二进制、模型目录、凭据、账号数据、个人目录绝对路径或无关文件。
+- [ ] 真实仓库 / 完整 SHA / tag / Release 附件与校验值（如发布附件）对应。
+- [ ] 经单独授权在独立 profile 验证实际产物；一键安装不被描述为自动下载 Codex 或自动登录。
+- [ ] 社区 YAML 只改本条，符合当前贡献规则；没有把尚未合并/同步写成已上架。
+- [ ] 自定义索引（如提供）通过目标宿主 schema 校验，Git SHA 与发布源码一致。
+
+本指南的编写不代表上述发布、安装或收录操作已经执行。

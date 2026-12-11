@@ -1,0 +1,815 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import test from 'node:test';
+import { createOpen, inspectCodexHome, nativeEnvironment, parseCodexTomlSummary } from '../src/launch.js';
+import { MODEL_CATALOG_FILENAME } from '../src/model-catalog.js';
+
+const APP_CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
+
+function applyMcpDisables(configResult, spec) {
+  const config = configResult?.config;
+  const servers = config?.mcp_servers;
+  if (!servers || typeof servers !== 'object') return configResult;
+  const disabled = new Set(spec.argv
+    .filter(arg => typeof arg === 'string' && arg.startsWith('mcp_servers.') && arg.endsWith('.enabled=false'))
+    .map(arg => arg.slice('mcp_servers.'.length, -'.enabled=false'.length)));
+  const next = { ...config, mcp_servers: {} };
+  for (const [name, entry] of Object.entries(servers)) {
+    next.mcp_servers[name] = disabled.has(name) || disabled.has(JSON.stringify(name))
+      ? { ...entry, enabled: false }
+      : entry;
+  }
+  return { ...configResult, config: next };
+}
+
+function mockSubprocess(configResult, options = {}) {
+  const specs = [];
+  const sent = [];
+  return {
+    specs,
+    sent,
+    async resolveExecutable(cmd, env, signal) {
+      if (options.resolveExecutable) return options.resolveExecutable(cmd, env, signal);
+      return cmd;
+    },
+    spawn(spec) {
+      specs.push(spec);
+      const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
+      let finish;
+      const done = new Promise(resolve => { finish = resolve; });
+      if (typeof spec.signal?.addEventListener === 'function') {
+        spec.signal.addEventListener('abort', () => finish({ exitCode: null, signal: 'SIGTERM' }), { once: true });
+      }
+      if (Array.isArray(spec.argv) && spec.argv[1] === 'debug') {
+        if (!options.hangDebug) {
+          setImmediate(() => {
+            const bundled = spec.argv.includes('--bundled');
+            const source = bundled ? options.bundledModelsOutput : options.debugModelsOutput;
+            const out = typeof source === 'function' ? source(spec) : source;
+            if (out !== undefined) stdout.write(typeof out === 'string' ? out : JSON.stringify(out));
+            finish({ exitCode: 0, signal: null });
+          });
+        }
+        return { stdin, stdout, stderr, done, terminate() { finish({ exitCode: 0, signal: null }); } };
+      }
+      let buf = '';
+      stdin.on('data', chunk => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const msg = JSON.parse(buf.slice(0, idx)); buf = buf.slice(idx + 1);
+          sent.push(msg);
+          options.onMethod?.(msg);
+          if (msg.method === 'initialize') {
+            if (!options.hangInit) stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
+          }
+          if (msg.method === 'config/read') {
+            if (!options.hangConfig) stdout.write(JSON.stringify({ id: msg.id, result: (options.ignoreMcpDisableFlags ? configResult : applyMcpDisables(configResult, spec)) }) + '\n');
+          }
+        }
+      });
+      return { stdin, stdout, stderr, done, terminate() { finish({ exitCode: 0, signal: null }); } };
+    },
+  };
+}
+
+test('Codex gets only the selected auth home, not DSH credential or endpoint overrides', () => {
+  const overrides = nativeEnvironment('/selected', {
+    CODEX_HOME: '/other', OPENAI_API_KEY: 'test', OPENAI_BASE_URL: 'https://invalid.test',
+    CODEX_API_KEY: 'test', CODEX_HOME_FALLBACK: '/other', LD_PRELOAD: '/no',
+    NODE_OPTIONS: '--inspect', DYLD_INSERT_LIBRARIES: '/no', ELECTRON_RUN_AS_NODE: '1', HTTP_PROXY: 'http://127.0.0.1:8080',
+    HOME: '/user', PATH: '/bin',
+  });
+  assert.equal(overrides.CODEX_HOME, '/selected');
+  for (const key of [
+    'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY', 'CODEX_HOME_FALLBACK', 'LD_PRELOAD',
+    'NODE_OPTIONS', 'DYLD_INSERT_LIBRARIES', 'ELECTRON_RUN_AS_NODE', 'HTTP_PROXY', 'NODE_USE_ENV_PROXY',
+  ]) {
+    assert.ok(Object.hasOwn(overrides, key));
+    assert.equal(overrides[key], undefined);
+  }
+  assert.ok(!Object.hasOwn(overrides, 'HOME'));
+  assert.ok(!Object.hasOwn(overrides, 'PATH'));
+  assert.throws(() => createOpen({}, { codexHome: '~/.codex' }, new AbortController().signal), err => err.code === 'CODEX_CONFIG_INVALID' && err.failure?.code === 'CODEX_CONFIG_INVALID' && /绝对路径/.test(err.message));
+});
+
+test('createOpen rejects missing/non-directory home, invalid config, cleans up cwd, and propagates aborts', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-cfg-'));
+  try {
+    const missing = createOpen(mockSubprocess({}), { executable: '/bin/codex', codexHome: join(root, 'missing') }, new AbortController().signal);
+    const missingErr = await missing().catch(err => err);
+    assert.match(missingErr.message, /目录不存在/);
+    assert.equal(missingErr.code, 'CODEX_CONFIG_INVALID');
+
+    const fileHome = join(root, 'not-a-dir');
+    await writeFile(fileHome, 'x');
+    const nonDir = createOpen(mockSubprocess({}), { executable: '/bin/codex', codexHome: fileHome }, new AbortController().signal);
+    await assert.rejects(nonDir(), /目录不存在/);
+
+    const cases = [
+      [{ config: { model_provider: 'openai', web_search: 'live' } }, /独立文字聊天设置/],
+      [{ config: null }, /独立文字聊天设置/],
+    ];
+    for (const [cfg, pattern] of cases) {
+      const sub = mockSubprocess(cfg);
+      const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+      await assert.rejects(open(), err => pattern.test(err.message) && err.code === 'CODEX_PROTOCOL_MISMATCH' && err.failure?.code === 'CODEX_PROTOCOL_MISMATCH');
+      await assert.rejects(stat(sub.specs[0].cwd));
+    }
+
+    // Accepts custom third-party providers (e.g. sub2api), custom endpoints, and an MCP server
+    // that config/read still reports enabled (disabled on one retry) without forcing openai.
+    const validSub = mockSubprocess({
+      config: {
+        model_provider: 'sub2api', model: 'gpt-5.4', web_search: 'disabled',
+        mcp_servers: { demo: { enabled: true } },
+        openai_base_url: 'https://sub2api.example/v1',
+      },
+    });
+    let dynHome = root;
+    let dynSpeed = 'standard';
+    const volatileConfig = {
+      executable: { get: () => ' /bin/codex ' },
+      codexHome: { get: () => dynHome },
+      speedMode: { get: () => dynSpeed },
+    };
+    const openVolatile = createOpen(validSub, volatileConfig, new AbortController().signal);
+    assert.equal(openVolatile.speedMode(), 'standard');
+    dynSpeed = 'fast';
+    assert.equal(openVolatile.speedMode(), 'fast');
+    const client = await openVolatile();
+    const spec = validSub.specs[0];
+    assert.deepEqual(spec.argv.slice(0, 4), ['/bin/codex', 'app-server', '--listen', 'stdio://']);
+    assert.ok(!spec.argv.includes('--disable'));
+    assert.ok(!spec.argv.includes('model_provider="openai"'));
+    assert.ok(spec.argv.includes('features.apps=false'));
+    for (const flag of [
+      'features.sleep_tool=false', 'features.goals=false', 'features.plugin_sharing=false',
+      'features.remote_plugin=false', 'features.tool_suggest=false', 'features.skill_search=false',
+      'features.browser_use_external=false', 'features.browser_use_full_cdp_access=false',
+      'features.in_app_browser=false', 'features.code_mode_host=false',
+      'features.code_mode=false', 'tools.experimental_request_user_input.enabled=false',
+      'tools.update_plan.enabled=false', 'include_permissions_instructions=false',
+      'include_apps_instructions=false', 'include_collaboration_mode_instructions=false',
+      'include_environment_context=false', 'include_environment_context_time=false',
+      'project_doc_max_bytes=0', 'skills.include_instructions=false',
+      'cloud.skills.enabled=false', 'features.skip_host_skill_discovery=true',
+      'features.omit_skill_descriptions=true',
+    ]) {
+      assert.ok(spec.argv.includes(flag), flag);
+    }
+    assert.ok(!spec.argv.some(arg => arg.startsWith('model_verbosity=')));
+    assert.equal(spec.env.NODE_USE_ENV_PROXY, undefined);
+    assert.deepEqual(client.config, { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: null, serviceTier: null });
+    // `demo` was not in the static TOML pre-scan, so config/read triggers exactly one retry.
+    assert.equal(validSub.specs.length, 2);
+    assert.ok(validSub.specs[1].argv.includes('mcp_servers.demo.enabled=false'));
+    assert.ok((await stat(validSub.specs[1].cwd)).isDirectory());
+    await client.close();
+    await assert.rejects(stat(spec.cwd));
+    await assert.rejects(stat(validSub.specs[1].cwd));
+
+    // Volatile setting change takes effect dynamically and changes cacheKey.
+    const key1 = openVolatile.cacheKey();
+    dynHome = join(root, 'other');
+    assert.notEqual(openVolatile.cacheKey(), key1);
+    await assert.rejects(openVolatile(), /目录不存在/);
+
+    const ac = new AbortController();
+    const abortSub = mockSubprocess({}, {
+      hangConfig: true,
+      onMethod: msg => { if (msg.method === 'config/read') ac.abort(); },
+    });
+    await assert.rejects(createOpen(abortSub, { executable: '/bin/codex', codexHome: root }, ac.signal)(), { name: 'AbortError' });
+    await assert.rejects(stat(abortSub.specs[0].cwd));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('close removes the scratch cwd even after Codex writes files into it', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-scratch-'));
+  try {
+    const sub = mockSubprocess({ config: { model_provider: 'openai', web_search: 'disabled' } });
+    const client = await createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal)();
+    const cwd = sub.specs[0].cwd;
+    await writeFile(join(cwd, 'artifact.txt'), 'written by app-server');
+    assert.ok((await stat(join(cwd, 'artifact.txt'))).isFile());
+    await client.close();
+    await assert.rejects(stat(cwd), err => err.code === 'ENOENT');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('resolveCodex supports explicit executable, macOS fallback, and stops on abort', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-res-'));
+  try {
+    const seenExplicit = [];
+    const subExplicit = mockSubprocess(
+      { config: { model_provider: 'openai', web_search: 'disabled' } },
+      { resolveExecutable: cmd => { seenExplicit.push(cmd); return cmd; } },
+    );
+    const client1 = await createOpen(subExplicit, { executable: '/custom/codex', codexHome: root }, new AbortController().signal)();
+    await client1.close();
+    assert.deepEqual(seenExplicit, ['/custom/codex']);
+
+    if (process.platform === 'darwin') {
+      const seenFallback = [];
+      const subFallback = mockSubprocess(
+        { config: { model_provider: 'openai', web_search: 'disabled' } },
+        {
+          resolveExecutable: cmd => {
+            seenFallback.push(cmd);
+            if (cmd === APP_CODEX) throw new Error('missing');
+            return '/usr/local/bin/codex';
+          },
+        },
+      );
+      const client2 = await createOpen(subFallback, { codexHome: root }, new AbortController().signal)();
+      await client2.close();
+      assert.deepEqual(seenFallback, [APP_CODEX, 'codex']);
+
+      const seenAbort = [];
+      const ac = new AbortController();
+      const subAbort = mockSubprocess({}, {
+        resolveExecutable: cmd => {
+          seenAbort.push(cmd);
+          ac.abort();
+          throw new Error('aborted');
+        },
+      });
+      await assert.rejects(createOpen(subAbort, { codexHome: root }, ac.signal)(), { name: 'AbortError' });
+      assert.deepEqual(seenAbort, [APP_CODEX]);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('missing Codex CLI reports a stable CODEX_CLI_NOT_FOUND code', async () => {
+  const sub = { async resolveExecutable() { throw new Error('missing'); } };
+  const open = createOpen(sub, { codexHome: '/tmp' }, new AbortController().signal);
+  const err = await open().catch(error => error);
+  assert.equal(err.code, 'CODEX_CLI_NOT_FOUND');
+  assert.equal(err.failure.code, 'CODEX_CLI_NOT_FOUND');
+});
+
+// Opt in only for an installed official binary. No existing Codex state or GPT turn is used.
+const localCli = process.env.DSH_TEST_CODEX_EXECUTABLE;
+test('isolated official CLI initializes and reports no account', { skip: !localCli, timeout: 20000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-test-'));
+  const home = join(root, 'codex-home');
+  await mkdir(home);
+  // Avoid any auth store other than an empty file namespace for this probe.
+  const cwdTracker = [];
+  const subprocess = {
+    async resolveExecutable(command) {
+      assert.equal(command, localCli || APP_CODEX);
+      return command;
+    },
+    spawn({ argv, env, cwd }) {
+      cwdTracker.push(cwd);
+      const child = spawn(argv[0], [...argv.slice(1), '-c', 'cli_auth_credentials_store="file"'], {
+        cwd, env: { ...process.env, ...env }, stdio: 'pipe', shell: false,
+      });
+      const done = new Promise((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', (exitCode, signal) => resolve({ exitCode, signal }));
+      });
+      return { stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, done, terminate: () => child.kill() };
+    },
+  };
+  const open = createOpen(subprocess, { executable: localCli, codexHome: home }, new AbortController().signal);
+  const client = await open(AbortSignal.timeout(15000), { experimentalApi: true });
+  try {
+    const result = await client.request('account/read', { refreshToken: false }, 5000);
+    assert.equal(result.account, null);
+  } finally {
+    await client.close();
+    await rm(root, { recursive: true, force: true });
+  }
+  assert.equal(cwdTracker.length, 1);
+  await assert.rejects(stat(cwdTracker[0]));
+});
+
+test('preferences, model_verbosity, modelContextWindow, experimentalApi, and persistent lifetime', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-pref-'));
+  try {
+    let prefs = {
+      speedMode: 'standard',
+      outputVerbosity: 'default',
+      reasoningSummary: 'auto',
+      imageDetail: 'auto',
+      idleTimeoutSec: 600,
+      toolUsageWaitMs: 1200,
+    };
+    const sub = mockSubprocess({
+      config: { model_provider: 'openai', model: 'gpt-5.4', web_search: 'disabled', model_context_window: 272000 },
+    });
+    const lifetime = new AbortController();
+    const open = createOpen(sub, {
+      executable: '/bin/codex',
+      codexHome: root,
+      speedMode: { get: () => prefs.speedMode },
+      outputVerbosity: { get: () => prefs.outputVerbosity },
+      reasoningSummary: { get: () => prefs.reasoningSummary },
+      imageDetail: { get: () => prefs.imageDetail },
+      idleTimeoutSec: { get: () => prefs.idleTimeoutSec },
+      toolUsageWaitMs: { get: () => prefs.toolUsageWaitMs },
+    }, lifetime.signal);
+
+    assert.deepEqual(open.preferences(), {
+      speedMode: 'standard',
+      outputVerbosity: 'default',
+      reasoningSummary: 'auto',
+      imageDetail: 'auto',
+      idleTimeoutMs: 600000,
+      toolUsageWaitMs: 1200,
+    });
+
+    prefs = {
+      speedMode: 'fast',
+      outputVerbosity: 'high',
+      reasoningSummary: 'concise',
+      imageDetail: 'original',
+      idleTimeoutSec: 120.4,
+      toolUsageWaitMs: 300,
+    };
+    assert.deepEqual(open.preferences(), {
+      speedMode: 'fast',
+      outputVerbosity: 'high',
+      reasoningSummary: 'concise',
+      imageDetail: 'original',
+      idleTimeoutMs: 120000,
+      toolUsageWaitMs: 300,
+    });
+    assert.equal(open.speedMode(), 'fast');
+
+    // Out-of-range / invalid values fall back to defaults.
+    prefs.idleTimeoutSec = 10;
+    prefs.outputVerbosity = 'invalid';
+    assert.equal(open.preferences().idleTimeoutMs, 600000);
+    assert.equal(open.preferences().outputVerbosity, 'default');
+    // The usage wait clamps into 300-1500 ms and defaults to 1500 ms when absent.
+    prefs.toolUsageWaitMs = 100;
+    assert.equal(open.preferences().toolUsageWaitMs, 300);
+    prefs.toolUsageWaitMs = 9000;
+    assert.equal(open.preferences().toolUsageWaitMs, 1500);
+    delete prefs.toolUsageWaitMs;
+    assert.equal(open.preferences().toolUsageWaitMs, 1500);
+    prefs.toolUsageWaitMs = 400.6;
+    assert.equal(open.preferences().toolUsageWaitMs, 401);
+
+    prefs.outputVerbosity = 'high';
+    const req1 = new AbortController();
+    const client = await open(req1.signal, { experimentalApi: true, persistent: true });
+    assert.ok(sub.specs[0].argv.includes('model_verbosity="high"'));
+    assert.deepEqual(sub.sent[0].params.capabilities, { experimentalApi: true });
+    assert.deepEqual(client.config, { modelProvider: 'openai', model: 'gpt-5.4', modelContextWindow: 272000, serviceTier: null });
+
+    // Persistent client survives requestSignal abort after open() returns, and closes on lifetime abort.
+    req1.abort();
+    await new Promise(resolve => setTimeout(resolve, 15));
+    let settled = false;
+    client.closed.then(() => { settled = true; });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(settled, false);
+    lifetime.abort();
+    assert.match((await client.closed).message, /cancelled/);
+    await client.close();
+    await assert.rejects(stat(sub.specs[0].cwd));
+
+    // Persistent startup still aborts if requestSignal fires during startup (init or config/read).
+    for (const [hang, method] of [[{ hangInit: true }, 'initialize'], [{ hangConfig: true }, 'config/read']]) {
+      const ac = new AbortController();
+      const abortSub = mockSubprocess({ config: { web_search: 'disabled' } }, {
+        ...hang,
+        onMethod: msg => { if (msg.method === method) ac.abort(); },
+      });
+      const openAbort = createOpen(abortSub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+      await assert.rejects(openAbort(ac.signal, { persistent: true }), { name: 'AbortError' });
+      await assert.rejects(stat(abortSub.specs[0].cwd));
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('parseCodexTomlSummary, inspectCodexHome, and open() MCP/bili-relay argv overrides', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-mcp-'));
+  try {
+    const toml = [
+      'model_provider = "OpenAI"',
+      'model = "gpt-6-astra"',
+      '[model_providers.OpenAI]',
+      'base_url = "https://team.params.tech/v1"',
+      'wire_api = "responses"',
+      '[mcp_servers.bili]',
+      'command = "node"',
+      '[mcp_servers.node_repl]',
+      'command = "node_repl"',
+      '[mcp_servers.node_repl.env]',
+      'FOO = "1"',
+    ].join('\n');
+    await writeFile(join(root, 'config.toml'), toml);
+    await writeFile(join(root, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'sk-test' }));
+
+    const parsed = parseCodexTomlSummary(toml);
+    assert.equal(parsed.modelProvider, 'OpenAI');
+    assert.equal(parsed.providers.OpenAI.baseUrl, 'https://team.params.tech/v1');
+    assert.deepEqual(parsed.mcpServers.sort(), ['bili', 'node_repl']);
+
+    const info = await inspectCodexHome(root);
+    assert.deepEqual(info.upstream, { kind: 'provider', provider: 'OpenAI', baseUrl: 'https://team.params.tech/v1' });
+    assert.equal(info.hasApiKey, true);
+
+    const sub = mockSubprocess({ config: { model_provider: 'OpenAI', model: 'gpt-6-astra', web_search: 'disabled' } });
+    const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const client = await open(undefined, {
+      experimentalApi: true,
+      mcpBridgeUrl: 'http://127.0.0.1:54321/mcp/tok123',
+      biliRelayUrl: 'http://127.0.0.1:54321/bili-relay/tok123',
+      upstream: info.upstream,
+      disableMcpServers: info.mcpServers,
+    });
+    const argv = sub.specs.find(spec => spec.argv[1] === 'app-server').argv;
+    assert.ok(argv.includes('mcp_servers.dsh_tools.url="http://127.0.0.1:54321/mcp/tok123"'));
+    assert.ok(argv.includes('mcp_servers.dsh_tools.enabled=true'));
+    assert.ok(argv.includes('features.mcp_tool_list_changed=true'));
+    assert.ok(argv.includes('features.non_prefixed_mcp_tool_names=true'));
+    assert.ok(argv.includes('mcp_servers.bili.enabled=false'));
+    assert.ok(argv.includes('mcp_servers.node_repl.enabled=false'));
+    assert.ok(argv.includes('model_providers.OpenAI.base_url="http://127.0.0.1:54321/bili-relay/tok123"'));
+    assert.ok(argv.includes('model_providers.OpenAI.supports_websockets=false'));
+    assert.equal(sub.specs.find(spec => spec.argv[1] === 'app-server').env.NO_PROXY, '127.0.0.1,localhost,::1');
+    await client.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('parseCodexTomlSummary tolerates trailing comments on table headers and inspectCodexHome caches by mtime/size', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-cache-'));
+  try {
+    const toml = [
+      'model_provider = "OpenAI"',
+      '[model_providers.OpenAI] # team endpoint',
+      'base_url = "https://a.example/v1"',
+      '[mcp_servers.notes] # inline',
+    ].join('\n');
+    const parsed = parseCodexTomlSummary(toml);
+    assert.equal(parsed.providers.OpenAI.baseUrl, 'https://a.example/v1');
+    assert.deepEqual(parsed.mcpServers, ['notes']);
+
+    const configPath = join(root, 'config.toml');
+    await writeFile(configPath, toml);
+    await writeFile(join(root, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'sk-test' }));
+    const fixed = new Date('2024-01-01T00:00:00Z');
+    await utimes(configPath, fixed, fixed);
+    const first = await inspectCodexHome(root);
+    assert.equal(first.upstream.baseUrl, 'https://a.example/v1');
+    assert.equal(first.hasApiKey, true);
+
+    // Same size and mtime: the cached summary is reused instead of re-reading the file.
+    await writeFile(configPath, toml.replace('https://a.example/v1', 'https://b.example/v1'));
+    await utimes(configPath, fixed, fixed);
+    const cached = await inspectCodexHome(root);
+    assert.equal(cached.upstream.baseUrl, 'https://a.example/v1');
+
+    // A new mtime invalidates the cache.
+    const bumped = new Date(fixed.getTime() + 5000);
+    await utimes(configPath, bumped, bumped);
+    const fresh = await inspectCodexHome(root);
+    assert.equal(fresh.upstream.baseUrl, 'https://b.example/v1');
+    assert.deepEqual(fresh.mcpServers, ['notes']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('dsh_tools tool_timeout_sec scales with idleTimeoutSec and keeps 600s floor', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-timeout-'));
+  try {
+    let idleTimeoutSec = 1200;
+    const sub = mockSubprocess({ config: { model_provider: 'openai', model: 'gpt-5.4', web_search: 'disabled' } });
+    const open = createOpen(sub, {
+      executable: '/bin/codex',
+      codexHome: root,
+      idleTimeoutSec: { get: () => idleTimeoutSec },
+    }, new AbortController().signal);
+    const client = await open(undefined, { mcpBridgeUrl: 'http://127.0.0.1:50000/mcp/tok' });
+    assert.ok(sub.specs.find(spec => spec.argv[1] === 'app-server').argv.includes('mcp_servers.dsh_tools.tool_timeout_sec=1200'));
+    await client.close();
+
+    // Values below the 600 s floor (and the invalid/absent default) stay at 600.
+    for (const value of [30, undefined]) {
+      idleTimeoutSec = value;
+      const fallbackSub = mockSubprocess({ config: { model_provider: 'openai', model: 'gpt-5.4', web_search: 'disabled' } });
+      const fallbackOpen = createOpen(fallbackSub, {
+        executable: '/bin/codex',
+        codexHome: root,
+        idleTimeoutSec: { get: () => idleTimeoutSec },
+      }, new AbortController().signal);
+      const fallbackClient = await fallbackOpen(undefined, { mcpBridgeUrl: 'http://127.0.0.1:50000/mcp/tok' });
+      assert.ok(fallbackSub.specs.find(spec => spec.argv[1] === 'app-server').argv.includes('mcp_servers.dsh_tools.tool_timeout_sec=600'));
+      await fallbackClient.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('parseCodexTomlSummary, inspectCodexHome defaults, unconditional disableMcpServers, openai provider websockets, and serviceTier', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-p0-'));
+  try {
+    const toml = [
+      'mcp_servers.root_dotted.enabled = true',
+      'mcp_servers."quoted.inline" = { command = "node" }',
+      '[profiles.dev]',
+      'mcp_servers.prof_inline = { url = "http://127.0.0.1:9" }',
+      'mcp_servers."prof.dotted".enabled = true',
+      '[profiles.dev.mcp_servers.prof_table]',
+      'command = "npx"',
+      '[model_providers.openai]',
+      'base_url = "https://proxy.example/v1"',
+    ].join('\n');
+    const parsed = parseCodexTomlSummary(toml);
+    assert.equal(parsed.modelProvider, null);
+    assert.equal(parsed.providers.openai.baseUrl, 'https://proxy.example/v1');
+    assert.deepEqual(
+      parsed.mcpServers.sort(),
+      ['prof.dotted', 'prof_inline', 'prof_table', 'quoted.inline', 'root_dotted'],
+    );
+
+    // Unset model_provider still picks up [model_providers.openai] base_url.
+    await writeFile(join(root, 'config.toml'), toml);
+    const withOpenaiSection = await inspectCodexHome(root);
+    assert.deepEqual(withOpenaiSection.upstream, {
+      kind: 'provider',
+      provider: 'openai',
+      baseUrl: 'https://proxy.example/v1',
+    });
+
+    // Built-in openai provider with biliRelayUrl does NOT emit supports_websockets=false;
+    // disableMcpServers still runs without mcpBridgeUrl (dsh_tools is not exempted).
+    const sub = mockSubprocess({
+      config: { model_provider: 'openai', model: 'gpt-5.4', web_search: 'disabled', service_tier: 'fast' },
+    });
+    const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const client = await open(undefined, {
+      biliRelayUrl: 'http://127.0.0.1:54321/bili-relay/tok',
+      upstream: withOpenaiSection.upstream,
+      disableMcpServers: ['root_dotted', 'dsh_tools'],
+    });
+    const argv = sub.specs.find(spec => spec.argv[1] === 'app-server').argv;
+    assert.ok(argv.includes('mcp_servers.root_dotted.enabled=false'));
+    assert.ok(argv.includes('mcp_servers.dsh_tools.enabled=false'));
+    assert.ok(argv.includes('model_providers.openai.base_url="http://127.0.0.1:54321/bili-relay/tok"'));
+    assert.ok(!argv.includes('model_providers.openai.supports_websockets=false'));
+    assert.equal(client.config.serviceTier, 'fast');
+    await client.close();
+
+    // ChatGPT OAuth default uses https://chatgpt.com/backend-api (without /codex).
+    const oauthRoot = await mkdtemp(join(tmpdir(), 'dsh-codex-oauth-'));
+    try {
+      const oauthInfo = await inspectCodexHome(oauthRoot);
+      assert.deepEqual(oauthInfo.upstream, {
+        kind: 'chatgpt',
+        provider: null,
+        baseUrl: 'https://chatgpt.com/backend-api',
+      });
+    } finally {
+      await rm(oauthRoot, { recursive: true, force: true });
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('parseCodexTomlSummary accepts quoted keys, dotted/inline model_providers and inline mcp_servers', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-inline-'));
+  try {
+    const toml = [
+      '"model_provider" = "vendor"',
+      "'openai_base_url' = \"https://openai.example/v1\"",
+      "\"chatgpt_base_url\" = \"https://chatgpt.example/backend\"",
+      'model_providers.vendor = { base_url = "https://vendor.example/v1", wire_api = "responses" }',
+      'model_providers.v2.base_url = "https://v2.example/v1"',
+      'mcp_servers = { a = { command = "node" }, "b.c" = { url = "http://127.0.0.1:9" } }',
+    ].join('\n');
+    const parsed = parseCodexTomlSummary(toml);
+    assert.equal(parsed.modelProvider, 'vendor');
+    assert.equal(parsed.openaiBaseUrl, 'https://openai.example/v1');
+    assert.equal(parsed.chatgptBaseUrl, 'https://chatgpt.example/backend');
+    assert.deepEqual(parsed.providers, {
+      vendor: { baseUrl: 'https://vendor.example/v1' },
+      v2: { baseUrl: 'https://v2.example/v1' },
+    });
+    assert.deepEqual(parsed.mcpServers.sort(), ['a', 'b.c']);
+
+    await writeFile(join(root, 'config.toml'), toml);
+    const sub = mockSubprocess({ config: { model_provider: 'vendor', web_search: 'disabled' } });
+    const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const client = await open(undefined, { disableMcpServers: ['a', 'b.c'] });
+    assert.equal(client.executable, '/bin/codex');
+    await client.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('parseCodexTomlSummary collects project MCP servers and multi-line inline tables', () => {
+  const toml = [
+    'mcp_servers = {',
+    '  alpha = { command = "node" },',
+    '  "beta.gamma" = { url = "http://127.0.0.1:9" }',
+    '}',
+    'projects."/repo".mcp_servers.dotted = { command = "node" }',
+    '[projects."/repo2".mcp_servers.proj_srv]',
+    'command = "npx"',
+  ].join('\n');
+  const parsed = parseCodexTomlSummary(toml);
+  assert.deepEqual(parsed.mcpServers.sort(), ['alpha', 'beta.gamma', 'dotted', 'proj_srv']);
+});
+
+test('open() disables MCP servers config/read still reports enabled, then fails closed', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-guard-'));
+  try {
+    const report = {
+      config: {
+        model_provider: 'openai', web_search: 'disabled',
+        mcp_servers: { hidden: { enabled: true }, off: { enabled: false } },
+      },
+    };
+    const sub = mockSubprocess(report);
+    const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const client = await open();
+    assert.equal(sub.specs.length, 2);
+    assert.ok(!sub.specs[0].argv.includes('mcp_servers.hidden.enabled=false'));
+    assert.ok(sub.specs[1].argv.includes('mcp_servers.hidden.enabled=false'));
+    assert.ok(!sub.specs[1].argv.includes('mcp_servers.off.enabled=false'));
+    await client.close();
+    await assert.rejects(stat(sub.specs[0].cwd));
+    await assert.rejects(stat(sub.specs[1].cwd));
+
+    // A Codex that ignores the retry overrides must not leave the server enabled for the turn.
+    const stubborn = mockSubprocess(report, { ignoreMcpDisableFlags: true });
+    const openStubborn = createOpen(stubborn, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const err = await openStubborn().catch(error => error);
+    assert.match(err.message, /独立文字聊天设置/);
+    assert.equal(err.code, 'CODEX_PROTOCOL_MISMATCH');
+    assert.equal(stubborn.specs.length, 2);
+    assert.ok(stubborn.specs[1].argv.includes('mcp_servers.hidden.enabled=false'));
+    await assert.rejects(stat(stubborn.specs[0].cwd));
+    await assert.rejects(stat(stubborn.specs[1].cwd));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('mcp bridge passes a direct-surface model catalog derived from the Codex cache', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-catalog-launch-'));
+  try {
+    await writeFile(join(root, 'models_cache.json'), JSON.stringify({
+      fetched_at: new Date().toISOString(),
+      etag: 'etag',
+      client_version: '0.174.0-alpha.17',
+      identity: {},
+      models: [
+        { slug: 'gpt-6.1-sol', tool_mode: 'code_mode_only', display_name: 'gpt-6.1-sol' },
+        { slug: 'gpt-5.5', display_name: 'gpt-5.5' },
+      ],
+    }));
+    const sub = mockSubprocess({ config: { model_provider: 'openai', model: 'gpt-6.1-sol', web_search: 'disabled' } });
+    const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const client = await open(undefined, { mcpBridgeUrl: 'http://127.0.0.1:50000/mcp/tok' });
+    const argv = sub.specs[0].argv;
+    const arg = argv.find(item => typeof item === 'string' && item.startsWith('model_catalog_json='));
+    assert.ok(arg, 'model_catalog_json is passed when the MCP bridge is enabled');
+    const catalogPath = JSON.parse(arg.slice('model_catalog_json='.length));
+    assert.equal(catalogPath, join(root, MODEL_CATALOG_FILENAME));
+    const written = JSON.parse(await readFile(catalogPath, 'utf8'));
+    assert.deepEqual(written.models.map(model => model.slug), ['gpt-6.1-sol', 'gpt-5.5']);
+    assert.equal(written.models[0].tool_mode, 'direct');
+    assert.equal(written.models[0].apply_patch_tool_type, null);
+    assert.equal(Object.hasOwn(written.models[1], 'tool_mode'), false);
+    // A probe spawn would be a `debug models` call; a fresh cache never triggers it.
+    assert.equal(sub.specs.length, 1);
+    await client.close();
+
+    // Without the bridge there is no MCP tool surface, so no override is forced.
+    const plainSub = mockSubprocess({ config: { model_provider: 'openai', model: 'gpt-6.1-sol', web_search: 'disabled' } });
+    const plainOpen = createOpen(plainSub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const plain = await plainOpen();
+    assert.ok(!plainSub.specs[0].argv.some(item => typeof item === 'string' && item.startsWith('model_catalog_json=')));
+    await plain.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('stale cache probes models and uses the probe output when the cache is not refreshed', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-catalog-probe-'));
+  try {
+    await writeFile(join(root, 'models_cache.json'), JSON.stringify({
+      fetched_at: '2020-01-01T00:00:00.000Z',
+      models: [{ slug: 'stale-model', tool_mode: 'code_mode_only' }],
+    }));
+    const sub = mockSubprocess({ config: { model_provider: 'openai', model: 'gpt-6.1-sol', web_search: 'disabled' } }, {
+      debugModelsOutput: {
+        models: [
+          { slug: 'probed-model', tool_mode: 'code_mode_only' },
+          { slug: 'direct-model', tool_mode: 'direct' },
+        ],
+      },
+    });
+    const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const client = await open(undefined, { mcpBridgeUrl: 'http://127.0.0.1:50000/mcp/tok' });
+    assert.equal(sub.specs.length, 2);
+    assert.deepEqual(sub.specs[0].argv, ['/bin/codex', 'debug', 'models']);
+    assert.equal(sub.specs[0].cwd, tmpdir());
+    const arg = sub.specs[1].argv.find(item => typeof item === 'string' && item.startsWith('model_catalog_json='));
+    assert.ok(arg, 'the probe-derived catalog is passed');
+    const written = JSON.parse(await readFile(JSON.parse(arg.slice('model_catalog_json='.length)), 'utf8'));
+    assert.deepEqual(written.models.map(model => model.slug), ['probed-model', 'direct-model']);
+    assert.equal(written.models[0].tool_mode, 'direct');
+    assert.equal(written.models[0].apply_patch_tool_type, null);
+    await client.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('probe failure with a usable stale cache keeps the launch override', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-catalog-probe-fail-'));
+  try {
+    await writeFile(join(root, 'models_cache.json'), JSON.stringify({
+      fetched_at: '2020-01-01T00:00:00.000Z',
+      models: [{ slug: 'stale-model', tool_mode: 'code_mode_only' }],
+    }));
+    const sub = mockSubprocess({ config: { model_provider: 'openai', model: 'gpt-6.1-sol', web_search: 'disabled' } });
+    const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const client = await open(undefined, { mcpBridgeUrl: 'http://127.0.0.1:50000/mcp/tok' });
+    // A silent refresh is followed by the bundled fallback, so three specs are expected.
+    assert.equal(sub.specs.length, 3);
+    const arg = sub.specs[2].argv.find(item => typeof item === 'string' && item.startsWith('model_catalog_json='));
+    assert.ok(arg);
+    const written = JSON.parse(await readFile(JSON.parse(arg.slice('model_catalog_json='.length)), 'utf8'));
+    assert.equal(written.models[0].slug, 'stale-model');
+    assert.equal(written.models[0].tool_mode, 'direct');
+    await client.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('aborting during the models probe rejects without spawning the server', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-catalog-probe-abort-'));
+  try {
+    await writeFile(join(root, 'models_cache.json'), JSON.stringify({
+      fetched_at: '2020-01-01T00:00:00.000Z',
+      models: [{ slug: 'stale-model', tool_mode: 'code_mode_only' }],
+    }));
+    const sub = mockSubprocess({ config: { model_provider: 'openai', model: 'gpt-6.1-sol', web_search: 'disabled' } }, { hangDebug: true });
+    const controller = new AbortController();
+    const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const pending = open(controller.signal, { mcpBridgeUrl: 'http://127.0.0.1:50000/mcp/tok' });
+    setTimeout(() => controller.abort(), 20);
+    const error = await pending.catch(value => value);
+    assert.equal(error.name, 'AbortError');
+    assert.equal(sub.specs.length, 1);
+    assert.deepEqual(sub.specs[0].argv, ['/bin/codex', 'debug', 'models']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('an empty refresh falls back to the bundled catalog before launching', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-catalog-bundled-'));
+  try {
+    await writeFile(join(root, 'config.toml'), 'model = "gpt-6.1-sol"\n');
+    const sub = mockSubprocess({ config: { model_provider: 'openai', model: 'gpt-6.1-sol', web_search: 'disabled' } }, {
+      debugModelsOutput: { models: [] },
+      bundledModelsOutput: { models: [{ slug: 'gpt-6.1-sol', tool_mode: 'code_mode_only' }, { slug: 'gpt-5.5' }] },
+    });
+    const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const client = await open(undefined, { mcpBridgeUrl: 'http://127.0.0.1:50000/mcp/tok' });
+    assert.equal(sub.specs.length, 3);
+    assert.deepEqual(sub.specs[0].argv, ['/bin/codex', 'debug', 'models']);
+    assert.deepEqual(sub.specs[1].argv, ['/bin/codex', 'debug', 'models', '--bundled']);
+    const arg = sub.specs[2].argv.find(item => typeof item === 'string' && item.startsWith('model_catalog_json='));
+    assert.ok(arg, 'the bundled catalog replaces the empty refresh');
+    const written = JSON.parse(await readFile(JSON.parse(arg.slice('model_catalog_json='.length)), 'utf8'));
+    assert.deepEqual(written.models.map(model => model.slug), ['gpt-6.1-sol', 'gpt-5.5']);
+    assert.equal(written.models[0].tool_mode, 'direct');
+    assert.equal(written.models[0].apply_patch_tool_type, null);
+    await client.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

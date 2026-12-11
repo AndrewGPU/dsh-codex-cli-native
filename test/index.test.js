@@ -1,0 +1,785 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import http from 'node:http';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+
+const APP_NM = '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/';
+if (typeof registerHooks === 'function' && existsSync(APP_NM)) {
+  const base = pathToFileURL(`${APP_NM}_`).href;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (err) {
+        if (specifier.startsWith('@deepseek-ai/')) return nextResolve(specifier, { ...context, parentURL: base });
+        throw err;
+      }
+    },
+  });
+}
+
+const [{ LlmAdapter }, { Config, apply, inject, name }] = await Promise.all([
+  import('@deepseek-ai/dsh-llm'),
+  import('../index.js'),
+]);
+
+function mockSubprocess(handler) {
+  let spawns = 0;
+  let terminates = 0;
+  const specs = [];
+  return {
+    specs,
+    get spawns() { return spawns; },
+    get terminates() { return terminates; },
+    async resolveExecutable(cmd) { return cmd; },
+    spawn(spec) {
+      spawns++;
+      specs.push(spec);
+      const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
+      let finish;
+      const done = new Promise(resolve => { finish = resolve; });
+      const handle = {
+        stdin, stdout, stderr, done,
+        terminate() { terminates++; finish({ exitCode: 0, signal: null }); },
+      };
+      if (spec.argv[1] === 'debug' && spec.argv[2] === 'models') {
+        // The pre-launch catalog probe is a one-shot CLI command, not app-server JSON-RPC.
+        // Complete it asynchronously so createOpen can attach its output listeners first.
+        queueMicrotask(() => {
+          stdout.end(JSON.stringify({ models: [{
+            slug: 'gpt-5-codex', tool_mode: 'code_mode_only',
+            apply_patch_tool_type: 'freeform', multi_agent_version: 'v1',
+          }] }));
+          stderr.end();
+          finish({ exitCode: 0, signal: null });
+        });
+        return handle;
+      }
+      let buf = '';
+      stdin.on('data', chunk => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const msg = JSON.parse(buf.slice(0, idx));
+          buf = buf.slice(idx + 1);
+          if (msg.method === 'initialize') stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
+          else if (msg.method === 'config/read') stdout.write(JSON.stringify({ id: msg.id, result: { config: { model_provider: 'openai', web_search: 'disabled' } } }) + '\n');
+          else handler?.(msg, stdout, spec);
+        }
+      });
+      return handle;
+    },
+  };
+}
+
+function mockCtx(subprocess, { failCommandRegister = false, attachments, tools, agents } = {}) {
+  const effects = [];
+  const adapters = [];
+  const commands = [];
+  const emitted = [];
+  const listeners = new Map();
+  let adapterDisposed = 0;
+  let commandDisposed = 0;
+  const ctx = {
+    subprocess,
+    get(service) {
+      if (service === 'tools') return tools;
+      if (service === 'agents') return agents;
+      return service === 'attachments' ? attachments : undefined;
+    },
+    emit(event, ...args) { emitted.push([event, ...args]); },
+    on(event, fn) {
+      listeners.set(event, fn);
+      return () => listeners.delete(event);
+    },
+    effect(fn, label) {
+      const cleanup = fn();
+      effects.push({ label, cleanup });
+      return cleanup;
+    },
+    llm: {
+      registerAdapter(providers, adapter) {
+        adapters.push({ providers, adapter });
+        return () => { adapterDisposed++; };
+      },
+    },
+    commands: {
+      register(cmd) {
+        if (failCommandRegister) throw new Error('register failed');
+        commands.push(cmd);
+        return () => { commandDisposed++; };
+      },
+    },
+  };
+  return {
+    ctx,
+    effects,
+    adapters,
+    commands,
+    emitted,
+    listeners,
+    dispose() { while (effects.length) effects.pop().cleanup(); },
+    get adapterDisposed() { return adapterDisposed; },
+    get commandDisposed() { return commandDisposed; },
+  };
+}
+
+function httpPostJson(url, body) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const data = Buffer.from(JSON.stringify(body), 'utf8');
+    const req = http.request({
+      hostname: u.hostname,
+      port: u.port,
+      path: `${u.pathname}${u.search}`,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': data.length },
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let json;
+        try { json = JSON.parse(raw); } catch { json = undefined; }
+        resolve({ status: res.statusCode, raw, json });
+      });
+    });
+    req.on('error', reject);
+    req.end(data);
+  });
+}
+
+test('plugin exports metadata and validates volatile Config schema', () => {
+  assert.equal(name, 'codex-cli-native');
+  assert.deepEqual(inject, ['llm', 'subprocess', 'commands']);
+  const def = Config({});
+  assert.equal(def.executable.get(), '');
+  assert.equal(def.codexHome.get(), '');
+  assert.equal(def.speedMode.get(), 'standard');
+  assert.equal(def.outputVerbosity.get(), 'default');
+  assert.equal(def.reasoningSummary.get(), 'auto');
+  assert.equal(def.imageDetail.get(), 'auto');
+  assert.equal(def.idleTimeoutSec.get(), 600);
+  assert.equal(def.toolUsageWaitMs.get(), 1500);
+
+  const filled = Config({
+    executable: '/bin/codex',
+    codexHome: '/tmp/codex',
+    speedMode: 'fast',
+    outputVerbosity: 'high',
+    reasoningSummary: 'detailed',
+    imageDetail: 'original',
+    idleTimeoutSec: 120,
+    toolUsageWaitMs: 900,
+  });
+  assert.equal(filled.executable.get(), '/bin/codex');
+  assert.equal(filled.codexHome.get(), '/tmp/codex');
+  assert.equal(filled.speedMode.get(), 'fast');
+  assert.equal(filled.outputVerbosity.get(), 'high');
+  assert.equal(filled.reasoningSummary.get(), 'detailed');
+  assert.equal(filled.imageDetail.get(), 'original');
+  assert.equal(filled.idleTimeoutSec.get(), 120);
+  assert.equal(filled.toolUsageWaitMs.get(), 900);
+
+  const cleared = Config({ executable: '', codexHome: '' });
+  assert.equal(cleared.executable.get(), '');
+  assert.equal(cleared.codexHome.get(), '');
+  assert.throws(() => Config({ executable: 123 }));
+  assert.throws(() => Config({ speedMode: 'turbo' }));
+  assert.throws(() => Config({ outputVerbosity: 'verbose' }));
+  assert.throws(() => Config({ reasoningSummary: 'full' }));
+  assert.throws(() => Config({ imageDetail: 'ultra' }));
+  assert.throws(() => Config({ idleTimeoutSec: 10 }));
+  assert.throws(() => Config({ idleTimeoutSec: 4000 }));
+  assert.throws(() => Config({ idleTimeoutSec: 60.5 }));
+  assert.throws(() => Config({ toolUsageWaitMs: 200 }));
+  assert.throws(() => Config({ toolUsageWaitMs: 1600 }));
+  assert.throws(() => Config({ toolUsageWaitMs: 900.5 }));
+});
+
+test('apply registers adapter with getAttachments, calls adapter.dispose() on cleanup, and handles command failure', async () => {
+  const env = mockCtx(mockSubprocess());
+  apply(env.ctx, { executable: '/bin/codex', codexHome: '/tmp/codex' });
+  assert.equal(env.effects.length, 1);
+  assert.equal(env.effects[0].label, 'native Codex CLI route');
+  assert.equal(env.adapters.length, 1);
+  assert.deepEqual(env.adapters[0].providers, ['codex-cli-native']);
+  assert.ok(env.adapters[0].adapter instanceof LlmAdapter);
+  assert.equal(env.commands.length, 1);
+  assert.equal(env.commands[0].name, 'codex-cli-status');
+  assert.equal(env.commands[0].recordInput, false);
+
+  let disposed = 0;
+  const origDispose = env.adapters[0].adapter.dispose.bind(env.adapters[0].adapter);
+  env.adapters[0].adapter.dispose = () => { disposed++; return origDispose(); };
+
+  env.dispose();
+  assert.equal(disposed, 1);
+  assert.equal(env.commandDisposed, 1);
+  assert.equal(env.adapterDisposed, 1);
+  await assert.rejects(env.commands[0].handler({ signal: new AbortController().signal }), { name: 'AbortError' });
+
+  const failing = mockCtx(mockSubprocess(), { failCommandRegister: true });
+  assert.throws(() => apply(failing.ctx, { executable: '/bin/codex', codexHome: '/tmp/codex' }), /register failed/);
+  assert.equal(failing.adapterDisposed, 1);
+  assert.equal(failing.commandDisposed, 0);
+});
+
+test('apply wires ctx.get("attachments") to adapter stream without adding attachments to inject', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-codex-att-'));
+  try {
+    let seenRequestTarget;
+    let seenTurnInput;
+    const sub = mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'apiKey' } } }) + '\n');
+      if (msg.method === 'model/list') {
+        stdout.write(JSON.stringify({
+          id: msg.id,
+          result: { data: [{ model: 'gpt-5-codex', inputModalities: ['text', 'image'] }], nextCursor: null },
+        }) + '\n');
+      }
+      if (msg.method === 'thread/start') {
+        stdout.write(JSON.stringify({
+          id: msg.id,
+          result: { thread: { id: 'thr_att', ephemeral: true }, model: msg.params.model, modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } },
+        }) + '\n');
+      }
+      if (msg.method === 'turn/start') {
+        seenTurnInput = msg.params.input;
+        stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn_att', status: 'inProgress', items: [] } } }) + '\n');
+        queueMicrotask(() => {
+          stdout.write(JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId: 'thr_att', turnId: 'turn_att', itemId: 'm1', delta: 'ok' } }) + '\n');
+          stdout.write(JSON.stringify({ method: 'turn/completed', params: { threadId: 'thr_att', turn: { id: 'turn_att', status: 'completed', items: [] } } }) + '\n');
+        });
+      }
+    });
+    const env = mockCtx(sub, {
+      attachments: {
+        async readImageRequest(ref, target) {
+          seenRequestTarget = { ref, target };
+          return { mediaType: 'image/png', data: new Uint8Array([4, 5, 6]) };
+        },
+      },
+    });
+    apply(env.ctx, { executable: '/bin/codex', codexHome: home, imageDetail: 'low' });
+    const chunks = [];
+    for await (const c of env.adapters[0].adapter.stream({
+      provider: 'codex-cli-native',
+      model: 'gpt-5-codex',
+      messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'att_1', name: 'pic.png' } }] }],
+    })) chunks.push(c);
+    assert.equal(chunks.at(-1).type, 'finish');
+    assert.equal(seenRequestTarget.ref.attachmentId, 'att_1');
+    assert.equal(seenTurnInput[1].type, 'image');
+    assert.equal(seenTurnInput[1].url, `data:image/png;base64,${Buffer.from([4, 5, 6]).toString('base64')}`);
+    env.dispose();
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('apply integrates Track A experimentalApi persistent tool-call loop and closes on env.dispose()', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-codex-tool-'));
+  try {
+    let seenExperimental = false;
+    let seenDynamicTools;
+    let seenToolReply;
+    const sub = mockSubprocess((msg, stdout, spec) => {
+      if (msg.method === 'initialize') return;
+      if (msg.method === 'config/read') return;
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'apiKey' } } }) + '\n');
+      else if (msg.method === 'model/list') {
+        stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ model: 'gpt-5-codex', inputModalities: ['text', 'image'] }], nextCursor: null } }) + '\n');
+      } else if (msg.method === 'thread/start') {
+        seenDynamicTools = msg.params.dynamicTools;
+        stdout.write(JSON.stringify({
+          id: msg.id,
+          result: { thread: { id: 'thr_t', ephemeral: msg.params.ephemeral !== false }, model: msg.params.model, modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } },
+        }) + '\n');
+      } else if (msg.method === 'thread/delete') {
+        stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
+      } else if (msg.method === 'turn/start') {
+        seenExperimental = spec.argv.includes('-c');
+        stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn_t', status: 'inProgress', items: [] } } }) + '\n');
+        queueMicrotask(() => {
+          stdout.write(JSON.stringify({ id: 'srv_1', method: 'item/tool/call', params: { threadId: 'thr_t', turnId: 'turn_t', callId: 'call_t1', tool: 'ping', arguments: { q: 'hi' } } }) + '\n');
+        });
+      } else if (msg.id === 'srv_1') {
+        seenToolReply = msg.result;
+        stdout.write(JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId: 'thr_t', turnId: 'turn_t', itemId: 'm_t', delta: 'pong' } }) + '\n');
+        stdout.write(JSON.stringify({ method: 'turn/completed', params: { threadId: 'thr_t', turn: { id: 'turn_t', status: 'completed', items: [] } } }) + '\n');
+      }
+    });
+    const env = mockCtx(sub);
+    apply(env.ctx, { executable: '/bin/codex', codexHome: home });
+    const tools = [{ name: 'ping', description: 'Ping', parameters: { type: 'object', properties: { q: { type: 'string' } } } }];
+    const step1 = [];
+    const step1Ac = new AbortController();
+    for await (const c of env.adapters[0].adapter.stream({
+      provider: 'codex-cli-native',
+      model: 'gpt-5-codex',
+      sessionId: 'sess_e2e',
+      tools,
+      signal: step1Ac.signal,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'ping please' }] }],
+    })) step1.push(c);
+    assert.equal(step1.at(-1).reason.kind, 'tool-calls');
+    assert.equal(seenExperimental, true);
+    assert.equal(seenDynamicTools.length, 1);
+    assert.equal(sub.terminates, 0);
+
+    // Aborting step 1's request signal after parking must NOT kill the persistent transport!
+    step1Ac.abort();
+    const step2 = [];
+    for await (const c of env.adapters[0].adapter.stream({
+      provider: 'codex-cli-native',
+      model: 'gpt-5-codex',
+      sessionId: 'sess_e2e',
+      tools,
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'ping please' }] },
+        { role: 'assistant', content: [{ type: 'tool-call', id: 'call_t1', name: 'ping', arguments: '{"q":"hi"}' }] },
+        { role: 'tool', toolCallId: 'call_t1', isError: false, content: [{ type: 'text', text: 'ok' }] },
+      ],
+    })) step2.push(c);
+    assert.equal(sub.spawns, 1);
+    assert.deepEqual(seenToolReply, { contentItems: [{ type: 'inputText', text: 'ok' }], success: true });
+    assert.equal(step2.find(c => c.type === 'text-delta').text, 'pong');
+    assert.equal(step2.at(-1).reason.kind, 'stop');
+    const teardown = env.adapters[0].adapter.dispose();
+    env.dispose();
+    await teardown;
+    assert.equal(sub.terminates, 1);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('apply gates MCP tools/call by the assembled toolSet and runs the initiator context end to end', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-codex-mcp-'));
+  const ac = new AbortController();
+  let env;
+  let making;
+  try {
+    const agent = { id: 'agent_mcp' };
+    const allowedDecl = { name: 'allowed_tool', description: 'Allowed', parameters: { type: 'object', properties: {} } };
+    const hiddenDecl = { name: 'not_in_toolset', description: 'Hidden', parameters: { type: 'object', properties: {} } };
+    const executed = [];
+    const initiatorCalls = [];
+    const tools = {
+      schemas(_agent, toolSet) {
+        const declared = toolSet?.view ? toolSet.view(agent) : undefined;
+        return [allowedDecl, hiddenDecl].filter(t => !declared || declared.has(t.name));
+      },
+      async execute(input) {
+        executed.push(input.name);
+        return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: `ran:${input.name}` }] } }] };
+      },
+    };
+    const agents = {
+      get: sid => (sid === 'sess_mcp' ? agent : undefined),
+      withInitiator(target, fn) {
+        initiatorCalls.push(target);
+        return fn();
+      },
+    };
+    let stdoutRef;
+    let mcpUrl;
+    const sub = mockSubprocess((msg, stdout, spec) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'apiKey' } } }) + '\n');
+      else if (msg.method === 'model/list') {
+        stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ model: 'gpt-5-codex', inputModalities: ['text'] }], nextCursor: null } }) + '\n');
+      } else if (msg.method === 'thread/start') {
+        stdout.write(JSON.stringify({
+          id: msg.id,
+          result: { thread: { id: 'thr_mcp', ephemeral: msg.params.ephemeral !== false }, model: msg.params.model, modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } },
+        }) + '\n');
+      } else if (msg.method === 'turn/start') {
+        const prefix = 'mcp_servers.dsh_tools.url=';
+        const arg = spec.argv.find(a => a.startsWith(prefix));
+        if (arg) mcpUrl = JSON.parse(arg.slice(prefix.length));
+        stdoutRef = stdout;
+        stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn_mcp', status: 'inProgress', items: [] } } }) + '\n');
+      }
+    });
+    env = mockCtx(sub, { tools, agents });
+    apply(env.ctx, { executable: '/bin/codex', codexHome: home, mcpBridge: true });
+    await env.listeners.get('system-prompt/assemble')(
+      {},
+      { agent, signal: ac.signal, toolStep: { declarations: [allowedDecl] } },
+      () => {},
+    );
+    making = (async () => {
+      for await (const c of env.adapters[0].adapter.stream({
+        provider: 'codex-cli-native',
+        model: 'gpt-5-codex',
+        sessionId: 'sess_mcp',
+        tools: [allowedDecl, hiddenDecl],
+        signal: ac.signal,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'use tools' }] }],
+      })) { /* drain: MCP mode hosts tool calls through the bridge */ }
+    })();
+    making.catch(() => {}); // Observe startup failures even if the readiness assertion fails first.
+
+    for (let i = 0; i < 500 && !mcpUrl; i++) await new Promise(r => setTimeout(r, 10));
+    assert.match(mcpUrl, /^http:\/\/127\.0\.0\.1:\d+\/mcp\/[^/]+$/);
+    assert.deepEqual(sub.specs.map(spec => spec.argv.slice(1, 3)), [
+      ['debug', 'models'], ['app-server', '--listen'],
+    ], 'a missing cache is probed to completion before the MCP app-server starts');
+    const catalogPrefix = 'model_catalog_json=';
+    const catalogArg = sub.specs[1].argv.find(arg => arg.startsWith(catalogPrefix));
+    assert.ok(catalogArg, 'the MCP app-server must receive the probe-derived catalog');
+    const catalogPath = JSON.parse(catalogArg.slice(catalogPrefix.length));
+    assert.equal(catalogPath, join(home, 'dsh-model-catalog.json'));
+    const catalog = JSON.parse(await readFile(catalogPath, 'utf8'));
+    assert.deepEqual(catalog.models, [{
+      slug: 'gpt-5-codex', tool_mode: 'direct', apply_patch_tool_type: null,
+      multi_agent_version: null, multi_agent_reasoning_effort: null,
+    }], 'MCP tools stay directly callable without native patch or collaboration tools');
+    let listed;
+    for (let i = 0; i < 500; i++) {
+      try {
+        listed = await httpPostJson(mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+        break;
+      } catch {
+        await new Promise(r => setTimeout(r, 10));
+      }
+    }
+    assert.ok(listed, 'the MCP bridge must answer tools/list');
+    assert.deepEqual(listed.json.result.tools.map(t => t.name), ['allowed_tool'], 'only the assembled toolSet tool is published');
+
+    const hidden = await httpPostJson(mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'not_in_toolset', arguments: {} } });
+    assert.equal(hidden.json.result.isError, true, 'an unpublished tool must fail closed');
+    assert.match(hidden.json.result.content[0].text, /not available/);
+    assert.deepEqual(executed, [], 'an unpublished tool must never reach tools.execute');
+
+    const allowed = await httpPostJson(mcpUrl, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'allowed_tool', arguments: {} } });
+    assert.equal(allowed.json.result.isError, undefined);
+    assert.equal(allowed.json.result.content[0].text, 'ran:allowed_tool');
+    assert.deepEqual(executed, ['allowed_tool']);
+    assert.ok(initiatorCalls.length >= 1, 'tool execution must run inside the initiator context');
+    assert.equal(initiatorCalls[0], agent);
+
+    stdoutRef.write(JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId: 'thr_mcp', turnId: 'turn_mcp', itemId: 'm_mcp', delta: 'ok' } }) + '\n');
+    stdoutRef.write(JSON.stringify({ method: 'turn/completed', params: { threadId: 'thr_mcp', turn: { id: 'turn_mcp', status: 'completed', items: [] } } }) + '\n');
+    await making;
+    const teardown = env.adapters[0].adapter.dispose();
+    env.dispose();
+    await teardown;
+    assert.equal(sub.terminates, 1, 'only the app-server needs termination; the probe exits itself');
+  } finally {
+    ac.abort();
+    const teardown = env?.adapters[0]?.adapter.dispose();
+    env?.dispose();
+    await teardown;
+    await making?.catch(() => {});
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallback, apiKey, unauthenticated, and abort', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-codex-idx-'));
+  try {
+    // 1. ChatGPT with primary + secondary quota windows and default outputVerbosity omitted
+    const subOk = mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'chatgpt', planType: 'plus' } } }) + '\n');
+      if (msg.method === 'account/rateLimits/read') {
+        stdout.write(JSON.stringify({
+          id: msg.id,
+          result: {
+            rateLimits: {
+              primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1700000000 },
+              secondary: { usedPercent: 10, windowDurationMins: 10080, resetsAt: 1700500000 },
+            },
+          },
+        }) + '\n');
+      }
+    });
+    const envOk = mockCtx(subOk);
+    apply(envOk.ctx, {
+      executable: '/bin/codex',
+      codexHome: home,
+      outputVerbosity: 'default',
+      reasoningSummary: 'concise',
+      imageDetail: 'high',
+      idleTimeoutSec: 300,
+    });
+    envOk.adapters[0].adapter.refreshCatalog = async () => {}; // spy: index 层契约与本测试无关具体实现
+    const resOk = await envOk.commands[0].handler({ signal: new AbortController().signal });
+    assert.equal(resOk.kind, 'success');
+    assert.match(resOk.text, /已使用 ChatGPT 订阅登录（plus）/);
+    assert.match(resOk.text, /主要额度（300 分钟）：已用 25%；重置：2023-11-14T/);
+    assert.match(resOk.text, /次要额度（10080 分钟）：已用 10%；重置：2023-11-20T/);
+    assert.doesNotMatch(resOk.text, /输出详略/);
+    assert.match(resOk.text, /推理摘要：concise/);
+    assert.match(resOk.text, /图片细节：high/);
+    assert.match(resOk.text, /空闲超时：300 秒/);
+    assert.match(resOk.text, /CLI 路径：\/bin\/codex/);
+    assert.equal(subOk.terminates, 1);
+    assert.deepEqual(envOk.emitted, [['llm/models-updated', 'codex-cli-native']]);
+    envOk.dispose();
+
+    // 2. ChatGPT when rateLimits has no valid windows or fails gracefully
+    const subEmptyQuota = mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'chatgpt' } } }) + '\n');
+      if (msg.method === 'account/rateLimits/read') stdout.write(JSON.stringify({ id: msg.id, result: { rateLimits: { primary: { usedPercent: 150 } } } }) + '\n');
+    });
+    const envEmptyQuota = mockCtx(subEmptyQuota);
+    apply(envEmptyQuota.ctx, { executable: '/bin/codex', codexHome: home });
+    envEmptyQuota.adapters[0].adapter.refreshCatalog = async () => {};
+    const resEmptyQuota = await envEmptyQuota.commands[0].handler({ signal: new AbortController().signal });
+    assert.equal(resEmptyQuota.kind, 'success');
+    assert.match(resEmptyQuota.text, /Codex 没有返回可显示的额度窗口。/);
+    envEmptyQuota.dispose();
+
+    const subNoQuota = mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'chatgpt' } } }) + '\n');
+      if (msg.method === 'account/rateLimits/read') stdout.write(JSON.stringify({ id: msg.id, error: { code: -32000, message: 'unavailable' } }) + '\n');
+    });
+    const envNoQuota = mockCtx(subNoQuota);
+    apply(envNoQuota.ctx, { executable: '/bin/codex', codexHome: home });
+    envNoQuota.adapters[0].adapter.refreshCatalog = async () => {};
+    const resNoQuota = await envNoQuota.commands[0].handler({ signal: new AbortController().signal });
+    assert.equal(resNoQuota.kind, 'success');
+    assert.match(resNoQuota.text, /已使用 ChatGPT 订阅登录/);
+    assert.match(resNoQuota.text, /Codex 暂未返回额度。/);
+    envNoQuota.dispose();
+
+    // 3. API key, custom third-party provider (sub2api), and unauthenticated default openai
+    for (const [account, expected] of [
+      [{ type: 'apiKey' }, /已使用 Codex API Key 配置/],
+      [null, /尚未检测到可用登录或第三方配置/],
+    ]) {
+      const env = mockCtx(mockSubprocess((msg, stdout) => {
+        if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account } }) + '\n');
+      }));
+      apply(env.ctx, { executable: '/bin/codex', codexHome: home });
+      env.adapters[0].adapter.refreshCatalog = async () => {};
+      const res = await env.commands[0].handler({ signal: new AbortController().signal });
+      assert.equal(res.kind, 'success');
+      assert.match(res.text, expected);
+      env.dispose();
+    }
+
+    const subCustom = mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: null, requiresOpenaiAuth: true } }) + '\n');
+    });
+    const origSpawn = subCustom.spawn;
+    subCustom.spawn = spec => {
+      const h = origSpawn(spec);
+      h.stdin.removeAllListeners('data');
+      let buf = '';
+      h.stdin.on('data', chunk => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const msg = JSON.parse(buf.slice(0, idx)); buf = buf.slice(idx + 1);
+          if (msg.method === 'initialize') h.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
+          else if (msg.method === 'config/read') h.stdout.write(JSON.stringify({ id: msg.id, result: { config: { model_provider: 'sub2api', model: 'gpt-5.4', web_search: 'disabled' } } }) + '\n');
+          else if (msg.method === 'account/read') h.stdout.write(JSON.stringify({ id: msg.id, result: { account: null, requiresOpenaiAuth: true } }) + '\n');
+        }
+      });
+      return h;
+    };
+    const envCustom = mockCtx(subCustom);
+    apply(envCustom.ctx, { executable: '/bin/codex', codexHome: home, speedMode: 'fast', outputVerbosity: 'low' });
+    envCustom.adapters[0].adapter.refreshCatalog = async () => {};
+    const resCustom = await envCustom.commands[0].handler({ signal: new AbortController().signal });
+    assert.equal(resCustom.kind, 'success');
+    assert.match(resCustom.text, /已使用 Codex 自定义 Provider：sub2api/);
+    assert.match(resCustom.text, /默认模型：gpt-5\.4/);
+    assert.match(resCustom.text, /速度模式：加速/);
+    assert.match(resCustom.text, /输出详略：low/);
+    envCustom.dispose();
+
+    // 4. Aborted signal propagates instead of returning quota fallback
+    const ac = new AbortController();
+    const envAbort = mockCtx(mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'chatgpt' } } }) + '\n');
+      if (msg.method === 'account/rateLimits/read') ac.abort(new Error('user cancelled'));
+    }));
+    apply(envAbort.ctx, { executable: '/bin/codex', codexHome: home });
+    envAbort.adapters[0].adapter.refreshCatalog = async () => {};
+    await assert.rejects(envAbort.commands[0].handler({ signal: ac.signal }), /user cancelled/);
+    envAbort.dispose();
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('/codex-cli-status reuses one client: open once, refresh before close, refresh failure tolerated, early-return still closes', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-codex-idx2-'));
+  try {
+    // 1. Refresh runs on the SAME live client BEFORE close; exactly one process spawn.
+    const sub = mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'apiKey' } } }) + '\n');
+      if (msg.method === 'model/list') stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ model: 'gpt-5-codex', inputModalities: ['text', 'image'] }], nextCursor: null } }) + '\n');
+    });
+    const env = mockCtx(sub);
+    apply(env.ctx, { executable: '/bin/codex', codexHome: home });
+    const adapter = env.adapters[0].adapter;
+    let gateResolve;
+    const gate = new Promise(r => { gateResolve = r; });
+    let notifyStart;
+    const refreshStarted = new Promise(r => { notifyStart = r; });
+    let seenClient;
+    const order = [];
+    adapter.refreshCatalog = async (client) => {
+      order.push('refresh-start');
+      seenClient = client;
+      notifyStart();
+      await gate;
+      order.push('refresh-end');
+    };
+    const handlerPromise = env.commands[0].handler({ signal: new AbortController().signal });
+    handlerPromise.catch(() => {}); // avoid unhandled rejection if the race below times out
+    await Promise.race([
+      refreshStarted,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('refreshCatalog was not called before close')), 5000)),
+    ]);
+    assert.deepEqual(order, ['refresh-start']);
+    assert.equal(typeof seenClient?.request, 'function');
+    assert.ok(seenClient.config && typeof seenClient.config === 'object');
+    assert.equal(sub.terminates, 0); // client is still open while refresh is pending
+    await seenClient.request('model/list', {}, 5000); // same client serves another request
+    gateResolve();
+    const res = await handlerPromise;
+    assert.equal(res.kind, 'success');
+    assert.match(res.text, /已使用 Codex API Key 配置/);
+    assert.equal(sub.spawns, 1); // one status => exactly one open
+    assert.equal(sub.terminates, 1); // closed exactly once, after refresh completed
+    assert.deepEqual(env.emitted, [['llm/models-updated', 'codex-cli-native']]);
+    env.dispose();
+
+    // 2. refreshCatalog throwing must not fail status; client is still closed.
+    const sub2 = mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'apiKey' } } }) + '\n');
+    });
+    const env2 = mockCtx(sub2);
+    apply(env2.ctx, { executable: '/bin/codex', codexHome: home });
+    env2.adapters[0].adapter.refreshCatalog = async () => { throw new Error('refresh boom'); };
+    const res2 = await env2.commands[0].handler({ signal: new AbortController().signal });
+    assert.equal(res2.kind, 'success');
+    assert.match(res2.text, /已使用 Codex API Key 配置/);
+    assert.equal(sub2.spawns, 1);
+    assert.equal(sub2.terminates, 1);
+    assert.deepEqual(env2.emitted, [['llm/models-updated', 'codex-cli-native']]);
+    env2.dispose();
+
+    // 3. Early-return branch (no login) still closes the client (and still refreshes, as before).
+    const sub3 = mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: null } }) + '\n');
+    });
+    const env3 = mockCtx(sub3);
+    apply(env3.ctx, { executable: '/bin/codex', codexHome: home });
+    let refreshed3 = 0;
+    env3.adapters[0].adapter.refreshCatalog = async () => { refreshed3++; };
+    const res3 = await env3.commands[0].handler({ signal: new AbortController().signal });
+    assert.equal(res3.kind, 'success');
+    assert.match(res3.text, /尚未检测到可用登录或第三方配置/);
+    assert.equal(sub3.spawns, 1);
+    assert.equal(sub3.terminates, 1);
+    assert.equal(refreshed3, 1);
+    env3.dispose();
+
+    // 4. Aborted signal: refresh is skipped, but the client is still closed.
+    const ac4 = new AbortController();
+    const sub4 = mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'chatgpt' } } }) + '\n');
+      if (msg.method === 'account/rateLimits/read') ac4.abort(new Error('user cancelled'));
+    });
+    const env4 = mockCtx(sub4);
+    apply(env4.ctx, { executable: '/bin/codex', codexHome: home });
+    let refreshed4 = 0;
+    env4.adapters[0].adapter.refreshCatalog = async () => { refreshed4++; };
+    await assert.rejects(env4.commands[0].handler({ signal: ac4.signal }), /user cancelled/);
+    assert.equal(sub4.terminates, 1);
+    assert.equal(refreshed4, 0);
+    env4.dispose();
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('apply subscribes to system-prompt/assemble without leaking gated tools and disposes tools/change listener', async () => {
+  const listeners = new Map();
+  let disposedEvents = [];
+  const fakeAgent = { id: 'agent_idx' };
+  const toolsService = {
+    schemas: () => [
+      { name: 'declared_tool', description: 'Declared', parameters: { type: 'object', properties: {} } },
+      { name: 'gated_when_false', description: 'Gated', parameters: { type: 'object', properties: {} } },
+    ],
+  };
+  const agentsService = {
+    get: sid => (sid === 'sess_idx' ? fakeAgent : undefined),
+  };
+  let capturedAdapter;
+  const cleanups = [];
+  let failRegister = false;
+  const ctx = {
+    subprocess: mockSubprocess(),
+    get(service) {
+      if (service === 'tools') return toolsService;
+      if (service === 'agents') return agentsService;
+      return undefined;
+    },
+    on(event, fn) {
+      listeners.set(event, fn);
+      return () => {
+        disposedEvents.push(event);
+        listeners.delete(event);
+      };
+    },
+    emit() {},
+    effect(fn) {
+      cleanups.push(fn());
+    },
+    llm: {
+      registerAdapter(_providers, adapter) {
+        capturedAdapter = adapter;
+        return () => {};
+      },
+    },
+    commands: {
+      register() {
+        if (failRegister) throw new Error('cmd fail');
+        return () => {};
+      },
+    },
+  };
+
+  apply(ctx, { executable: '/bin/codex', codexHome: '/tmp' });
+  assert.ok(listeners.has('system-prompt/assemble'));
+  assert.ok(listeners.has('tools/change'));
+
+  let nextCalled = 0;
+  await listeners.get('system-prompt/assemble')(
+    {},
+    {
+      agent: fakeAgent,
+      signal: new AbortController().signal,
+      toolStep: { declarations: [{ name: 'declared_tool', description: 'Declared' }] },
+    },
+    () => { nextCalled++; return 'ok'; },
+  );
+  assert.equal(nextCalled, 1);
+
+  assert.ok(capturedAdapter);
+  while (cleanups.length) await cleanups.pop()();
+  assert.ok(disposedEvents.includes('tools/change'));
+  assert.ok(disposedEvents.includes('system-prompt/assemble'));
+
+  // Rollback when commands.register throws also disposes tools/change and system-prompt/assemble.
+  disposedEvents = [];
+  failRegister = true;
+  assert.throws(() => apply(ctx, { executable: '/bin/codex', codexHome: '/tmp' }), /cmd fail/);
+  assert.ok(disposedEvents.includes('tools/change'));
+  assert.ok(disposedEvents.includes('system-prompt/assemble'));
+});

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "原生 Codex CLI",
+    "description": "将 DSH 对话、图片/附件与 DSH 工具路由至本机官方 Codex CLI 执行（支持 ChatGPT 订阅、官方 API Key 及第三方 sub2api 等配置）。在插件详情页配置参数后，用 /codex-cli-status 查看状态并刷新模型列表。"
+  }
+}

@@ -1,0 +1,222 @@
+import { LlmAdapter } from '@deepseek-ai/dsh-llm';
+import Schema from '@deepseek-ai/schemastery';
+import { createAdapter, isAccountReady, PROVIDER, readAccount } from './src/adapter.js';
+import { createBridge } from './src/bridge.js';
+import { createOpen } from './src/launch.js';
+
+export const name = 'codex-cli-native';
+export const inject = ['llm', 'subprocess', 'commands'];
+export const Config = Schema.object({
+  executable: Schema.string().default('').volatile().description('官方 Codex CLI 路径或 PATH 中的命令。留空优先使用已安装的 ChatGPT.app 内置 CLI。'),
+  codexHome: Schema.string().default('').volatile().description('Codex 配置目录（CODEX_HOME）绝对路径。留空使用 ~/.codex。'),
+  speedMode: Schema.union([Schema.const('standard'), Schema.const('fast')]).default('standard').volatile().description('速度模式：standard（标准）或 fast（加速，priority serviceTier）。这是配置的速度偏好，并非正在运行请求的实际档位；仅对之后新开始的 turn/调用生效，运行中的 turn 不变；所有 Codex CLI 模型都会请求 priority serviceTier，后端是否实际采用取决于该服务端。'),
+  outputVerbosity: Schema.union([Schema.const('default'), Schema.const('low'), Schema.const('medium'), Schema.const('high')]).default('default').volatile().description('输出详略度：default（默认）、low（简略）、medium（适中）或 high（详细）。'),
+  reasoningSummary: Schema.union([Schema.const('auto'), Schema.const('concise'), Schema.const('detailed'), Schema.const('none')]).default('auto').volatile().description('推理摘要：auto（自动）、concise（精简）、detailed（详细）或 none（无）。'),
+  imageDetail: Schema.union([Schema.const('auto'), Schema.const('low'), Schema.const('high'), Schema.const('original')]).default('auto').volatile().description('图片细节等级：auto（自动）、low（低）、high（高）或 original（原图）。'),
+  idleTimeoutSec: Schema.number().min(30).max(3600).step(1).default(600).volatile().description('空闲超时时间（秒，30–3600，默认 600）。'),
+  toolUsageWaitMs: Schema.number().min(300).max(1500).step(1).default(1500).volatile().description('工具调用步骤等待 Codex 用量回执的最长时间（毫秒，300–1500，默认 1500）。用量通知可能晚于工具调用返回，等待越久步骤归属越准；最坏情况下工具调用会延迟该时长。'),
+  mcpBridge: Schema.boolean().default(true).volatile().description('启用反向 Streamable HTTP MCP 桥接整轮托管（仿 dsh-agy-link），避免步间毁线程及 dsh-ops 动态工具变更导致缓存失效。'),
+  billionContext: Schema.boolean().default(true).volatile().description('自动将 Codex CLI 模型请求中继到本机 billion-context 代理，注入 DSH 会话头以启用统计与无损上下文压缩。'),
+  billionContextOrigin: Schema.string().default('').volatile().description('可选：手动指定 billion-context 代理地址（如 http://127.0.0.1:18787）。留空自动从 ~/.local/state/billion-context/proxy-origin 发现。'),
+});
+
+function windowText(label, value) {
+  if (!Number.isFinite(value?.usedPercent) || value.usedPercent < 0 || value.usedPercent > 100) return null;
+  const window = Number.isSafeInteger(value.windowDurationMins) && value.windowDurationMins > 0
+    ? `（${value.windowDurationMins} 分钟）` : '';
+  const date = new Date(Number.isSafeInteger(value.resetsAt) && value.resetsAt > 0 ? value.resetsAt * 1000 : NaN);
+  const reset = Number.isFinite(date.valueOf()) ? `；重置：${date.toISOString()}` : '';
+  return `${label}${window}：已用 ${value.usedPercent}%${reset}`;
+}
+
+function authSummary(account, config) {
+  const provider = config?.modelProvider || 'openai';
+  if (account.type === 'chatgpt') return `已使用 ChatGPT 订阅登录${account.planType ? `（${account.planType}）` : ''}；Provider：${provider}。`;
+  if (account.type === 'apiKey') return `已使用 Codex API Key 配置；Provider：${provider}。`;
+  if (account.type === 'amazonBedrock' || account.type === 'gcp') return `已使用 Codex 外部鉴权（${account.type}）；Provider：${provider}。`;
+  if (isAccountReady(account, config)) return `已使用 Codex 自定义 Provider：${provider}。`;
+  return null;
+}
+
+async function status(open, signal, refreshModels, bridge) {
+  const client = await open(signal);
+  let shouldRefresh = false;
+  try {
+    const account = await readAccount(client);
+    shouldRefresh = true;
+    const summary = authSummary(account, client.config);
+    if (!summary) {
+      return { kind: 'success', text: '当前 CODEX_HOME 尚未检测到可用登录或第三方配置。请在终端完成 codex login 或配置 config.toml / API Key 后重试。' };
+    }
+    const lines = [summary];
+    if (typeof client.executable === 'string' && client.executable) lines.push(`CLI 路径：${client.executable}`);
+    if (client.config?.model) lines.push(`默认模型：${client.config.model}`);
+    const prefs = open.preferences?.();
+    const speedMode = prefs?.speedMode ?? open.speedMode?.();
+    lines.push(`速度模式：${speedMode === 'fast' ? '加速（Fast / priority）' : '标准'}（配置偏好，非运行中请求的实际档位；运行中 turn 不变，后续新 turn/调用读取；所有 Codex CLI 模型都会请求 priority serviceTier，后端是否实际采用取决于该服务端）`);
+    if (prefs?.outputVerbosity && prefs.outputVerbosity !== 'default') lines.push(`输出详略：${prefs.outputVerbosity}`);
+    if (prefs?.reasoningSummary) lines.push(`推理摘要：${prefs.reasoningSummary}`);
+    if (prefs?.imageDetail) lines.push(`图片细节：${prefs.imageDetail}`);
+    if (Number.isFinite(prefs?.idleTimeoutMs) && prefs.idleTimeoutMs > 0) lines.push(`空闲超时：${Math.round(prefs.idleTimeoutMs / 1000)} 秒`);
+    const bridgePrefs = open.bridgePreferences?.();
+    if (bridge && bridgePrefs) {
+      const st = bridge.status(bridgePrefs.billionContextOrigin);
+      const mcpState = bridgePrefs.mcpBridge
+        ? (bridge.hasTools() ? (st.listening ? `已启用（127.0.0.1:${st.port}，已调用 ${st.stats.mcpCalls} 次）` : '已启用（按需启动）') : '已配置（等待 DSH tools 服务）')
+        : '已关闭（使用 dynamicTools）';
+      lines.push(`反向 MCP 桥接：${mcpState}`);
+      const biliState = bridgePrefs.billionContext
+        ? (st.biliOrigin ? `已启用 → ${st.biliOrigin}（已中继 ${st.stats.biliRequests} 次，直连回退 ${st.stats.biliFallbacks} 次）` : '已启用（未检测到运行中的 billion-context，直连中）')
+        : '已关闭';
+      lines.push(`billion-context 中继：${biliState}`);
+    }
+    if (account.type === 'chatgpt') {
+      try {
+        const quota = (await client.request('account/rateLimits/read', {}, 10000))?.rateLimits;
+        const windows = [windowText('主要额度', quota?.primary), windowText('次要额度', quota?.secondary)].filter(Boolean);
+        lines.push(...(windows.length ? windows : ['Codex 没有返回可显示的额度窗口。']));
+      } catch {
+        signal?.throwIfAborted();
+        lines.push('Codex 暂未返回额度。');
+      }
+    }
+    return { kind: 'success', text: lines.join('\n') };
+  } finally {
+    try {
+      if (shouldRefresh && !signal?.aborted) await refreshModels?.(client);
+    } finally {
+      await client.close();
+    }
+  }
+}
+
+function createStepTracker(ctx) {
+  const assemblies = new WeakMap();
+  const extractToolContext = assembly => {
+    const toolStep = assembly?.toolStep && Array.isArray(assembly.toolStep.declarations) ? assembly.toolStep : undefined;
+    if (assembly?.toolSet) return { toolSet: assembly.toolSet, ...(toolStep ? { toolStep } : {}) };
+    if (!toolStep) return null;
+    const owner = assembly.agent;
+    return {
+      toolStep,
+      toolSet: {
+        view: agent => (agent !== undefined && agent !== owner
+          ? new Map()
+          : new Map(toolStep.declarations.map(d => [d.name, d]))),
+      },
+    };
+  };
+  const disposeListener = typeof ctx.on === 'function'
+    ? ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
+        if (context?.agent) {
+          const toolCtx = extractToolContext(context);
+          if (toolCtx) {
+            assemblies.set(context.agent, { agent: context.agent, signal: context.signal, ...toolCtx });
+          }
+        }
+        return typeof next === 'function' ? next() : undefined;
+      })
+    : null;
+
+  function resolveAgentBySession(sessionId) {
+    if (!sessionId) return undefined;
+    const agents = ctx.get?.('agents');
+    if (!agents || typeof agents.get !== 'function') return undefined;
+    return agents.get(sessionId) ?? (!sessionId.startsWith('session-') ? agents.get(`session-${sessionId}`) : undefined);
+  }
+
+  function enterStep({ sessionId, signal, options }) {
+    const agents = ctx.get?.('agents');
+    const agent = resolveAgentBySession(sessionId);
+    const captured = agent ? assemblies.get(agent) : undefined;
+    const stepSignal = options?.signal;
+    const validCaptured = captured && (!captured.signal || !captured.signal.aborted) && (!stepSignal || !captured.signal || captured.signal === stepSignal)
+      ? captured
+      : undefined;
+    let runInInitiator;
+    if (agents && agent && typeof agents.withInitiator === 'function') {
+      const matchesInitiator = () => {
+        try { return agents.get(sessionId) === agent || agents.get(`session-${sessionId}`) === agent; } catch { return false; }
+      };
+      runInInitiator = fn => (matchesInitiator() ? agents.withInitiator(agent, fn) : fn());
+    }
+    return {
+      agent,
+      signal,
+      ...(validCaptured?.toolSet ? { toolSet: validCaptured.toolSet } : {}),
+      ...(validCaptured?.toolStep ? { toolStep: validCaptured.toolStep } : {}),
+      ...(runInInitiator ? { runInInitiator } : {}),
+      close() {},
+    };
+  }
+
+  return {
+    resolveAgentBySession,
+    enterStep,
+    dispose() {
+      try { disposeListener?.(); } catch { /* ignore */ }
+    },
+  };
+}
+
+export function apply(ctx, config = {}) {
+  ctx.effect(() => {
+    const lifetime = new AbortController();
+    const open = createOpen(ctx.subprocess, config, lifetime.signal);
+    const stepTracker = createStepTracker(ctx);
+    const bridge = createBridge({
+      getTools: () => ctx.get?.('tools'),
+      getAttachments: () => ctx.get?.('attachments'),
+      resolveAgent: sid => stepTracker.resolveAgentBySession(sid),
+      log: msg => ctx.logger?.debug?.('[codex-cli-native] %s', msg),
+    });
+    const adapter = createAdapter(LlmAdapter, {
+      open,
+      getAttachments: () => ctx.get?.('attachments'),
+      bridge,
+      enterStep: stepTracker.enterStep,
+    });
+    const disposeAdapter = ctx.llm.registerAdapter([PROVIDER], adapter);
+    const disposeToolsChange = typeof ctx.on === 'function'
+      ? ctx.on('tools/change', () => bridge.notifyAllToolsChanged?.())
+      : null;
+    const refreshModels = async (client) => {
+      try { await adapter.refreshCatalog?.(client); } catch { /* 刷新失败不影响状态命令 */ }
+      ctx.emit?.('llm/models-updated', PROVIDER);
+    };
+    let disposeCommand;
+    try {
+      disposeCommand = ctx.commands.register({
+        name: 'codex-cli-status',
+        description: '查看原生 Codex CLI 的连接配置、登录/额度状态并刷新模型列表（不调用模型）',
+        recordInput: false,
+        handler: ({ signal }) => status(open, signal, refreshModels, bridge),
+      });
+    } catch (error) {
+      lifetime.abort();
+      try { disposeToolsChange?.(); } catch { /* ignore */ }
+      stepTracker.dispose();
+      void bridge.close().catch(() => {});
+      // Rollback must not mask the registration error: contain a synchronous throw.
+      let disposing;
+      try { disposing = adapter.dispose?.(); } catch { disposing = undefined; }
+      Promise.resolve(disposing).catch(() => {});
+      disposeAdapter();
+      throw error;
+    }
+    return async () => {
+      // Unload must not throw: a failure must not skip the remaining teardown steps,
+      // otherwise pooled CLI processes and their scratch dirs stay behind.
+      try { lifetime.abort(); } catch { /* ignore */ }
+      try { disposeToolsChange?.(); } catch { /* ignore */ }
+      try { stepTracker.dispose(); } catch { /* ignore */ }
+      try { disposeCommand(); } catch { /* ignore */ }
+      try { disposeAdapter(); } catch { /* ignore */ }
+      // Await the pool shutdown so pooled CLI processes and their scratch dirs are released on unload.
+      let disposing;
+      try { disposing = adapter.dispose?.(); } catch { disposing = undefined; }
+      await Promise.resolve(disposing).catch(() => {});
+      await bridge.close().catch(() => {});
+    };
+  }, 'native Codex CLI route');
+}
