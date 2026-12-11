@@ -1,1 +1,13 @@
 .DS_Store
+
+# Local release archives and account/configuration state are not source files.
+/*.tgz
+/.codex/
+/.dsh/
+/.env
+/.env.*
+/.npmrc
+/auth.json
+/config.toml
+/dsh-model-catalog.json
+/models_cache.json

@@ -3,6 +3,12 @@
   "version": "0.2.6",
   "private": true,
   "description": "Use the local official Codex CLI for a separate DSH chat route",
+  "author": { "name": "andrew", "email": "freegpu1@gmail.com" },
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/AndrewGPU/dsh-codex-cli-native.git" },
+  "homepage": "https://github.com/AndrewGPU/dsh-codex-cli-native#readme",
+  "bugs": { "url": "https://github.com/AndrewGPU/dsh-codex-cli-native/issues" },
+  "keywords": ["deepseek-harness", "dsh-plugin", "codex", "model-provider"],
   "type": "module",
   "exports": {
     ".": "./index.js",
@@ -12,12 +18,12 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["index.js", "client.js", "src/", "cordis.patch.yml", "locale/", "icon.svg"],
+  "files": ["index.js", "client.js", "src/", "cordis.patch.yml", "locale/", "icon.svg", "LICENSE", "THIRD_PARTY_NOTICES.md", "docs/licensing.md", "docs/releasing.md", "docs/market-entry.yml.example", "docs/release-notes-0.2.6.md"],
   "scripts": { "test": "node --test" },
-  "engines": { "dsh": ">=0.2.2-rc.5 <0.3.0-0" },
+  "engines": { "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3" },
   "peerDependencies": {
-    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0-0",
-    "@deepseek-ai/schemastery": "~3.19.0"
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3",
+    "@deepseek-ai/schemastery": "~3.19.0 || ~3.20.0-alpha.3"
   },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },

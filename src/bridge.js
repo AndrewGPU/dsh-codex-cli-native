@@ -1,4 +1,6 @@
-// Unified loopback bridge for Codex CLI Native:
+// Unified loopback bridge for Codex CLI Native.
+// Bridge design reference: dsh-agy-link (MIT), Copyright (c) 2026 dsh-agy-link contributors.
+// See THIRD_PARTY_NOTICES.md for the preserved permission and warranty notices.
 // 1. Streamable HTTP MCP server (/mcp/<routeToken>) exposing live DSH tools inside a Codex turn.
 // 2. Transparent billion-context relay (/bili-relay/<routeToken>/...) injecting DSH session attribution headers.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import http from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,15 +32,35 @@ const [{ LlmAdapter }, { Config, apply, inject, name }] = await Promise.all([
 function mockSubprocess(handler) {
   let spawns = 0;
   let terminates = 0;
+  const specs = [];
   return {
+    specs,
     get spawns() { return spawns; },
     get terminates() { return terminates; },
     async resolveExecutable(cmd) { return cmd; },
     spawn(spec) {
       spawns++;
+      specs.push(spec);
       const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
       let finish;
       const done = new Promise(resolve => { finish = resolve; });
+      const handle = {
+        stdin, stdout, stderr, done,
+        terminate() { terminates++; finish({ exitCode: 0, signal: null }); },
+      };
+      if (spec.argv[1] === 'debug' && spec.argv[2] === 'models') {
+        // The pre-launch catalog probe is a one-shot CLI command, not app-server JSON-RPC.
+        // Complete it asynchronously so createOpen can attach its output listeners first.
+        queueMicrotask(() => {
+          stdout.end(JSON.stringify({ models: [{
+            slug: 'gpt-5-codex', tool_mode: 'code_mode_only',
+            apply_patch_tool_type: 'freeform', multi_agent_version: 'v1',
+          }] }));
+          stderr.end();
+          finish({ exitCode: 0, signal: null });
+        });
+        return handle;
+      }
       let buf = '';
       stdin.on('data', chunk => {
         buf += chunk;
@@ -53,10 +73,7 @@ function mockSubprocess(handler) {
           else handler?.(msg, stdout, spec);
         }
       });
-      return {
-        stdin, stdout, stderr, done,
-        terminate() { terminates++; finish({ exitCode: 0, signal: null }); },
-      };
+      return handle;
     },
   };
 }
@@ -346,6 +363,9 @@ test('apply integrates Track A experimentalApi persistent tool-call loop and clo
 
 test('apply gates MCP tools/call by the assembled toolSet and runs the initiator context end to end', async () => {
   const home = await mkdtemp(join(tmpdir(), 'dsh-codex-mcp-'));
+  const ac = new AbortController();
+  let env;
+  let making;
   try {
     const agent = { id: 'agent_mcp' };
     const allowedDecl = { name: 'allowed_tool', description: 'Allowed', parameters: { type: 'object', properties: {} } };
@@ -388,15 +408,14 @@ test('apply gates MCP tools/call by the assembled toolSet and runs the initiator
         stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn_mcp', status: 'inProgress', items: [] } } }) + '\n');
       }
     });
-    const env = mockCtx(sub, { tools, agents });
+    env = mockCtx(sub, { tools, agents });
     apply(env.ctx, { executable: '/bin/codex', codexHome: home, mcpBridge: true });
-    const ac = new AbortController();
     await env.listeners.get('system-prompt/assemble')(
       {},
       { agent, signal: ac.signal, toolStep: { declarations: [allowedDecl] } },
       () => {},
     );
-    const making = (async () => {
+    making = (async () => {
       for await (const c of env.adapters[0].adapter.stream({
         provider: 'codex-cli-native',
         model: 'gpt-5-codex',
@@ -406,9 +425,23 @@ test('apply gates MCP tools/call by the assembled toolSet and runs the initiator
         messages: [{ role: 'user', content: [{ type: 'text', text: 'use tools' }] }],
       })) { /* drain: MCP mode hosts tool calls through the bridge */ }
     })();
+    making.catch(() => {}); // Observe startup failures even if the readiness assertion fails first.
 
     for (let i = 0; i < 500 && !mcpUrl; i++) await new Promise(r => setTimeout(r, 10));
     assert.match(mcpUrl, /^http:\/\/127\.0\.0\.1:\d+\/mcp\/[^/]+$/);
+    assert.deepEqual(sub.specs.map(spec => spec.argv.slice(1, 3)), [
+      ['debug', 'models'], ['app-server', '--listen'],
+    ], 'a missing cache is probed to completion before the MCP app-server starts');
+    const catalogPrefix = 'model_catalog_json=';
+    const catalogArg = sub.specs[1].argv.find(arg => arg.startsWith(catalogPrefix));
+    assert.ok(catalogArg, 'the MCP app-server must receive the probe-derived catalog');
+    const catalogPath = JSON.parse(catalogArg.slice(catalogPrefix.length));
+    assert.equal(catalogPath, join(home, 'dsh-model-catalog.json'));
+    const catalog = JSON.parse(await readFile(catalogPath, 'utf8'));
+    assert.deepEqual(catalog.models, [{
+      slug: 'gpt-5-codex', tool_mode: 'direct', apply_patch_tool_type: null,
+      multi_agent_version: null, multi_agent_reasoning_effort: null,
+    }], 'MCP tools stay directly callable without native patch or collaboration tools');
     let listed;
     for (let i = 0; i < 500; i++) {
       try {
@@ -439,7 +472,13 @@ test('apply gates MCP tools/call by the assembled toolSet and runs the initiator
     const teardown = env.adapters[0].adapter.dispose();
     env.dispose();
     await teardown;
+    assert.equal(sub.terminates, 1, 'only the app-server needs termination; the probe exits itself');
   } finally {
+    ac.abort();
+    const teardown = env?.adapters[0]?.adapter.dispose();
+    env?.dispose();
+    await teardown;
+    await making?.catch(() => {});
     await rm(home, { recursive: true, force: true });
   }
 });
