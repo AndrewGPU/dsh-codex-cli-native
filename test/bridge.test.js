@@ -550,7 +550,13 @@ test('bridge scopes schemas via step.toolSet, normalizes nested/oneOf/array sche
   };
   const attachmentsService = {
     async readImageRequest(ref, target) {
-      assert.deepEqual(target, { width: 2048, height: 2048, maxBytes: 1_048_576 });
+      assert.deepEqual(target, {
+        width: 2048,
+        height: 2048,
+        maxBytes: 1_048_576,
+        maxImageBytes: 1_048_576,
+        imageTargetBytes: 1_048_576,
+      });
       if (failImage) throw new Error('storage down');
       return { mediaType: 'image/webp', data: new Uint8Array([1, 2, 3]) };
     },
@@ -1234,7 +1240,13 @@ test('bridge honors imageDetail low and renders file/binary additionalContexts w
       step: { agent: {}, signal: new AbortController().signal, runInInitiator: fn => fn() },
     });
     const call = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'img_ctx', arguments: {} } });
-    assert.deepEqual(targetSeen, { width: 512, height: 512, maxBytes: 262_144 });
+    assert.deepEqual(targetSeen, {
+      width: 512,
+      height: 512,
+      maxBytes: 262_144,
+      maxImageBytes: 262_144,
+      imageTargetBytes: 262_144,
+    });
     assert.deepEqual(call.json.result.content, [
       { type: 'text', text: 'ok' },
       { type: 'image', data: Buffer.from([1, 2, 3]).toString('base64'), mimeType: 'image/webp' },

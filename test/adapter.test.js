@@ -460,7 +460,13 @@ test('stream serializes image attachments (readImageRequest, imageHostPath fallb
   })));
   assert.equal(chunks.at(-1).type, 'finish');
   assert.equal(imageRequests.length, 1);
-  assert.deepEqual(imageRequests[0].target, { width: 2048, height: 2048, maxBytes: 2_000_000 });
+  assert.deepEqual(imageRequests[0].target, {
+    width: 2048,
+    height: 2048,
+    maxBytes: 2_000_000,
+    maxImageBytes: 2_000_000,
+    imageTargetBytes: 2_000_000,
+  });
   const turnInput = mock.requests.find(r => r.method === 'turn/start').params.input;
   assert.equal(turnInput.length, 2);
   assert.equal(turnInput[0].text, [
@@ -2221,7 +2227,7 @@ test('toCodexImageInput falls back to imageHostPath on non-abort readImageReques
     messages: [{ role: 'user', content: [{ type: 'image', url: 'file:///etc/passwd' }] }],
   }))), /Image attachment could not be loaded/);
 
-  const seenMaxBytes = [];
+  const seenImageTargets = [];
   const scaleMock = mockClient({
     async onRequest(method) {
       if (method === 'turn/start') {
@@ -2237,14 +2243,14 @@ test('toCodexImageInput falls back to imageHostPath on non-abort readImageReques
     open: async () => scaleMock.client,
     getAttachments: () => ({
       async readImageRequest(ref, target) {
-        seenMaxBytes.push(target.maxBytes);
+        seenImageTargets.push({ maxBytes: target.maxBytes, maxImageBytes: target.maxImageBytes, imageTargetBytes: target.imageTargetBytes });
         return { mediaType: 'image/png', data: new Uint8Array([1]) };
       },
     }),
   });
   const manyImages = Array.from({ length: 100 }, (_, i) => ({ type: 'image', attachment: { attachmentId: `i${i}` } }));
   await collect(scaleAdapter.stream(baseOptions({ messages: [{ role: 'user', content: manyImages }] })));
-  assert.equal(seenMaxBytes[0], 120_000);
+  assert.deepEqual(seenImageTargets[0], { maxBytes: 120_000, maxImageBytes: 120_000, imageTargetBytes: 120_000 });
 });
 
 test('canResume rejects mid-loop system, tool schema, or prefix history edits and parkSession eviction race with dispose() leaks nothing', async () => {

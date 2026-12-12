@@ -591,6 +591,18 @@ function extractResultText(result) {
 
 const DATA_URL_IMAGE_PATTERN = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s;
 
+function requestImageTarget(width, height, maxBytes) {
+  return {
+    width,
+    height,
+    // maxBytes is retained for DSH 0.2 attachment providers; the v0.3 provider
+    // reads maxImageBytes and imageTargetBytes instead.
+    maxBytes,
+    maxImageBytes: maxBytes,
+    imageTargetBytes: maxBytes,
+  };
+}
+
 async function formatMcpContent(result, { attachments, signal, additionalContexts, imageDetail } = {}) {
   const items = [];
   let imageBytes = 0;
@@ -649,8 +661,8 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
               const req = await attachments.readImageRequest(
                 block.attachment,
                 imageDetail === 'low'
-                  ? { width: 512, height: 512, maxBytes: 262_144 }
-                  : { width: 2048, height: 2048, maxBytes: 1_048_576 },
+                  ? requestImageTarget(512, 512, 262_144)
+                  : requestImageTarget(2048, 2048, 1_048_576),
                 signal,
               );
               const resolvedData = req?.data ? Buffer.from(req.data).toString('base64') : '';

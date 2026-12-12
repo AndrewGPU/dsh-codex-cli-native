@@ -294,7 +294,24 @@ const MAX_SERIALIZED_WIRE_BYTES = MAX_LINE - 1_000_000;
 // estimates the same per-image budget the adapter will actually use.
 // IMAGE_REQUEST_TARGET.maxBytes is the budget when there are <= 6 images; the actual per-image
 // budget decreases as the image count grows (see perImageMaxBytes).
-const IMAGE_REQUEST_TARGET = Object.freeze({ width: 2048, height: 2048, maxBytes: 2_000_000 });
+const IMAGE_REQUEST_TARGET = Object.freeze({
+  width: 2048,
+  height: 2048,
+  // maxBytes is retained for DSH 0.2 attachment providers; the v0.3 provider
+  // reads maxImageBytes and imageTargetBytes instead.
+  maxBytes: 2_000_000,
+  maxImageBytes: 2_000_000,
+  imageTargetBytes: 2_000_000,
+});
+
+function requestImageTarget(maxBytes) {
+  return {
+    ...IMAGE_REQUEST_TARGET,
+    maxBytes,
+    maxImageBytes: maxBytes,
+    imageTargetBytes: maxBytes,
+  };
+}
 
 /** Keep total inline base64 across all images safely below rpc.js's 24 MiB line limit. */
 function perImageMaxBytes(imageCount) {
@@ -320,7 +337,7 @@ async function toCodexImageInput(block, { attachments, imageDetail, maxBytes, si
   if (block.attachment) {
     if (typeof attachments?.readImageRequest === 'function') {
       try {
-        const req = await attachments.readImageRequest(block.attachment, { ...IMAGE_REQUEST_TARGET, maxBytes }, signal);
+        const req = await attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal);
         if (isValidImageResponse(req)) {
           const url = `data:${req.mediaType};base64,${Buffer.from(req.data).toString('base64')}`;
           return { type: 'image', url, ...(detail ? { detail } : {}) };
@@ -1819,7 +1836,7 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
           contentItems.push({ type: 'inputText', text: '[image unavailable]' });
         } else if (block.attachment && typeof attachments?.readImageRequest === 'function') {
           try {
-            const req = await attachments.readImageRequest(block.attachment, { ...IMAGE_REQUEST_TARGET, maxBytes }, signal);
+            const req = await attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal);
             if (!isValidImageResponse(req)) throw codedError('Invalid image attachment response.', 'CODEX_REQUEST_REJECTED');
             const imageUrl = `data:${req.mediaType};base64,${Buffer.from(req.data).toString('base64')}`;
             const size = Buffer.byteLength(imageUrl);

@@ -4,11 +4,11 @@
 
 ## 公开发布信息
 
-- **维护者**：andrew <freegpu1@gmail.com>；包名 `dsh-codex-cli-native`，当前版本 `0.2.7`；`v0.2.6` 保留为首个正式 GitHub Release。
+- **维护者**：andrew <freegpu1@gmail.com>；包名 `dsh-codex-cli-native`，当前版本 `0.2.8`；`v0.2.6` 保留为首个正式 GitHub Release。
 - **分发方式**：npm registry + GitHub 源码 / Release 归档 + awesome-dsh-plugin 社区收录。公开包名为 `dsh-codex-cli-native`，npm 是否已可用以 registry 的实际版本为准；npm / GitHub 发布不会自动通过社区审核。
 - **许可证**：本插件自有代码采用 [MIT](LICENSE)，允许使用、修改及分发，须保留版权和许可声明。参考来源、宿主依赖与外部程序的边界见 [第三方声明](THIRD_PARTY_NOTICES.md) 和 [依赖许可审计](docs/licensing.md)；根许可证不重新授权 DSH、React、Codex、ChatGPT.app 或其他外部软件，也不授予账号、服务或商标使用权。
 - **仓库信息**：[AndrewGPU/dsh-codex-cli-native](https://github.com/AndrewGPU/dsh-codex-cli-native)、[Issues](https://github.com/AndrewGPU/dsh-codex-cli-native/issues)；正式版本、固定源码及归档摘要见 [GitHub Releases](https://github.com/AndrewGPU/dsh-codex-cli-native/releases)。
-- **作者发布材料**：[发布与收录指南](docs/releasing.md)、[社区投稿 YAML 模板](docs/market-entry.yml.example)、[0.2.7 发布说明](docs/release-notes-0.2.7.md)、[0.2.6 首发说明](docs/release-notes-0.2.6.md)。插件自有代码为 MIT；第三方声明随归档保留。Release 与社区收录相互独立，审核和市场同步状态须另行核对。
+- **作者发布材料**：[发布与收录指南](docs/releasing.md)、[社区投稿 YAML 模板](docs/market-entry.yml.example)、[0.2.8 发布说明](docs/release-notes-0.2.8.md)、[0.2.7 发布说明](docs/release-notes-0.2.7.md)、[0.2.6 首发说明](docs/release-notes-0.2.6.md)。插件自有代码为 MIT；第三方声明随归档保留。Release 与社区收录相互独立，审核和市场同步状态须另行核对。
 
 ## 可选集成出处
 
@@ -25,8 +25,8 @@
 ## 安装前置
 
 - **先准备 DSH 和 Codex CLI**：本插件是适配器，不附带 Codex 可执行文件，也不会替你下载 CLI、登录 ChatGPT 或配置 API Key。请先通过可信官方渠道安装 Codex CLI，并在其自身环境中完成鉴权或自定义 Provider 配置，确认 `codex app-server` 可启动。已对 macOS `ChatGPT.app` 内 `codex-cli 0.177.0-alpha.2.1` 完成隔离初始化 / 无登录验收（临时 `CODEX_HOME`、文件凭据存储），未读取现有账号、未发模型请求；这不等于实际账户聊天或所有模型均已实测，也不承诺 Windows 支持。
-- **宿主兼容性**：已验收宿主为 DSH `0.2.3-alpha.4`，由宿主提供同版 `@deepseek-ai/dsh-llm` 与 `@deepseek-ai/schemastery` `3.20.0-alpha.3`。当前 `engines.dsh` 与 `dsh-llm` peer 声明均为 `>=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3`，schemastery peer 为 `~3.19.0 || ~3.20.0-alpha.3`。**声明范围不等于范围内所有版本均已实测**；新增 DSH 预发布分支以已验收的 `alpha.4` 为下限，不声明 `alpha.1` 支持。实际安装以包的声明及宿主检查为准。
-- **依赖边界**：插件没有 npm runtime `dependencies`，官方 host peers 由 DSH 提供；安装器层面将这两项 peer 标为 optional，避免 npm 在空目录自动复制一套宿主。这不表示运行时可缺少 DSH / peer API，也不放宽版本范围。`billion-context` 是可选增强，不是安装前置，未运行时自动直连。
+- **宿主兼容性**：已验收 DSH `0.2.3-alpha.4` 与新版 DSH `0.3.0-rc.1` macOS arm64 构建的插件接口和全套回归；新版由宿主提供 `@deepseek-ai/dsh-llm` `0.3.0-rc.1` 与 `@deepseek-ai/schemastery` `3.20.0`。当前 `engines.dsh` 与 `dsh-llm` peer 声明均为 `>=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3 || >=0.3.0-rc.1 <0.4.0-0`，schemastery peer 为 `~3.19.0 || ~3.20.0-alpha.3`。插件对图片附件同时发送旧版 `maxBytes` 与新版 `maxImageBytes` / `imageTargetBytes`，以保持两个宿主代际可用。**声明范围不等于范围内所有版本均已实测**；本次具体验收的是 `0.3.0-rc.1`，后续 `0.3.x` 依赖接口保持兼容。实际安装以包的声明及宿主检查为准。
+- **依赖边界**：插件没有 npm runtime `dependencies`，官方 host peers 由 DSH 提供；安装器层面将这两项 peer 标为 optional，避免 npm 在空目录自动复制一套宿主。这不表示运行时可缺少 DSH / peer API；兼容版本范围见上项，optional 只控制安装器行为。`billion-context` 是可选增强，不是安装前置，未运行时自动直连。
 
 ## 安装入口（终端用户）
 
@@ -35,7 +35,7 @@
 npm registry 出现该版本后，可用公开包名安装（不是 GitHub 仓库地址）：
 
 ```bash
-npm install dsh-codex-cli-native@0.2.7
+npm install dsh-codex-cli-native@0.2.8
 ```
 
 包页面：[dsh-codex-cli-native](https://www.npmjs.com/package/dsh-codex-cli-native)。也可用 `npm view dsh-codex-cli-native version` 查询 registry 当前版本。包中只有插件代码、声明和资源，不安装 CLI、宿主或用户配置。

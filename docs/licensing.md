@@ -1,6 +1,6 @@
 # 依赖、来源与公开分发许可审计
 
-核对日期：2026-12-12。对象：`dsh-codex-cli-native` `0.2.6` 的首次发布及 `0.2.7` 的 npm 分发配置补充，以及实际 macOS DSH `0.2.3-alpha.4` 的依赖。本文是基于明确分发边界的工程许可检查，不是对全部代码权属、所有宿主版本、App 再分发或服务条款作出的法律保证。
+核对日期：2026-12-12。对象：`dsh-codex-cli-native` `0.2.6` 的首次发布、`0.2.7` 的 npm 分发配置补充及 `0.2.8` 的 DSH 0.3 兼容修订，以及实际 macOS DSH `0.2.3-alpha.4` 的依赖和新版 DSH `0.3.0-rc.1` 的源码接口核对。本文是基于明确分发边界的工程许可检查，不是对全部代码权属、所有宿主版本、App 再分发或服务条款作出的法律保证。
 
 ## 1. 结论及适用范围
 
@@ -13,9 +13,9 @@
 
 | 组件 | 本次可核对版本 / 使用方式 | 许可证据与判断 | 是否随插件分发 |
 | --- | --- | --- | --- |
-| 本插件实现、语言文件及简单终端 SVG | `0.2.6` / `0.2.7`；本仓库运行文件 | 本次为自有内容添加根 MIT；未把其他软件、账号或商标纳入授权 | 是 |
-| `@deepseek-ai/dsh-llm` | 实际宿主 `0.2.3-alpha.4`；继承 / 使用宿主 `LlmAdapter` API | 实际发行包的 `package.json` 声明 MIT，`LICENSE` 为 `Copyright (c) 2026 DeepSeek` | 否，宿主 peer |
-| `@deepseek-ai/schemastery` | 实际宿主 `3.20.0-alpha.3`；配置 Schema API | 实际发行包的 `package.json` 声明 MIT，`LICENSE` 为 `Copyright (c) 2021-present Shigma` | 否，宿主 peer |
+| 本插件实现、语言文件及简单终端 SVG | `0.2.6` / `0.2.7` / `0.2.8`；本仓库运行文件 | 本次为自有内容添加根 MIT；未把其他软件、账号或商标纳入授权 | 是 |
+| `@deepseek-ai/dsh-llm` | 实际宿主 `0.2.3-alpha.4`，并核对新版源码 `0.3.0-rc.1`；继承 / 使用宿主 `LlmAdapter` API | 实际发行包的 `package.json` 声明 MIT，`LICENSE` 为 `Copyright (c) 2026 DeepSeek` | 否，宿主 peer |
+| `@deepseek-ai/schemastery` | 实际宿主 `3.20.0-alpha.3`，新版源码 `3.20.0`；配置 Schema API | 实际发行包的 `package.json` 声明 MIT，`LICENSE` 为 `Copyright (c) 2021-present Shigma` | 否，宿主 peer |
 | React | 实际前端 `19.3.1`；通过 ModuleLoader 的 `require('react')` 使用 | 实际 `dsh-client-ui-react/lib/client.react.js` 含 Meta MIT 头及 `exports.version` 字面值；精确 `v19.3.1` 许可全文已核对，不从后端根 React 包缺失推断 | 否 |
 | DSH 客户端 UI 模块及 React 提供模块 | 实际宿主各为 `0.2.3-alpha.4`；注入 UI 服务 / 提供 ModuleLoader 模块 | 四项 UI inject 及 `dsh-client-ui-react` 的实际 `LICENSE` 均为 MIT / 2026 DeepSeek，全文与 `dsh-llm` 一致；不把 DeepSeek 版权误归给 React | 否 |
 | DSH Desktop / Node.js / Electron | DSH `0.2.3-alpha.4`，干净构建提交 `da0d9842537f4ce472691d53ad9467eaa5a0b0a8`；用户独立安装 | 同构建 DSH 自有源码根许可及实际 `@deepseek-ai/dsh` 为 MIT / 2026 DeepSeek；不能扩张为整个 Electron App 及其所有第三方组件的授权 | 否 |
@@ -25,7 +25,7 @@
 
 本仓库没有 `dependencies`、`devDependencies` 或 vendored SDK，也没有构建 / 安装脚本。运行文件的外部导入只有两项后端宿主 peer、前端宿主 React，以及 Node 内建模块；其他相对导入指向本仓库文件。MCP / JSON-RPC 协议名、消息字段及运行时读取的模型数据不是本次复制分发第三方 SDK 的证据。
 
-`0.2.7` 仅增加 npm / 市场分发元数据、说明和保护测试，不新增运行依赖或捆绑内容；两个宿主 peer 在安装器层面标为 optional，以避免 npm 自动复制宿主，并未移除运行时 API 要求或放宽兼容范围。npm 与 GitHub 安装归档都保留同样的 MIT、第三方全文和显著出处要求；新增分发渠道不扩大第三方再分发权，也不包含用户配置。
+`0.2.7` 仅增加 npm / 市场分发元数据、说明和保护测试；`0.2.8` 增加 DSH 0.3 图片请求字段兼容，不新增运行依赖或捆绑内容。两个宿主 peer 在安装器层面标为 optional，以避免 npm 自动复制宿主，并未移除运行时 API 要求。npm 与 GitHub 安装归档都保留同样的 MIT、第三方全文和显著出处要求；新增分发渠道不扩大第三方再分发权，也不包含用户配置。
 
 ## 3. 可复核的本机证据
 

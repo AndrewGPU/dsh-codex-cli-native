@@ -37,6 +37,6 @@ test('npm installation documentation and the exact shipped allowlist match the p
   assert.deepEqual(pkg.files, [
     'index.js', 'client.js', 'src/', 'cordis.patch.yml', 'locale/', 'icon.svg',
     'LICENSE', 'THIRD_PARTY_NOTICES.md', 'docs/licensing.md', 'docs/releasing.md',
-    'docs/market-entry.yml.example', 'docs/release-notes-0.2.6.md', notesPath,
+    'docs/market-entry.yml.example', 'docs/release-notes-0.2.6.md', 'docs/release-notes-0.2.7.md', notesPath,
   ]);
 });
