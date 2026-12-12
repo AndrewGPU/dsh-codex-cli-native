@@ -4404,6 +4404,9 @@ test('bili-relay turns hide billion-context ACP marker items but keep the real a
   const cacheReportItem = { id: 'msg-proxy-1796783343367-5', type: 'agentMessage', text: '\n📦 [ACP] ACP CACHE REPORT (3 block(s)) — ~3000 tokens, 40 item(s)\n' };
   const noBlocksItem = { id: 'msg-proxy-1796783343367-6', type: 'agentMessage', text: '\n🔍 [ACP] No compressed blocks exist yet — nothing to search.\n' };
   const noMatchItem = { id: 'msg-proxy-1796783343367-7', type: 'agentMessage', text: '\n🔍 [ACP] No blocks matched "zeta" among 12 block(s).\n' };
+  // Compression gate results from newer proxy builds can be bare [ACP] lines without an icon.
+  const refusedItem = { id: 'msg-proxy-1796783343367-8', type: 'agentMessage', text: '\n[ACP] Compression refused: no net shrink.\n' };
+  const noopItem = { id: 'msg-proxy-1796783343367-9', type: 'agentMessage', text: '\n[ACP] Compression no-op: nothing was folded.\n' };
   const fakeBridge = {
     hasTools: () => false,
     resolveBiliOrigin: () => 'http://127.0.0.1:9',
@@ -4443,7 +4446,7 @@ test('bili-relay turns hide billion-context ACP marker items but keep the real a
             mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: quoteItem } });
             mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: unconfirmedItem.id, delta: unconfirmedItem.text } });
             mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: unconfirmedItem } });
-            for (const receipt of [cacheReportItem, noBlocksItem, noMatchItem]) {
+            for (const receipt of [cacheReportItem, noBlocksItem, noMatchItem, refusedItem, noopItem]) {
               mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: receipt.id, delta: receipt.text } });
               mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: receipt } });
             }
@@ -4476,7 +4479,7 @@ test('bili-relay turns hide billion-context ACP marker items but keep the real a
   const directAdapter = createAdapter(FakeLlmAdapter, { open: withMarkerTurn(false) });
   const direct = await collect(directAdapter.stream(baseOptions({ model: 'gpt-5.4' })));
   const directText = direct.filter(c => c.type === 'text-delta').map(c => c.text).join('');
-  assert.equal(directText, marker + statusItem.text + 'plain prose under a synthetic id' + marker + quoteItem.text + unconfirmedItem.text + cacheReportItem.text + noBlocksItem.text + noMatchItem.text + answer);
+  assert.equal(directText, marker + statusItem.text + 'plain prose under a synthetic id' + marker + quoteItem.text + unconfirmedItem.text + cacheReportItem.text + noBlocksItem.text + noMatchItem.text + refusedItem.text + noopItem.text + answer);
   await directAdapter.dispose();
 });
 

@@ -1454,6 +1454,7 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs
   // zero-result toolOk bodies start with "No compressed blocks exist yet" or "No blocks matched".
   // Failed receipts carry the proxy's own ❌ tag.
   const BILI_MARKER_BODY = /^(?:Compressed |Found |Block )/;
+  const BILI_BARE_MARKER_PREFIXES = ['Compression refused:', 'Compression no-op:'];
   const BILI_CACHE_REPORT_PREFIX = 'ACP CACHE REPORT';
   const BILI_SEARCH_EMPTY_PREFIXES = ['No compressed blocks exist yet', 'No blocks matched'];
   const BILI_MARKER_ICONS = ['\u{1F4E6}', '\u{1F4E4}', '\u{1F50D}', '\u{1F4CA}', '\u{1F5C4}\uFE0F', '\u267B\uFE0F', '\u2702\uFE0F', '\u{1FAE7}', '\u274C'];
@@ -1462,6 +1463,12 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs
   const biliMarkerText = value => {
     if (typeof value !== 'string' || value.length < 3 || value[0] !== '\n' || value.at(-1) !== '\n') return false;
     const body = value.slice(1, -1);
+    // Some billion-context versions omit the receipt icon for compression gate results. These
+    // are still proxy-only status, but the standalone shape keeps quoted [ACP] prose visible.
+    if (body.startsWith('[ACP] ')) {
+      const inner = body.slice('[ACP] '.length);
+      return !inner.includes('\n') && BILI_BARE_MARKER_PREFIXES.some(prefix => inner.startsWith(prefix));
+    }
     const icon = BILI_MARKER_ICONS.find(candidate => body.startsWith(candidate));
     if (!icon) return false;
     const rest = body.slice(icon.length);
