@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-cli-native",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" },
   "description": "Use the local official Codex CLI for a separate DSH chat route",
   "author": { "name": "andrew", "email": "freegpu1@gmail.com" },
@@ -18,7 +18,7 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["index.js", "client.js", "src/", "cordis.patch.yml", "locale/", "icon.svg", "LICENSE", "THIRD_PARTY_NOTICES.md", "docs/licensing.md", "docs/releasing.md", "docs/market-entry.yml.example", "docs/release-notes-0.2.6.md", "docs/release-notes-0.2.7.md", "docs/release-notes-0.2.8.md"],
+  "files": ["index.js", "client.js", "src/", "cordis.patch.yml", "locale/", "icon.svg", "LICENSE", "THIRD_PARTY_NOTICES.md", "docs/licensing.md", "docs/releasing.md", "docs/market-entry.yml.example", "docs/release-notes-0.2.6.md", "docs/release-notes-0.2.7.md", "docs/release-notes-0.2.8.md", "docs/release-notes-0.2.9.md"],
   "scripts": { "test": "node --test" },
   "engines": { "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3 || >=0.3.0-rc.1 <0.4.0-0" },
   "peerDependencies": {

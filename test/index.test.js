@@ -130,6 +130,102 @@ function mockCtx(subprocess, { failCommandRegister = false, attachments, tools, 
   };
 }
 
+// Hosts without a commands service (cua-mcp / minimal profiles) and hosts that expose
+// `ctx.inject` must both keep the adapter route usable. This mock can attach the commands
+// service synchronously, later, or never so the optional registration path is exercised.
+function mockInjectCtx(subprocess, { attachCommands = 'sync', failCommandRegister = false } = {}) {
+  const effects = [];
+  const adapters = [];
+  const commands = [];
+  const injected = [];
+  const listeners = new Map();
+  const emitted = [];
+  const subscriberQueue = [];
+  let adapterDisposed = 0;
+  let commandDisposed = 0;
+  let commandsService;
+  let commandRegistrationError;
+
+  const registerCommands = () => {
+    commandsService = {
+      register(cmd) {
+        if (failCommandRegister) throw new Error('injected register failed');
+        commands.push(cmd);
+        return () => { commandDisposed++; };
+      },
+    };
+  };
+
+  const ctx = {
+    subprocess,
+    get() { return undefined; },
+    emit(event, ...args) { emitted.push([event, ...args]); },
+    on(event, fn) {
+      listeners.set(event, fn);
+      return () => listeners.delete(event);
+    },
+    effect(fn, label) {
+      const cleanup = fn();
+      effects.push({ label, cleanup });
+      return cleanup;
+    },
+    llm: {
+      registerAdapter(providers, adapter) {
+        adapters.push({ providers, adapter });
+        return () => { adapterDisposed++; };
+      },
+    },
+    inject(deps, callback) {
+      const state = { disposed: false, scope: null, cleanups: [] };
+      const provide = () => {
+        if (state.disposed || state.scope) return;
+        const scope = {
+          commands: commandsService,
+          effect(fn, label) {
+            const cleanup = fn();
+            state.cleanups.push({ label, cleanup });
+            return cleanup;
+          },
+        };
+        state.scope = scope;
+        try { callback(scope); } catch (error) { commandRegistrationError = error; }
+      };
+      injected.push(state);
+      if (attachCommands === 'sync') {
+        registerCommands();
+        provide();
+      } else if (attachCommands === 'later') {
+        subscriberQueue.push(provide);
+      }
+      return {
+        dispose() {
+          state.disposed = true;
+          while (state.cleanups.length) {
+            const { cleanup } = state.cleanups.pop();
+            try { cleanup(); } catch { /* ignore */ }
+          }
+        },
+      };
+    },
+  };
+
+  return {
+    ctx,
+    effects,
+    adapters,
+    commands,
+    injected,
+    get adapterDisposed() { return adapterDisposed; },
+    get commandDisposed() { return commandDisposed; },
+    get commandRegistrationError() { return commandRegistrationError; },
+    provideCommands() {
+      registerCommands();
+      for (const provide of subscriberQueue) provide();
+    },
+    dispose() { while (effects.length) effects.pop().cleanup(); },
+  };
+}
+
 function httpPostJson(url, body) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
@@ -157,7 +253,7 @@ function httpPostJson(url, body) {
 
 test('plugin exports metadata and validates volatile Config schema', () => {
   assert.equal(name, 'codex-cli-native');
-  assert.deepEqual(inject, ['llm', 'subprocess', 'commands']);
+  assert.deepEqual(inject, ['llm', 'subprocess']);
   const def = Config({});
   assert.equal(def.executable.get(), '');
   assert.equal(def.codexHome.get(), '');
@@ -229,6 +325,54 @@ test('apply registers adapter with getAttachments, calls adapter.dispose() on cl
   assert.throws(() => apply(failing.ctx, { executable: '/bin/codex', codexHome: '/tmp/codex' }), /register failed/);
   assert.equal(failing.adapterDisposed, 1);
   assert.equal(failing.commandDisposed, 0);
+});
+
+test('apply keeps the adapter route usable when no commands service or ctx.inject exists', async () => {
+  const env = mockCtx(mockSubprocess());
+  delete env.ctx.commands;
+  apply(env.ctx, { executable: '/bin/codex', codexHome: '/tmp/codex' });
+  assert.equal(env.effects.length, 1);
+  assert.equal(env.adapters.length, 1);
+  assert.deepEqual(env.adapters[0].providers, ['codex-cli-native']);
+  assert.equal(env.commands.length, 0);
+  env.dispose();
+  assert.equal(env.adapterDisposed, 1);
+});
+
+test('apply registers and disposes the status command through ctx.inject when commands is present synchronously', async () => {
+  const env = mockInjectCtx(mockSubprocess(), { attachCommands: 'sync' });
+  apply(env.ctx, { executable: '/bin/codex', codexHome: '/tmp/codex' });
+  assert.equal(env.effects.length, 1);
+  assert.equal(env.adapters.length, 1);
+  assert.equal(env.commands.length, 1);
+  assert.equal(env.commands[0].name, 'codex-cli-status');
+  assert.equal(env.commands[0].recordInput, false);
+  env.dispose();
+  assert.equal(env.commandDisposed, 1);
+  assert.equal(env.adapterDisposed, 1);
+});
+
+test('apply registers the status command through ctx.inject when commands becomes available later and disposes it on unload', async () => {
+  const env = mockInjectCtx(mockSubprocess(), { attachCommands: 'later' });
+  apply(env.ctx, { executable: '/bin/codex', codexHome: '/tmp/codex' });
+  assert.equal(env.adapters.length, 1);
+  assert.equal(env.commands.length, 0);
+  env.provideCommands();
+  assert.equal(env.commands.length, 1);
+  assert.equal(env.commands[0].name, 'codex-cli-status');
+  env.dispose();
+  assert.equal(env.commandDisposed, 1);
+  assert.equal(env.adapterDisposed, 1);
+});
+
+test('apply keeps main resources healthy when ctx.inject never supplies commands', async () => {
+  const env = mockInjectCtx(mockSubprocess(), { attachCommands: 'never' });
+  apply(env.ctx, { executable: '/bin/codex', codexHome: '/tmp/codex' });
+  assert.equal(env.effects.length, 1);
+  assert.equal(env.adapters.length, 1);
+  assert.equal(env.commands.length, 0);
+  env.dispose();
+  assert.equal(env.adapterDisposed, 1);
 });
 
 test('apply wires ctx.get("attachments") to adapter stream without adding attachments to inject', async () => {
@@ -770,6 +914,19 @@ test('apply subscribes to system-prompt/assemble without leaking gated tools and
     () => { nextCalled++; return 'ok'; },
   );
   assert.equal(nextCalled, 1);
+
+  // Some host assembly contexts carry the agent on toolStep only; the tracker must still
+  // record it with that fallback agent.
+  let fallbackNextCalled = 0;
+  await listeners.get('system-prompt/assemble')(
+    {},
+    {
+      signal: new AbortController().signal,
+      toolStep: { agent: fakeAgent, declarations: [{ name: 'declared_tool', description: 'Declared' }] },
+    },
+    () => { fallbackNextCalled++; return 'ok'; },
+  );
+  assert.equal(fallbackNextCalled, 1);
 
   assert.ok(capturedAdapter);
   while (cleanups.length) await cleanups.pop()();

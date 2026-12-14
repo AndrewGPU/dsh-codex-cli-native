@@ -5,7 +5,7 @@ import { createBridge } from './src/bridge.js';
 import { createOpen } from './src/launch.js';
 
 export const name = 'codex-cli-native';
-export const inject = ['llm', 'subprocess', 'commands'];
+export const inject = ['llm', 'subprocess'];
 export const Config = Schema.object({
   executable: Schema.string().default('').volatile().description('官方 Codex CLI 路径或 PATH 中的命令。留空优先使用已安装的 ChatGPT.app 内置 CLI。'),
   codexHome: Schema.string().default('').volatile().description('Codex 配置目录（CODEX_HOME）绝对路径。留空使用 ~/.codex。'),
@@ -108,10 +108,11 @@ function createStepTracker(ctx) {
   };
   const disposeListener = typeof ctx.on === 'function'
     ? ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
-        if (context?.agent) {
-          const toolCtx = extractToolContext(context);
+        const agent = context?.agent ?? context?.toolStep?.agent;
+        if (agent) {
+          const toolCtx = extractToolContext({ ...context, agent });
           if (toolCtx) {
-            assemblies.set(context.agent, { agent: context.agent, signal: context.signal, ...toolCtx });
+            assemblies.set(agent, { agent, signal: context?.signal, ...toolCtx });
           }
         }
         return typeof next === 'function' ? next() : undefined;
@@ -184,39 +185,54 @@ export function apply(ctx, config = {}) {
       try { await adapter.refreshCatalog?.(client); } catch { /* 刷新失败不影响状态命令 */ }
       ctx.emit?.('llm/models-updated', PROVIDER);
     };
-    let disposeCommand;
-    try {
-      disposeCommand = ctx.commands.register({
-        name: 'codex-cli-status',
-        description: '查看原生 Codex CLI 的连接配置、登录/额度状态并刷新模型列表（不调用模型）',
-        recordInput: false,
-        handler: ({ signal }) => status(open, signal, refreshModels, bridge),
-      });
-    } catch (error) {
-      lifetime.abort();
+    const commandSpec = {
+      name: 'codex-cli-status',
+      description: '查看原生 Codex CLI 的连接配置、登录/额度状态并刷新模型列表（不调用模型）',
+      recordInput: false,
+      handler: ({ signal }) => status(open, signal, refreshModels, bridge),
+    };
+    const rollback = error => {
+      try { lifetime.abort(); } catch { /* ignore */ }
       try { disposeToolsChange?.(); } catch { /* ignore */ }
-      stepTracker.dispose();
+      try { stepTracker.dispose(); } catch { /* ignore */ }
       void bridge.close().catch(() => {});
       // Rollback must not mask the registration error: contain a synchronous throw.
       let disposing;
       try { disposing = adapter.dispose?.(); } catch { disposing = undefined; }
       Promise.resolve(disposing).catch(() => {});
-      disposeAdapter();
+      try { disposeAdapter(); } catch { /* ignore */ }
       throw error;
+    };
+    let disposeCommand;
+    let commandFiber;
+    try {
+      if (typeof ctx.inject === 'function') {
+        commandFiber = ctx.inject(['commands'], scope => {
+          scope.effect(() => scope.commands.register(commandSpec), 'codex-cli-status command');
+        });
+      } else if (typeof ctx.commands?.register === 'function') {
+        // Older hosts (and the unit-test mock context) expose commands synchronously.
+        disposeCommand = ctx.commands.register(commandSpec);
+      }
+    } catch (error) {
+      rollback(error);
     }
+    let disposingCommand;
     return async () => {
       // Unload must not throw: a failure must not skip the remaining teardown steps,
       // otherwise pooled CLI processes and their scratch dirs stay behind.
       try { lifetime.abort(); } catch { /* ignore */ }
+      try { disposingCommand = commandFiber?.dispose?.(); } catch { /* ignore */ }
       try { disposeToolsChange?.(); } catch { /* ignore */ }
       try { stepTracker.dispose(); } catch { /* ignore */ }
-      try { disposeCommand(); } catch { /* ignore */ }
+      try { disposeCommand?.(); } catch { /* ignore */ }
       try { disposeAdapter(); } catch { /* ignore */ }
       // Await the pool shutdown so pooled CLI processes and their scratch dirs are released on unload.
       let disposing;
       try { disposing = adapter.dispose?.(); } catch { disposing = undefined; }
       await Promise.resolve(disposing).catch(() => {});
       await bridge.close().catch(() => {});
+      await Promise.resolve(disposingCommand).catch(() => {});
     };
   }, 'native Codex CLI route');
 }

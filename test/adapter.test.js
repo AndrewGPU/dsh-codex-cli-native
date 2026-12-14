@@ -6558,3 +6558,256 @@ test('a preserved relay turn over the 30 MiB body wall degrades to the bounded r
   assert.ok(turn.input[0].text.startsWith('latest request'));
   assert.ok(turn.input[0].text.includes('[Image #5: img5.png]'));
 });
+
+test('prepareCall pins preferences before model resolution while direct stream reads current preferences', async () => {
+  const mocks = [];
+  const prefs = {
+    speedMode: 'standard',
+    outputVerbosity: 'default',
+    reasoningSummary: 'concise',
+    imageDetail: 'auto',
+    idleTimeoutMs: 60000,
+  };
+  const open = async () => {
+    const index = mocks.length + 1;
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return undefined;
+        queueMicrotask(() => {
+          mock.emit({
+            method: 'item/agentMessage/delta',
+            params: { threadId: 'thr_1', turnId: 'turn_1', itemId: `m_${index}`, delta: `answer-${index}` },
+          });
+          mock.emit({
+            method: 'turn/completed',
+            params: {
+              threadId: 'thr_1',
+              turn: {
+                id: 'turn_1',
+                status: 'completed',
+                items: [{ id: `m_${index}`, type: 'agentMessage', text: `answer-${index}`, phase: 'final_answer' }],
+              },
+            },
+          });
+        });
+        return undefined;
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  open.preferences = () => prefs;
+
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const prepared = await adapter.prepareCall(PROVIDER, 'gpt-5-codex');
+  assert.equal(prepared.model.id, 'gpt-5-codex');
+  assert.equal(prepared.model.inputModalities.includes('image'), true);
+
+  // Every dynamic preference changes after preparation: the prepared dispatch must still use
+  // the generation captured before model resolution, while a direct stream uses the new one.
+  prefs.reasoningSummary = 'none';
+  prefs.speedMode = 'fast';
+  prefs.outputVerbosity = 'high';
+  prefs.imageDetail = 'high';
+
+  const preparedChunks = await collect(prepared.stream(baseOptions()));
+  assert.equal(preparedChunks.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 2, 'prepareCall resolves metadata before the pinned dispatch opens');
+  const pinnedThread = mocks[1].requests.find(r => r.method === 'thread/start').params;
+  const pinnedTurn = mocks[1].requests.find(r => r.method === 'turn/start').params;
+  assert.equal(pinnedThread.serviceTier, undefined, 'pinned Standard must not become Fast');
+  assert.equal(pinnedTurn.summary, 'concise', 'pinned reasoning summary must not be replaced');
+
+  const freshChunks = await collect(adapter.stream(baseOptions()));
+  assert.equal(freshChunks.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 3);
+  const freshThread = mocks[2].requests.find(r => r.method === 'thread/start').params;
+  const freshTurn = mocks[2].requests.find(r => r.method === 'turn/start').params;
+  assert.equal(freshThread.serviceTier, 'priority', 'direct stream must observe the new Fast setting');
+  assert.equal(freshTurn.summary, 'none', 'direct stream must observe the new reasoning summary');
+  await adapter.dispose();
+});
+
+test('prepareCall honors an already-aborted signal before resolving the model', async () => {
+  let openCalls = 0;
+  const open = async () => {
+    openCalls++;
+    return mockClient().client;
+  };
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const controller = new AbortController();
+  controller.abort(new Error('cancelled before resolution'));
+  await assert.rejects(
+    adapter.prepareCall(PROVIDER, 'gpt-5-codex', controller.signal),
+    err => err?.message === 'cancelled before resolution',
+  );
+  assert.equal(openCalls, 0, 'an aborted preparation must not start CLI I/O');
+  await adapter.dispose();
+});
+
+test('imageRequestPricing prices cached Codex models synchronously without starting the CLI', async () => {
+  const models = [
+    { model: 'vision-model', inputModalities: ['text', 'image'] },
+    { model: 'text-model', inputModalities: ['text'] },
+  ];
+  let openCalls = 0;
+  const open = async () => {
+    openCalls++;
+    return mockClient({ pages: [{ data: models, nextCursor: null }] }).client;
+  };
+  let prefs = {
+    speedMode: 'standard',
+    outputVerbosity: 'default',
+    reasoningSummary: 'auto',
+    imageDetail: 'low',
+    idleTimeoutMs: 60000,
+  };
+  open.preferences = () => prefs;
+  open.cacheKey = () => 'pricing-key';
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    getAttachments: () => ({ imageHostPath: ref => `/tmp/${ref.attachmentId}.png` }),
+  });
+
+  await adapter.listModels();
+  assert.equal(openCalls, 1);
+  openCalls = 0;
+
+  const imageRef = (overrides = {}) => ({
+    attachmentId: 'sha256:abcdef0123456789',
+    name: 'photo.png',
+    mediaType: 'image/png',
+    width: 1024,
+    height: 1024,
+    bytes: 1000,
+    ...overrides,
+  });
+  const imageBlock = (ref, extra = {}) => ({ type: 'image', attachment: ref, ...extra });
+
+  assert.equal(adapter.imageRequestPricing('other-provider', 'vision-model'), undefined);
+  assert.equal(adapter.imageRequestPricing(PROVIDER, ''), undefined);
+
+  const textOnly = adapter.imageRequestPricing(PROVIDER, 'text-model');
+  const [textOnlyPrice] = textOnly.priceImages([imageBlock(imageRef())]);
+  assert.equal(textOnlyPrice.visualTokens, 0);
+  assert.match(textOnlyPrice.text, /accepts text only/);
+
+  const low = adapter.imageRequestPricing(PROVIDER, 'vision-model');
+  const [lowPrice] = low.priceImages([imageBlock(imageRef())]);
+  assert.equal(lowPrice.visualTokens, 85, 'low detail uses the fixed 85-token charge');
+  assert.match(lowPrice.text, /request preview 1024x1024px/);
+
+  prefs = { ...prefs, imageDetail: 'high' };
+  const high = adapter.imageRequestPricing(PROVIDER, 'vision-model');
+  assert.equal(high.priceImages([imageBlock(imageRef())])[0].visualTokens, 765, '1024x1024 becomes 768x768 = 4 tiles');
+  assert.equal(high.priceImages([imageBlock(imageRef({ width: 512, height: 512 }))])[0].visualTokens, 255, '512x512 is one tile');
+  assert.equal(high.priceImages([imageBlock(imageRef({ width: 2048, height: 1024 }))])[0].visualTokens, 1105, 'wide images scale the short side to 768 and keep 6 tiles');
+  assert.equal(high.priceImages([imageBlock(imageRef({ width: undefined, height: 0 }))])[0].visualTokens, 255, 'invalid dimensions fall back to 512x512');
+  assert.equal(high.priceImages([]).length, 0);
+
+  const [offloadedPrice] = high.priceImages([imageBlock(imageRef(), { offloaded: true })]);
+  assert.equal(offloadedPrice.visualTokens, 0);
+  assert.match(offloadedPrice.text, /omitted to fit request image limits/);
+  assert.ok(offloadedPrice.text.includes('/tmp/sha256:abcdef0123456789.png'), 'resolved attachment access is included');
+
+  // Pricing was resolved after the catalog read and never called open() again.
+  assert.equal(openCalls, 0);
+  await adapter.dispose();
+});
+
+test('auxiliary purpose calls skip the parked main thread and do not bind its Bili conversation', async () => {
+  const mocks = [];
+  const routes = [];
+  const bound = [];
+  const fakeBridge = {
+    hasTools: () => false,
+    resolveBiliOrigin: () => 'http://127.0.0.1:18787',
+    async createRoute(opts) {
+      const token = `rt_aux_${routes.length + 1}`;
+      routes.push({ token, opts });
+      return {
+        token,
+        mcpUrl: `http://127.0.0.1:50000/mcp/${token}`,
+        relayBaseUrl: `http://127.0.0.1:50000/bili-relay/${token}`,
+      };
+    },
+    bindRoute(token, patch) { bound.push({ token, patch }); },
+    unbindStep() {},
+    deleteRoute() {},
+  };
+  const open = async () => {
+    const index = mocks.length + 1;
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return undefined;
+        queueMicrotask(() => {
+          mock.emit({
+            method: 'item/agentMessage/delta',
+            params: { threadId: 'thr_1', turnId: 'turn_1', itemId: `m_${index}`, delta: `answer-${index}` },
+          });
+          mock.emit({
+            method: 'turn/completed',
+            params: {
+              threadId: 'thr_1',
+              turn: {
+                id: 'turn_1',
+                status: 'completed',
+                items: [{ id: `m_${index}`, type: 'agentMessage', text: `answer-${index}`, phase: 'final_answer' }],
+              },
+            },
+          });
+        });
+        return undefined;
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  open.bridgePreferences = () => ({ mcpBridge: false, billionContext: true, billionContextOrigin: '' });
+  open.inspectCodexHome = async () => ({
+    upstream: { kind: 'provider', provider: 'openai', baseUrl: 'https://up.example/v1' },
+    mcpServers: [],
+  });
+
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge: fakeBridge });
+
+  const first = await collect(adapter.stream(baseOptions({ sessionId: 'sess_aux' })));
+  assert.equal(first.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 1);
+  assert.equal(mocks[0].closeCalls, 0, 'main turn parks its thread');
+  const mainToken = routes[0].token;
+  assert.ok(bound.some(entry => entry.token === mainToken && entry.patch.sessionId === 'sess_aux'));
+
+  // Same session id but an auxiliary purpose: it must not take, close, or replace the parked
+  // main thread, and its bridge route must not carry the main conversation id.
+  const auxiliary = await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_aux',
+    purpose: 'session-title',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'title this conversation' }] }],
+  })));
+  assert.equal(auxiliary.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 2, 'auxiliary call opens its own ephemeral client');
+  assert.equal(mocks[0].closeCalls, 0, 'parked main client must stay open');
+  assert.equal(mocks[1].closeCalls, 1, 'auxiliary client is closed, never parked');
+  const auxToken = routes[1].token;
+  assert.ok(bound.some(entry => entry.token === auxToken && entry.patch.sessionId === null));
+  assert.ok(!bound.some(entry => entry.token === auxToken && entry.patch.sessionId === 'sess_aux'));
+
+  // The next main turn still reuses the original parked thread without opening a new CLI.
+  const messages = [
+    ...baseOptions().messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'answer-1' }] },
+    { role: 'user', content: [{ type: 'text', text: 'follow up' }] },
+  ];
+  const third = await collect(adapter.stream(baseOptions({ sessionId: 'sess_aux', messages })));
+  assert.equal(third.find(chunk => chunk.type === 'text-delta').text, 'answer-1');
+  assert.equal(mocks.length, 2, 'main turn must not open another client');
+  assert.equal(mocks[0].requests.filter(r => r.method === 'thread/start').length, 1);
+  assert.equal(mocks[0].requests.filter(r => r.method === 'turn/start').length, 2);
+  assert.equal(mocks[0].closeCalls, 0);
+
+  await adapter.dispose();
+  assert.equal(mocks[0].closeCalls, 1);
+});

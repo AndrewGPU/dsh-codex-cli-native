@@ -11,3 +11,4 @@
 /config.toml
 /dsh-model-catalog.json
 /models_cache.json
+.npm-cache/

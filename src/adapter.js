@@ -3,6 +3,9 @@
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+// Optional host helpers differ across DSH 0.2.x / 0.3.x peers: import the namespace and probe
+// each export at call time instead of relying on a top-level named import that may not exist.
+import * as dshLlm from '@deepseek-ai/dsh-llm';
 import {
   buildHistoryReplay,
   elideText,
@@ -311,6 +314,88 @@ function requestImageTarget(maxBytes) {
     maxImageBytes: maxBytes,
     imageTargetBytes: maxBytes,
   };
+}
+
+// OpenAI/Codex request-image accounting: fit inside 2048x2048, scale the short side to at
+// most 768, then charge 85 base tokens plus 170 per 512px tile. `imageDetail: low` instead
+// uses the provider's fixed low-detail charge. All helpers are synchronous and do no I/O.
+const IMAGE_TOKEN_TILE = 512;
+const IMAGE_TOKEN_TILE_TOKENS = 170;
+const IMAGE_TOKEN_BASE = 85;
+const IMAGE_TOKEN_MAX_DIMENSION = 2048;
+const IMAGE_TOKEN_SHORT_SIDE = 768;
+const IMAGE_TOKEN_DEFAULT_DIMENSION = 512;
+
+function imageDimension(value) {
+  return Number.isFinite(value) && value > 0
+    ? Math.max(1, Math.round(value))
+    : IMAGE_TOKEN_DEFAULT_DIMENSION;
+}
+
+function imageTokenEstimate(width, height) {
+  let w = imageDimension(width);
+  let h = imageDimension(height);
+  const fit = Math.min(1, IMAGE_TOKEN_MAX_DIMENSION / w, IMAGE_TOKEN_MAX_DIMENSION / h);
+  w = Math.max(1, Math.round(w * fit));
+  h = Math.max(1, Math.round(h * fit));
+  const shortSide = Math.min(w, h);
+  if (shortSide > IMAGE_TOKEN_SHORT_SIDE) {
+    const scale = IMAGE_TOKEN_SHORT_SIDE / shortSide;
+    w = Math.max(1, Math.round(w * scale));
+    h = Math.max(1, Math.round(h * scale));
+  }
+  const tilesX = Math.ceil(w / IMAGE_TOKEN_TILE);
+  const tilesY = Math.ceil(h / IMAGE_TOKEN_TILE);
+  return IMAGE_TOKEN_BASE + IMAGE_TOKEN_TILE_TOKENS * tilesX * tilesY;
+}
+
+function requestImageVersion(attachment) {
+  const width = imageDimension(attachment?.width);
+  const height = imageDimension(attachment?.height);
+  const scale = Math.min(1, IMAGE_REQUEST_TARGET.width / width, IMAGE_REQUEST_TARGET.height / height);
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
+}
+
+function imageRefTextParts(ref) {
+  const id = String(ref?.attachmentId ?? '');
+  const digest = id.slice('sha256:'.length, 'sha256:'.length + 8);
+  const identity = ref?.name === undefined
+    ? id
+    : `${JSON.stringify(ref.name)} (${id})`;
+  return { digest, identity };
+}
+
+function priceTextOnlyText(ref) {
+  if (typeof dshLlm.textOnlyImageText === 'function') {
+    try { return dshLlm.textOnlyImageText(ref); } catch { /* use fallback */ }
+  }
+  const { digest } = imageRefTextParts(ref);
+  return `[image omitted because this model accepts text only; attachment sha256:${digest}]`;
+}
+
+function priceOffloadedText(ref, access) {
+  if (typeof dshLlm.offloadedImageText === 'function') {
+    try { return dshLlm.offloadedImageText(ref, access); } catch { /* use fallback */ }
+  }
+  const { identity } = imageRefTextParts(ref);
+  const base = `[image omitted to fit request image limits; ${identity}.`;
+  return text(access?.readonlyPath)
+    ? `${base} Normalized copy (read-only; may be resized or re-encoded): ${JSON.stringify(access.readonlyPath)}.`
+    : `${base} No local normalized image path is available; ask the user to attach it again if needed.]`;
+}
+
+function priceHandleText(ref, version, access) {
+  if (typeof dshLlm.requestImageHandleText === 'function') {
+    try { return dshLlm.requestImageHandleText(ref, version, access); } catch { /* use fallback */ }
+  }
+  const { identity } = imageRefTextParts(ref);
+  const preview = `Image ${identity}; request preview ${version.width}x${version.height}px.`;
+  return text(access?.readonlyPath)
+    ? `${preview} Normalized copy (read-only; may be resized or re-encoded): ${JSON.stringify(access.readonlyPath)}. Source dimensions, format, and byte size may differ.`
+    : `${preview} It may be resized or re-encoded; source dimensions, format, and byte size may differ.`;
 }
 
 /** Keep total inline base64 across all images safely below rpc.js's 24 MiB line limit. */
@@ -2038,6 +2123,20 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
     shared = req; sharedKey = key;
     return raceAbort(req, signal);
   }
+  // Pricing must stay synchronous. Use the host resolver when the peer provides it; the native
+  // Codex route runs on this host, so the execution-world mapping is the identity, and any
+  // unavailable backend or invalid reference degrades to no access text instead of throwing.
+  function resolveImagePricingAccess(ref) {
+    if (!ref || typeof dshLlm.resolveImageAttachmentAccess !== 'function') return undefined;
+    try {
+      const attachments = typeof getAttachments === 'function' ? getAttachments() : undefined;
+      if (!attachments) return undefined;
+      const access = dshLlm.resolveImageAttachmentAccess(attachments, hostPath => hostPath, ref);
+      return text(access?.readonlyPath) ? access : undefined;
+    } catch {
+      return undefined;
+    }
+  }
   return new class extends LlmAdapter {
     invalidateCatalog() {
       catalogEpoch++;
@@ -2089,14 +2188,57 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       const { fastTier, hidden, ...resolved } = found;
       return structuredClone(resolved);
     }
+    imageRequestPricing(provider, model) {
+      if (provider !== PROVIDER || !text(model)) return undefined;
+      const known = cache?.models?.get(model) ?? lastGood?.models?.get(model);
+      const textOnlyModel = Array.isArray(known?.inputModalities) && !known.inputModalities.includes('image');
+      return {
+        priceImages: images => (Array.isArray(images) ? images : []).map(block => {
+          const ref = block?.attachment;
+          if (textOnlyModel) return { visualTokens: 0, text: priceTextOnlyText(ref) };
+          if (block?.offloaded === true) {
+            return { visualTokens: 0, text: priceOffloadedText(ref, resolveImagePricingAccess(ref)) };
+          }
+          const prefs = readPreferences(open);
+          return {
+            visualTokens: prefs.imageDetail === 'low'
+              ? IMAGE_TOKEN_BASE
+              : imageTokenEstimate(ref?.width, ref?.height),
+            text: priceHandleText(ref, requestImageVersion(ref), resolveImagePricingAccess(ref)),
+          };
+        }),
+      };
+    }
+    async prepareCall(provider, model, signal) {
+      // Capture dynamic connection facts before the await: a settings change during model
+      // resolution must not mix this preparation with a later adapter generation.
+      if (provider !== PROVIDER) {
+        return { model: await this.resolveModel(provider, model, signal), stream: options => this.stream(options) };
+      }
+      const prefs = readPreferences(open);
+      const bridgePrefs = bridge && typeof open.bridgePreferences === 'function'
+        ? { ...(open.bridgePreferences() || {}) }
+        : { mcpBridge: Boolean(bridge), billionContext: Boolean(bridge), billionContextOrigin: '' };
+      signal?.throwIfAborted?.();
+      const resolvedModel = await this.resolveModel(provider, model, signal);
+      signal?.throwIfAborted?.();
+      return {
+        model: resolvedModel,
+        stream: options => this.streamWithPreferences(options, { prefs, bridgePrefs }),
+      };
+    }
     async *stream(options) {
+      // Direct callers keep reading current preferences when iteration starts.
+      yield* this.streamWithPreferences(options, null);
+    }
+    async *streamWithPreferences(options, pinnedSnapshot = null) {
       const { model, reasoningEffort } = options;
       if (options.provider !== PROVIDER || !text(model)) throw codedError('Select an exact Codex CLI Native model.', 'CODEX_REQUEST_REJECTED');
       if (!Array.isArray(options.messages)) throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
-      const prefs = readPreferences(open);
-      const bridgePrefs = bridge && typeof open.bridgePreferences === 'function'
+      const prefs = pinnedSnapshot?.prefs ?? readPreferences(open);
+      const bridgePrefs = pinnedSnapshot?.bridgePrefs ?? (bridge && typeof open.bridgePreferences === 'function'
         ? open.bridgePreferences()
-        : { mcpBridge: Boolean(bridge), billionContext: Boolean(bridge), billionContextOrigin: '' };
+        : { mcpBridge: Boolean(bridge), billionContext: Boolean(bridge), billionContextOrigin: '' });
       const hasTools = Array.isArray(options.tools) && options.tools.some(t => text(t?.name));
       const useMcpBridge = Boolean(bridge && bridge.hasTools?.() !== false && bridgePrefs.mcpBridge && hasTools);
       const useBiliRelay = Boolean(bridge && bridgePrefs.billionContext && Boolean(bridge.resolveBiliOrigin?.(bridgePrefs.billionContextOrigin)));
@@ -2111,6 +2253,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         : { tools: [], wireToDsh: null };
       const allowedToolNames = new Set(dynamicTools.map(t => t.name));
       const sessionId = text(options.sessionId) ? options.sessionId : null;
+      const auxiliaryPurpose = text(options.purpose) ? options.purpose : null;
       const warmPath = typeof open.cacheKey === 'function';
       let fingerprint = null;
       if (hasTools || sessionId) {
@@ -2170,9 +2313,18 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         // (direct) history policy must not start eliding it because the preference is on.
         const routeBili = useBili ?? Boolean(useBiliRelay && targetClient.relayUpstream === true);
         bridge.bindRoute(targetClient.routeToken, metadataOnly
-          ? { model, contextWindow, maxOutputTokens, serviceTier: prefs.speedMode === 'fast' ? 'priority' : null }
+          ? {
+              model,
+              contextWindow,
+              maxOutputTokens,
+              // Auxiliary calls must not attach their route to the host conversation (and its
+              // billion-context x-bili-plugin-conversation header). Metadata re-binds omit this
+              // field on normal turns so same-value updates keep the cheap digest path.
+              ...(auxiliaryPurpose ? { sessionId: null } : {}),
+              serviceTier: prefs.speedMode === 'fast' ? 'priority' : null,
+            }
           : {
-              sessionId,
+              sessionId: auxiliaryPurpose ? null : sessionId,
               model,
               contextWindow,
               maxOutputTokens,
@@ -2220,7 +2372,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         });
         const cachedInfo = cachedModelInfo();
         bridge.bindRoute(routeInfo.token, {
-          sessionId,
+          sessionId: auxiliaryPurpose ? null : sessionId,
           model,
           contextWindow: validContextWindow(cachedInfo?.context?.contextWindow) ?? null,
           maxOutputTokens: validContextWindow(cachedInfo?.context?.maxOutputTokens) ?? null,
@@ -2274,7 +2426,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         resetIdle();
         signal.throwIfAborted();
 
-        if (sessionId && parked.has(sessionId)) {
+        if (sessionId && !auxiliaryPurpose && parked.has(sessionId)) {
           const candidate = takeParked(sessionId);
           const candidateRelayActive = Boolean(useBiliRelay && candidate.client?.routeToken && candidate.client.relayUpstream === true);
           if (candidate.kind === 'idle') {
@@ -2687,7 +2839,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         }
         signal.throwIfAborted();
 
-        if (outcome?.kind === 'stop' && sessionId && !signal.aborted && !disposed && !mail?.isClosed() && !mail?.hasFailure()) {
+        if (outcome?.kind === 'stop' && sessionId && !auxiliaryPurpose && !signal.aborted && !disposed && !mail?.isClosed() && !mail?.hasFailure()) {
           // Keep the thread alive (and its client) so the next turn only sends the delta.
           mail.detachStep();
           mail.resetTurn();
@@ -2721,7 +2873,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
 
         if (outcome?.kind === 'tool-calls') {
           clearIdle();
-          if (sessionId && !disposed && !mail.isClosed() && !mail.hasFailure()) {
+          if (sessionId && !auxiliaryPurpose && !disposed && !mail.isClosed() && !mail.hasFailure()) {
             mail.detachStep();
             if (onWarmAbort) { signal.removeEventListener('abort', onWarmAbort); onWarmAbort = null; }
             warmClient = null;
