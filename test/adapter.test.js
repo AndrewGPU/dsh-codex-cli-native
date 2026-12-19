@@ -3062,11 +3062,14 @@ test('readCodexModelsCache parses the CLI catalog cache', async () => {
   }
 });
 
-test('custom provider falling back to the CLI model cache lists every model', async () => {
+test('custom provider falling back to the CLI model cache lists only visible models', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-cache-'));
   try {
     await writeFile(join(dir, 'models_cache.json'), JSON.stringify({
-      models: [{ slug: 'gpt-6.2-sol', display_name: 'GPT-6.2 Sol', input_modalities: ['text', 'image'] }],
+      models: [
+        { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2 Sol', input_modalities: ['text', 'image'] },
+        { slug: 'gpt-6.2-sol-cache-hide', display_name: 'GPT-6.2 Sol Cache Hide', input_modalities: ['text'], visibility: 'hide' },
+      ],
     }));
     const mock = mockClient({
       config: { modelProvider: 'OpenAI', model: 'gpt-6-astra' },

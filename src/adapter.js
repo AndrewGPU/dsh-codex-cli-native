@@ -148,7 +148,7 @@ export async function readCodexModelsCache(codexHome) {
     if (!modalities.includes('text')) continue;
     const model = { provider: PROVIDER, id, name: text(row.display_name) ? row.display_name : id, inputModalities: modalities.includes('image') ? ['text', 'image'] : ['text'] };
     model.fastTier = extractFastTier(row, { snakeCase: true });
-    if (row.visibility === 'hidden') model.hidden = true;
+    if (row.visibility === 'hide' || row.visibility === 'hidden') model.hidden = true;
     if (text(row.description)) model.description = row.description;
     const cw = validContextWindow(row.context_window ?? row.max_context_window);
     if (cw) model.context = { contextWindow: cw };
