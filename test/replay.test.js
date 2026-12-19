@@ -96,6 +96,7 @@ test('failed tool results keep a stable [Tool error] prefix without changing suc
   const orphanOk = itemsOf(buildHistoryUnits([toolResult('ghost-ok', 'plain orphan')]))
     .find(item => item.type === 'message' && item.content[0].text.includes('no matching call'));
   assert.equal(orphanOk.content[0].text, '[Historical tool result for ghost-ok — no matching call in this slice]\nplain orphan');
+  for (const marker of [REPLAY_DIGEST_MARKER, HISTORY_CONTEXT_MARKER, DEGRADED_CALL_MARKER]) assert.doesNotMatch(marker, /DSH/);
 });
 
 test('the [Tool error] prefix survives bounded trimming of a long failed output', () => {
@@ -110,7 +111,7 @@ test('the [Tool error] prefix survives bounded trimming of a long failed output'
   // The budget elides the middle of the output but never the leading error marker: a trimmed
   // failed result still reads as a failure instead of silently becoming a successful-looking text.
   assert.equal(output.output.startsWith(`${TOOL_ERROR_MARKER}\n`), true);
-  assert.ok(output.output.includes('characters elided by the DSH replay budget'));
+  assert.ok(output.output.includes('characters elided by the replay budget'));
   assert.ok(output.output.length < long.length);
 });
 
@@ -152,7 +153,7 @@ test('preserveAll keeps the full structured history so the wire proxy can fold i
   assert.equal(replay.droppedUnits, 0);
   assert.equal(replay.items.length, 3);
   const text = replay.items.map(item => (item.type === 'message' ? item.content[0].text : '')).join('');
-  assert.equal(text.includes('characters elided by the DSH replay budget'), false);
+  assert.equal(text.includes('characters elided by the replay budget'), false);
   assert.equal(replay.totalChars, 1_800_000);
 });
 
@@ -166,7 +167,7 @@ test('preserveAll still falls back to the bounded replay past the physical trans
   assert.ok(replay.items.length >= 1);
   const text = replay.items[0].content[0].text;
   assert.ok(text.length < MAX_REPLAY_CHARS);
-  assert.match(text, /characters elided by the DSH replay budget/);
+  assert.match(text, /characters elided by the replay budget/);
 });
 
 test('the bounded replay keeps the newest requests and summarizes only dropped messages', () => {
@@ -175,7 +176,7 @@ test('the bounded replay keeps the newest requests and summarizes only dropped m
     messages.push(user(`q${i}`));
     messages.push(assistantText(`a${i} ${'y'.repeat(900)}`));
   }
-  messages.push(user('current request'));
+  messages.push(user('current request about DSH'));
   const replay = buildHistoryReplay(messages, { budgetTokens: 100, contextWindowTokens: 200_000 });
   assert.equal(replay.compacted, true);
   assert.equal(replay.items[0].content[0].text.startsWith(REPLAY_DIGEST_MARKER), true);
@@ -183,10 +184,11 @@ test('the bounded replay keeps the newest requests and summarizes only dropped m
   assert.match(digest, /q0/);
   assert.match(digest, /q19/);
   assert.equal(digest.includes('current request'), false);
+  assert.doesNotMatch(digest, /DSH/);
   const kept = replay.items.slice(1);
   assert.equal(kept.length, 1);
   assert.equal(kept[0].role, 'user');
-  assert.equal(kept[0].content[0].text, 'current request');
+  assert.equal(kept[0].content[0].text, 'current request about DSH');
 });
 
 test('token estimation is CJK-aware and the budget follows the model window', () => {
@@ -246,7 +248,7 @@ test('a degraded call keeps the failed result marker in its bounded head', () =>
   assert.equal(failed.anyElided, true, 'the replay budget still bounds the degraded text');
   const degraded = failed.items.find(item => item.type === 'message' && item.content[0].text.includes(DEGRADED_CALL_MARKER));
   const failedText = degraded.content[0].text;
-  assert.ok(failedText.startsWith('[Historical DSH tool result for c1 — failed'), 'the failure summary is the retained head');
+  assert.ok(failedText.startsWith('[Historical tool result for c1 — failed'), 'the failure summary is the retained head');
   assert.ok(failedText.includes(TOOL_ERROR_MARKER), 'the failure prefix must survive the elision');
   assert.ok(failedText.includes('TAIL-MARK'), 'the original result still participates in the retained tail');
   assert.ok(failedText.length < 4_000);

@@ -633,8 +633,6 @@ test('stream happy path emits reasoning, deltas, block-end, disjoint usage, and 
     { type: 'text-delta', index: 0, text: 'world' },
     { type: 'block-start', index: 1, blockType: 'reasoning' },
     { type: 'reasoning-delta', index: 1, text: 'First step\n\nSecond step' },
-    { type: 'block-end', index: 0, block: { type: 'text', text: 'Hello world' } },
-    { type: 'block-end', index: 1, block: { type: 'reasoning', text: 'First step\n\nSecond step' } },
     {
       type: 'usage',
       usage: {
@@ -646,6 +644,8 @@ test('stream happy path emits reasoning, deltas, block-end, disjoint usage, and 
         reasoningTokens: 10,
       },
     },
+    { type: 'block-end', index: 0, block: { type: 'text', text: 'Hello world' } },
+    { type: 'block-end', index: 1, block: { type: 'reasoning', text: 'First step\n\nSecond step' } },
     { type: 'finish', reason: { kind: 'stop' } },
   ]);
   assert.equal(mock.closeCalls, 1);
@@ -702,9 +702,10 @@ test('stream handles dynamicTools, parallel item/tool/call batching, multi-step 
 
   // Step 1: emits commentary text + reasoning block-ends, then 2 parallel tool calls, and parks without closing client
   const step1Chunks = await collect(adapter.stream(baseOptions({ sessionId: 'sess_1', tools })));
-  assert.deepEqual(openCalls, [{ experimentalApi: true, persistent: true }]);
+  assert.deepEqual(openCalls, [{ experimentalApi: true, persistent: true, transport: 'sse' }]);
   const startThread = mock.requests.find(r => r.method === 'thread/start').params;
-  assert.match(startThread.developerInstructions, /Use the registered DSH tools/);
+  assert.match(startThread.developerInstructions, /Use the registered tools whenever needed/);
+  assert.doesNotMatch(startThread.developerInstructions, /DSH/);
   assert.deepEqual(startThread.dynamicTools, [
     { type: 'function', name: 'read_file', description: 'Run read_file', inputSchema: tools[0].parameters },
     { type: 'function', name: 'run_cmd', description: 'Run run_cmd', inputSchema: tools[1].parameters, deferLoading: true },
@@ -830,13 +831,13 @@ test('stream handles dynamicTools, parallel item/tool/call batching, multi-step 
   const step3Chunks = await collect(adapter.stream(baseOptions({ sessionId: 'sess_1', tools, messages: step3Messages })));
   assert.equal(openCalls.length, 1);
   assert.deepEqual(step3Chunks, [
-    { type: 'block-start', index: 0, blockType: 'text' },
-    { type: 'text-delta', index: 0, text: 'All done.' },
-    { type: 'block-end', index: 0, block: { type: 'text', text: 'All done.' } },
     {
       type: 'usage',
       usage: { inputTokens: 20, outputTokens: 15, totalTokens: 45, cacheReadTokens: 10, cacheWriteTokens: 0, reasoningTokens: 5 },
     },
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: 'All done.' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: 'All done.' } },
     { type: 'finish', reason: { kind: 'stop' } },
   ]);
   assert.equal(mock.closeCalls, 0);
@@ -917,7 +918,7 @@ test('falls back to fresh thread on stateless calls, mismatches, or closed parke
   // 1. Stateless (no sessionId): closes client immediately after tool-calls, next step opens fresh thread
   const s1 = await collect(adapter.stream(baseOptions({ tools: [toolSchema('t1')] })));
   assert.equal(s1.at(-1).reason.kind, 'tool-calls');
-  assert.deepEqual(openOpts[0], { experimentalApi: true, persistent: false });
+  assert.deepEqual(openOpts[0], { experimentalApi: true, persistent: false, transport: 'sse' });
   assert.equal(mocks[0].closeCalls, 1);
 
   const s2 = await collect(adapter.stream(baseOptions({
@@ -1011,14 +1012,14 @@ test('security fail-closed: unregistered tool, wrong threadId/turnId, and native
         assert.doesNotMatch(error.message, /no DSH tool was invoked|arguments|result|payload/);
       },
     },
-    // A foreign server is named but still rejected while the MCP bridge is off.
-    {
-      trigger: mock => mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'mcp2', type: 'mcpToolCall', server: 'evil_mcp', arguments: { secret: 'payload' } } } }),
+    // Foreign and bridge-only server names are still rejected while the MCP bridge is off.
+    ...[['evil_mcp', 'mcp2'], ['host_tools', 'mcp_host'], ['dsh_tools', 'mcp_old']].map(([server, id]) => ({
+      trigger: mock => mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id, type: 'mcpToolCall', server, arguments: { secret: 'payload' } } } }),
       check: error => {
-        assert.match(error.message, /server "evil_mcp", allowMcpTools=false/);
+        assert.match(error.message, new RegExp(`server "${server}", allowMcpTools=false`));
         assert.doesNotMatch(error.message, /arguments|secret|payload/);
       },
-    },
+    })),
     // Non-string servers use the fixed marker and are never serialized.
     {
       trigger: mock => mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'mcp3', type: 'mcpToolCall', server: { name: 'evil_server' }, arguments: { secret: 'payload' } } } }),
@@ -1286,6 +1287,36 @@ test('stream handles options.signal abort cleanly and always closes client', asy
   assert.equal(mock.closeCalls, 1);
 });
 
+test('confirmed user steer during an empty completion fails EMPTY_RESPONSE', async () => {
+  let steer, pending, mock;
+  mock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/steer') return;
+      mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+      return await new Promise(resolve => setImmediate(() => resolve({ turnId: 'turn_1' })));
+    },
+  });
+  const open = async () => mock.client;
+  open.preferences = () => ({ followUpMode: 'steer' });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    enterStep: () => ({
+      bindSteer(fn) {
+        steer = fn;
+        return (pending = fn({ role: 'user', content: [{ type: 'text', text: 'steer now' }] }));
+      },
+      async close() { await pending; },
+      mayEndSilently: () => true,
+    }),
+  });
+  await assert.rejects(collect(adapter.stream(baseOptions({ sessionId: 'sess_steer' }))), { code: 'EMPTY_RESPONSE' });
+  const steers = mock.requests.filter(r => r.method === 'turn/steer');
+  assert.equal(steers.length, 1);
+  assert.deepEqual(steers[0].params, { threadId: 'thr_1', expectedTurnId: 'turn_1', input: [{ type: 'text', text: 'steer now', text_elements: [] }] });
+  assert.equal(await steer({ role: 'user', content: [{ type: 'text', text: 'after close' }] }), false);
+  assert.equal(mock.requests.filter(r => r.method === 'turn/steer').length, 1);
+});
+
 test('stream rejects empty or commentary-only completion', async () => {
   const emptyMock = mockClient({
     async onRequest(method) {
@@ -1373,7 +1404,8 @@ test('stream serializes history roles cleanly and handles protocol/account/pagin
     inputTokens: 3, outputTokens: 4, totalTokens: 14, cacheReadTokens: 2, cacheWriteTokens: 5, reasoningTokens: 0,
   });
   const startReq = mock.requests.find(r => r.method === 'thread/start');
-  assert.match(startReq.params.developerInstructions, /^Top system\n\nInline sys\n\nDev note\n\nAnswer the current DSH conversation/);
+  assert.match(startReq.params.developerInstructions, /^Top system\n\nInline sys\n\nDev note\n\nAnswer the current conversation/);
+  assert.doesNotMatch(startReq.params.developerInstructions, /DSH/);
   // History travels as native Responses items (roles/order/tool pairing preserved); only the
   // current user request is a turn input, and no JSON transcript appears in developerInstructions.
   const injectReq = mock.requests.find(r => r.method === 'thread/inject_items');
@@ -2140,7 +2172,7 @@ test('serialize() preserves empty tool message and tool-result images on fresh-t
   });
   const chunks = await collect(adapter.stream(baseOptions({
     messages: [
-      { role: 'user', content: [{ type: 'text', text: 'run tools' }] },
+      { role: 'user', content: [{ type: 'text', text: 'run tools for DSH' }] },
       {
         role: 'assistant',
         content: [
@@ -2154,7 +2186,7 @@ test('serialize() preserves empty tool message and tool-result images on fresh-t
         toolCallId: 'tc_img',
         isError: false,
         content: [
-          { type: 'text', text: 'captured' },
+          { type: 'text', text: 'captured DSH result' },
           { type: 'image', attachment: { attachmentId: 'img_t1', name: 'screen.png' } },
         ],
       },
@@ -2165,18 +2197,21 @@ test('serialize() preserves empty tool message and tool-result images on fresh-t
   // Current-turn tool images must stay real image parts, not be flattened to markers.
   const injectReq = mock.requests.find(r => r.method === 'thread/inject_items');
   const items = injectReq.params.items;
-  assert.deepEqual(items[0], { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'run tools' }] });
+  assert.deepEqual(items[0], { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'run tools for DSH' }] });
   assert.deepEqual(items[1], { type: 'function_call', name: 'noop', arguments: '{}', call_id: 'tc_empty' });
   assert.deepEqual(items[2], { type: 'function_call', name: 'screenshot', arguments: '{}', call_id: 'tc_img' });
   // A single assistant batch keeps its calls adjacent; each result follows the batch in arrival order.
   // The failed empty result still carries the stable tool-error marker the replay emits.
   assert.deepEqual(items[3], { type: 'function_call_output', call_id: 'tc_empty', output: '[Tool error]\n' });
   assert.deepEqual(items[4].output, [
-    { type: 'input_text', text: 'captured\n[Image #1: screen.png]' },
+    { type: 'input_text', text: 'captured DSH result\n[Image #1: screen.png]' },
     { type: 'input_image', image_url: `data:image/png;base64,${Buffer.from([7, 8, 9]).toString('base64')}` },
   ]);
   const turnInput = mock.requests.find(r => r.method === 'turn/start').params.input;
-  assert.deepEqual(turnInput, [{ type: 'text', text: 'Continue the DSH conversation from the replayed history above.', text_elements: [] }]);
+  assert.deepEqual(turnInput, [{ type: 'text', text: 'Continue the conversation from the replayed history above.', text_elements: [] }]);
+  const replayInstructions = mock.requests.find(r => r.method === 'thread/start').params.developerInstructions;
+  assert.match(replayInstructions, /Answer the current conversation as a text-and-image-only assistant\./);
+  assert.doesNotMatch(replayInstructions, /DSH/);
 });
 
 test('toCodexImageInput falls back to imageHostPath on non-abort readImageRequest failure, validates block.url, and scales perImageMaxBytes', async () => {
@@ -2585,10 +2620,10 @@ test('tool-call steps emit per-step usage (pre-call, mid-batch, delayed post-cal
   const tools = [toolSchema('read_file')];
   const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'usage_sess', tools })));
   assert.deepEqual(step1.filter(c => c.type === 'block-end').map(c => c.block.id), ['call_u1', 'call_u2']);
-  assert.deepEqual(step1.at(-2), {
+  assert.deepEqual(step1.filter(c => c.type === 'usage'), [{
     type: 'usage',
     usage: { inputTokens: 100, outputTokens: 35, totalTokens: 155, cacheReadTokens: 20, cacheWriteTokens: 0, reasoningTokens: 10 },
-  });
+  }]);
   assert.deepEqual(step1.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
 
   const step2Messages = [
@@ -2604,10 +2639,10 @@ test('tool-call steps emit per-step usage (pre-call, mid-batch, delayed post-cal
     { role: 'tool', toolCallId: 'call_u2', content: [{ type: 'text', text: 'B' }] },
   ];
   const step2 = await collect(adapter.stream(baseOptions({ sessionId: 'usage_sess', tools, messages: step2Messages })));
-  assert.deepEqual(step2.at(-2), {
+  assert.deepEqual(step2.filter(c => c.type === 'usage'), [{
     type: 'usage',
     usage: { inputTokens: 150, outputTokens: 42, totalTokens: 242, cacheReadTokens: 50, cacheWriteTokens: 0, reasoningTokens: 12 },
-  });
+  }]);
   assert.deepEqual(step2.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
 
   const step3Messages = [
@@ -2616,10 +2651,10 @@ test('tool-call steps emit per-step usage (pre-call, mid-batch, delayed post-cal
     { role: 'tool', toolCallId: 'call_u3', content: [{ type: 'text', text: 'C' }] },
   ];
   const step3 = await collect(adapter.stream(baseOptions({ sessionId: 'usage_sess', tools, messages: step3Messages })));
-  assert.deepEqual(step3.at(-2), {
+  assert.deepEqual(step3.filter(c => c.type === 'usage'), [{
     type: 'usage',
     usage: { inputTokens: 150, outputTokens: 19, totalTokens: 229, cacheReadTokens: 60, cacheWriteTokens: 0, reasoningTokens: 4 },
-  });
+  }]);
   assert.deepEqual(step3.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
 
   const step4Messages = [
@@ -2628,10 +2663,10 @@ test('tool-call steps emit per-step usage (pre-call, mid-batch, delayed post-cal
     { role: 'tool', toolCallId: 'call_u4', content: [{ type: 'text', text: 'D' }] },
   ];
   const step4 = await collect(adapter.stream(baseOptions({ sessionId: 'usage_sess', tools, messages: step4Messages })));
-  assert.deepEqual(step4.at(-2), {
+  assert.deepEqual(step4.filter(c => c.type === 'usage'), [{
     type: 'usage',
     usage: { inputTokens: 150, outputTokens: 18, totalTokens: 268, cacheReadTokens: 100, cacheWriteTokens: 0, reasoningTokens: 0 },
-  });
+  }]);
   assert.deepEqual(step4.at(-1), { type: 'finish', reason: { kind: 'stop' } });
   assert.equal(mock.closeCalls, 0);
   assert.equal(mock.requests.some(r => r.method === 'thread/delete'), false);
@@ -2668,7 +2703,7 @@ test('oversized history (>900k chars) overflows earlier transcript into develope
   // The current user message is never moved, duplicated, or truncated; oversized history items are
   // rewritten as native items with an explicit elision marker instead of a developer-privileged blob.
   assert.equal(turn1.input[0].text, 'final question');
-  assert.doesNotMatch(thread1.developerInstructions, /Earlier DSH conversation transcript \(JSON\):/);
+  assert.doesNotMatch(thread1.developerInstructions, /Earlier conversation transcript \(JSON\):/);
   assert.equal(thread1.developerInstructions.includes(bigChunk), false);
   const injected = mock1.requests.find(r => r.method === 'thread/inject_items').params.items;
   assert.ok(injected.length >= 1);
@@ -2677,7 +2712,7 @@ test('oversized history (>900k chars) overflows earlier transcript into develope
     assert.ok(String(text).length < 200_000, 'history items stay bounded');
     assert.equal(String(text).includes(bigChunk), false);
   }
-  assert.ok(injected.some(item => /characters elided by the DSH replay budget/.test(item.content?.[0]?.text ?? '')));
+  assert.ok(injected.some(item => /characters elided by the replay budget/.test(item.content?.[0]?.text ?? '')));
 
   // 2. Single message > 900k moves full transcript into developerInstructions with short turn/start pointer.
   const mock2 = mockClient({
@@ -2700,7 +2735,7 @@ test('oversized history (>900k chars) overflows earlier transcript into develope
   const thread2 = mock2.requests.find(r => r.method === 'thread/start').params;
   const turn2 = mock2.requests.find(r => r.method === 'turn/start').params;
   assert.ok(turn2.input[0].text.length < 200);
-  assert.match(thread2.developerInstructions, /DSH conversation transcript \(JSON\):/);
+  assert.match(thread2.developerInstructions, /\bConversation transcript \(JSON\):/);
   assert.ok(thread2.developerInstructions.includes(hugeMsg));
 
   // 3. Explicit input_too_large RPC error maps to CONTEXT_WINDOW_EXCEEDED with DSH failure snapshot.
@@ -2858,23 +2893,31 @@ test('turn errors map new CodexErrorInfo variants to stable codes', async () => 
 });
 
 test('unmapped codexErrorInfo falls back to CODEX_TURN_FAILED', async () => {
-  const mock = mockClient({
-    async onRequest(method) {
-      if (method !== 'turn/start') return;
-      queueMicrotask(() => mock.emit({
-        method: 'turn/completed',
-        params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'failed', items: [], error: { message: 'boom', codexErrorInfo: 'someBrandNewCode' } } },
-      }));
-      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
-    },
-  });
-  const adapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
-  await assert.rejects(collect(adapter.stream(baseOptions())), err => {
-    assert.equal(err.failure.code, 'CODEX_TURN_FAILED');
-    assert.equal(err.code, 'CODEX_TURN_FAILED');
-    assert.match(err.message, /did not complete the turn/);
-    return true;
-  });
+  for (const transport of ['sse', 'auto', 'websocket']) {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => mock.emit({
+          method: 'turn/completed',
+          params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'failed', items: [], error: { message: 'boom', codexErrorInfo: 'someBrandNewCode' } } },
+        }));
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    const open = async () => mock.client;
+    open.preferences = () => ({ transport });
+    const adapter = createAdapter(FakeLlmAdapter, { open });
+    await assert.rejects(collect(adapter.stream(baseOptions())), err => {
+      assert.equal(err.failure.code, 'CODEX_TURN_FAILED');
+      assert.equal(err.code, 'CODEX_TURN_FAILED');
+      assert.match(err.message, /did not complete the turn/);
+      assert.match(err.message, /boom/);
+      assert.doesNotMatch(err.message, /quota|sign-in|selected model/i);
+      if (transport === 'websocket') assert.match(err.message, /explicit WebSocket.*does not fall back to SSE/);
+      else assert.doesNotMatch(err.message, /WebSocket|SSE/);
+      return true;
+    });
+  }
 });
 
 test('default turnError appends sanitized CLI message and additionalDetails', async () => {
@@ -2982,6 +3025,7 @@ test('stream close and empty completion carry STREAM_CLOSED and EMPTY_RESPONSE c
   await assert.rejects(collect(emptyAdapter.stream(baseOptions())), err => {
     assert.equal(err.code, 'EMPTY_RESPONSE');
     assert.match(err.message, /completed without an answer/);
+    assert.doesNotMatch(err.message, /quota/i);
     return true;
   });
 });
@@ -3464,10 +3508,10 @@ test('usage that arrives after the tool batch window is still attributed to the 
   });
   const tools = [toolSchema('read_file')];
   const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'late_usage_sess', tools })));
-  assert.deepEqual(step1.at(-2), {
+  assert.deepEqual(step1.filter(c => c.type === 'usage'), [{
     type: 'usage',
     usage: { inputTokens: 100, outputTokens: 35, totalTokens: 155, cacheReadTokens: 20, cacheWriteTokens: 0, reasoningTokens: 10 },
-  });
+  }]);
   assert.deepEqual(step1.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
 
   const step2 = await collect(adapter.stream(baseOptions({
@@ -3525,7 +3569,7 @@ test('an all-zero usage notification publishes no usage instead of an empty samp
               turnId: 'turn_1',
               tokenUsage: {
                 last: { inputTokens: 120, cachedInputTokens: 20, outputTokens: 35, reasoningOutputTokens: 10, totalTokens: 155 },
-                total: { inputTokens: 120, cachedInputTokens: 20, outputTokens: 35, reasoningOutputTokens: 10, totalTokens: 155 },
+                total: { inputTokens: 130, cachedInputTokens: 20, outputTokens: 37, reasoningOutputTokens: 10, totalTokens: 167 },
               },
             },
           });
@@ -3545,6 +3589,19 @@ test('an all-zero usage notification publishes no usage instead of an empty samp
   assert.equal(step1.some(chunk => chunk.type === 'usage'), false);
   assert.deepEqual(step1.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
 
+  // A settled positive snapshot buffered between steps must be published on step2, not added to its last.
+  mock.emit({
+    method: 'thread/tokenUsage/updated',
+    params: {
+      threadId: 'thr_1',
+      turnId: 'turn_1',
+      tokenUsage: {
+        last: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 2, reasoningOutputTokens: 0, totalTokens: 12 },
+        total: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 2, reasoningOutputTokens: 0, totalTokens: 12 },
+      },
+    },
+  });
+
   const step2 = await collect(adapter.stream(baseOptions({
     sessionId: 'zero_usage_sess',
     tools,
@@ -3554,10 +3611,16 @@ test('an all-zero usage notification publishes no usage instead of an empty samp
       { role: 'tool', toolCallId: 'call_zero', content: [{ type: 'text', text: 'zero' }] },
     ],
   })));
-  assert.deepEqual(step2.at(-2), {
-    type: 'usage',
-    usage: { inputTokens: 100, outputTokens: 35, totalTokens: 155, cacheReadTokens: 20, cacheWriteTokens: 0, reasoningTokens: 10 },
-  });
+  assert.deepEqual(step2.filter(c => c.type === 'usage'), [
+    {
+      type: 'usage',
+      usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 },
+    },
+    {
+      type: 'usage',
+      usage: { inputTokens: 110, outputTokens: 37, totalTokens: 167, cacheReadTokens: 20, cacheWriteTokens: 0, reasoningTokens: 10 },
+    },
+  ]);
   assert.deepEqual(step2.at(-1), { type: 'finish', reason: { kind: 'stop' } });
   assert.equal(mock.closeCalls, 0);
   assert.equal(mock.requests.some(r => r.method === 'thread/delete'), false);
@@ -3623,10 +3686,10 @@ test('a step without a per-step breakdown falls back to the cumulative total del
   });
   const tools = [toolSchema('read_file')];
   const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'delta_usage_sess', tools })));
-  assert.deepEqual(step1.at(-2), {
+  assert.deepEqual(step1.filter(c => c.type === 'usage'), [{
     type: 'usage',
     usage: { inputTokens: 500, outputTokens: 40, totalTokens: 640, cacheReadTokens: 100, cacheWriteTokens: 0, reasoningTokens: 0 },
-  });
+  }]);
   assert.deepEqual(step1.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
 
   const step2 = await collect(adapter.stream(baseOptions({
@@ -3638,10 +3701,10 @@ test('a step without a per-step breakdown falls back to the cumulative total del
       { role: 'tool', toolCallId: 'call_delta1', content: [{ type: 'text', text: 'd1' }] },
     ],
   })));
-  assert.deepEqual(step2.at(-2), {
+  assert.deepEqual(step2.filter(c => c.type === 'usage'), [{
     type: 'usage',
     usage: { inputTokens: 80, outputTokens: 60, totalTokens: 160, cacheReadTokens: 20, cacheWriteTokens: 0, reasoningTokens: 0 },
-  });
+  }]);
   assert.deepEqual(step2.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
 
   const step3 = await collect(adapter.stream(baseOptions({
@@ -3666,8 +3729,10 @@ test('a step without a per-step breakdown falls back to the cumulative total del
 
 test('cross-turn idle reuse: parks session thread and resumes with incremental turn/start', async () => {
   let turnCount = 0;
+  let pending;
   const mock = mockClient({
     async onRequest(method) {
+      if (method === 'turn/steer') return await new Promise(resolve => setImmediate(() => resolve({ turnId: 'turn_1' })));
       if (method === 'turn/start') {
         const myTurn = ++turnCount;
         queueMicrotask(() => {
@@ -3678,18 +3743,29 @@ test('cross-turn idle reuse: parks session thread and resumes with incremental t
       }
     },
   });
-  const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open: async () => mock.client,
+    enterStep: () => ({
+      bindSteer(fn) {
+        if (!pending) return (pending = fn({ role: 'user', content: [{ type: 'text', text: 'steer now' }] }));
+      },
+      async close() { await pending; },
+    }),
+  });
   const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_reuse' })));
   assert.equal(step1.at(-1).reason.kind, 'stop');
   const threadStart = mock.requests.find(r => r.method === 'thread/start');
   assert.equal(threadStart.params.ephemeral, true);
   assert.equal(threadStart.params.model, 'gpt-5-codex');
   assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 1);
+  assert.equal(mock.requests.filter(r => r.method === 'turn/steer').length, 1);
   assert.equal(mock.closeCalls, 0);
   assert.equal(mock.requests.some(r => r.method === 'thread/delete'), false);
 
+  // The confirmed steer is replayed before the previous answer, then only the new input is sent.
   const step2Messages = [
     ...baseOptions().messages,
+    { role: 'user', content: [{ type: 'text', text: 'steer now' }] },
     { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
     { role: 'user', content: [{ type: 'text', text: 'continue' }] },
   ];
@@ -3953,7 +4029,7 @@ test('usage is reported per turn when reusing idle thread', async () => {
   await adapter.dispose();
 });
 
-test('MCP bridge mode keeps thread alive across tool-set changes, allows dsh_tools mcpToolCall, and blocks foreign MCP servers', async () => {
+test('MCP bridge mode keeps thread alive across tool-set changes, allows host_tools mcpToolCall, and blocks foreign MCP servers', async () => {
   const boundCalls = [];
   const deletedTokens = [];
   const fakeBridge = {
@@ -3968,7 +4044,7 @@ test('MCP bridge mode keeps thread alive across tool-set changes, allows dsh_too
   };
 
   let turnCount = 0;
-  let emitForeignMcp = false;
+  let foreignMcpServer;
   const openOptsSeen = [];
   const mocks = [];
   const open = async (_signal, opts) => {
@@ -3981,12 +4057,12 @@ test('MCP bridge mode keeps thread alive across tool-set changes, allows dsh_too
             mock.emit({ method: 'item/mcpToolCall/progress', params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, itemId: 'mc1', message: 'running' } });
             mock.emit({
               method: 'item/started',
-              params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, item: { id: 'mc1', type: 'mcpToolCall', server: emitForeignMcp ? 'evil_mcp' : 'dsh_tools', tool: 'bash', status: 'inProgress', arguments: {} } },
+              params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, item: { id: 'mc1', type: 'mcpToolCall', server: foreignMcpServer ?? 'host_tools', tool: 'bash', status: 'inProgress', arguments: {} } },
             });
-            if (!emitForeignMcp) {
+            if (!foreignMcpServer) {
               mock.emit({
                 method: 'item/completed',
-                params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, item: { id: 'mc1', type: 'mcpToolCall', server: 'dsh_tools', tool: 'bash', status: 'completed', arguments: {} } },
+                params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, item: { id: 'mc1', type: 'mcpToolCall', server: 'host_tools', tool: 'bash', status: 'completed', arguments: {} } },
               });
               mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, itemId: `m_${myTurn}`, delta: `done_${myTurn}` } });
               mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: `turn_${myTurn}`, status: 'completed', items: [{ id: `m_${myTurn}`, type: 'agentMessage', text: `done_${myTurn}`, phase: 'final_answer' }] } } });
@@ -4017,6 +4093,8 @@ test('MCP bridge mode keeps thread alive across tool-set changes, allows dsh_too
   assert.equal(openOptsSeen[0].biliRelayUrl, 'http://127.0.0.1:50000/bili-relay/rt_1');
   const threadStart = mocks[0].requests.find(r => r.method === 'thread/start');
   assert.equal(threadStart.params.dynamicTools, undefined, 'MCP mode should not send duplicate dynamicTools');
+  assert.match(threadStart.params.developerInstructions, /registered tools provided by the host_tools MCP server/);
+  assert.doesNotMatch(threadStart.params.developerInstructions, /DSH/);
   const firstTurnStart = mocks[0].requests.find(r => r.method === 'turn/start');
   assert.equal(firstTurnStart.params.input[0].text, 'hello', 'plain single-user turn avoids JSON wrapper bloat');
 
@@ -4035,33 +4113,38 @@ test('MCP bridge mode keeps thread alive across tool-set changes, allows dsh_too
   assert.equal(boundCalls.at(-1).patch.imageDetail, 'low');
   assert.equal(boundCalls.at(-1).patch.serviceTier, null, 'Standard mode clears the service tier for the bridge');
 
-  // Foreign MCP server call must still fail closed with CODEX_NATIVE_ACTION.
-  emitForeignMcp = true;
-  const step3Messages = [
-    ...step2Messages,
-    { role: 'assistant', content: [{ type: 'text', text: 'done_2' }] },
-    { role: 'user', content: [{ type: 'text', text: 'bad mcp' }] },
-  ];
-  let foreignError;
-  await assert.rejects(
-    collect(adapter.stream(baseOptions({ sessionId: 'sess_mcp', tools: toolsB, messages: step3Messages }))),
-    err => { foreignError = err; return err.code === 'CODEX_NATIVE_ACTION'; },
-  );
-  // Bridge enabled + foreign server: name the server and the mode, never the call payload.
-  assert.match(foreignError.message, /item\/started for item type "mcpToolCall"/);
-  assert.match(foreignError.message, /server "evil_mcp", allowMcpTools=true/);
-  assert.doesNotMatch(foreignError.message, /no DSH tool was invoked|arguments|result|inProgress/);
+  // With the bridge enabled only the exact host_tools server is accepted; foreign and old names fail closed.
+  let foreignMessages = step2Messages;
+  for (const [server, marker] of [['evil_mcp', 'done_2'], ['dsh_tools', 'done_3']]) {
+    foreignMcpServer = server;
+    foreignMessages = [
+      ...foreignMessages,
+      { role: 'assistant', content: [{ type: 'text', text: marker }] },
+      { role: 'user', content: [{ type: 'text', text: 'bad mcp' }] },
+    ];
+    let foreignError;
+    await assert.rejects(
+      collect(adapter.stream(baseOptions({ sessionId: 'sess_mcp', tools: toolsB, messages: foreignMessages }))),
+      err => { foreignError = err; return err.code === 'CODEX_NATIVE_ACTION'; },
+    );
+    // Name the server and the mode, never the call payload.
+    assert.match(foreignError.message, /item\/started for item type "mcpToolCall"/);
+    assert.match(foreignError.message, new RegExp(`server "${server}", allowMcpTools=true`));
+    assert.doesNotMatch(foreignError.message, /no host tool was invoked|arguments|result|inProgress/);
+  }
   await adapter.dispose();
-  assert.deepEqual(deletedTokens, ['rt_1']);
+  assert.deepEqual(deletedTokens, ['rt_1', 'rt_1']);
 });
 
 test('Fast mode relays a custom-provider upstream through the bridge with priority even when the bili relay is off', async () => {
   const createRouteCalls = [];
   const boundCalls = [];
   const openOptsSeen = [];
+  let bridgeTools = false;
+  let bridgeOrigin;
   const fakeBridge = {
-    hasTools: () => false,
-    resolveBiliOrigin: () => undefined,
+    hasTools: () => bridgeTools,
+    resolveBiliOrigin: () => bridgeOrigin,
     async createRoute(opts) {
       createRouteCalls.push(opts);
       return { token: 'rt_fast', mcpUrl: 'http://127.0.0.1:50000/mcp/rt_fast', relayBaseUrl: 'http://127.0.0.1:50000/bili-relay/rt_fast' };
@@ -4120,6 +4203,20 @@ test('Fast mode relays a custom-provider upstream through the bridge with priori
   assert.equal('serviceTier' in mocks[1].requests.find(r => r.method === 'thread/start').params, false, 'Standard mode must not request priority');
   assert.equal(boundCalls.length, boundBeforeStandard, 'a plain client has no route to bind');
   assert.equal(boundCalls[0].patch.serviceTier, 'priority');
+
+  // Explicit WebSocket keeps MCP and native priority but bypasses both relay lanes.
+  bridgeTools = true;
+  bridgeOrigin = 'http://127.0.0.1:18787';
+  open.bridgePreferences = () => ({ mcpBridge: true, billionContext: true, billionContextOrigin: '' });
+  open.preferences = () => ({ speedMode: 'fast', transport: 'websocket', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  const wsChunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4', tools: [{ name: 'ops_glob', description: 'glob', parameters: { type: 'object', properties: {} } }] })));
+  assert.equal(wsChunks.at(-1).reason.kind, 'stop');
+  assert.equal(openOptsSeen[2].transport, 'websocket');
+  assert.equal(openOptsSeen[2].biliRelayUrl, undefined, 'explicit WebSocket must not be rewritten through the Bili relay');
+  assert.equal(openOptsSeen[2].mcpBridgeUrl, 'http://127.0.0.1:50000/mcp/rt_fast');
+  assert.equal(createRouteCalls[1].useBili, false);
+  assert.equal(mocks[2].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
+  assert.equal(boundCalls.at(-1).patch.serviceTier, 'priority');
   await adapter.dispose();
 });
 
@@ -4159,9 +4256,10 @@ test('warm pool keys keep relayed Fast clients separate from non-relay clients',
     mocks.push(mock);
     return mock.client;
   };
+  let transport = 'sse';
   open.cacheKey = () => 'k1';
   open.bridgePreferences = () => ({ mcpBridge: false, billionContext: false, billionContextOrigin: '' });
-  open.preferences = () => ({ speedMode: speed, outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  open.preferences = () => ({ speedMode: speed, transport, outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
   open.inspectCodexHome = async () => ({
     upstream: { kind: 'provider', provider: 'sub2api', baseUrl: 'https://up.example/v1' },
     mcpServers: [],
@@ -4170,6 +4268,7 @@ test('warm pool keys keep relayed Fast clients separate from non-relay clients',
 
   const fast1 = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
   assert.equal(fast1.find(chunk => chunk.type === 'text-delta').text, 'warm answer 1');
+  assert.equal(openOptsSeen[0].transport, 'sse');
   assert.equal(createRouteCalls.length, 1);
   assert.equal(openOptsSeen[0].biliRelayUrl, 'http://127.0.0.1:50000/bili-relay/rt_warm');
 
@@ -4186,6 +4285,20 @@ test('warm pool keys keep relayed Fast clients separate from non-relay clients',
   assert.equal(mocks.length, 2, 'the relayed Fast warm client must still be reused');
   assert.equal(mocks[0].requests.filter(r => r.method === 'thread/start').length, 2);
   assert.equal(createRouteCalls.length, 1);
+
+  // Switching transport must never reuse a warm CLI spawned for the other protocol.
+  transport = 'websocket';
+  const ws = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  assert.equal(ws.find(chunk => chunk.type === 'text-delta').text, 'warm answer 4');
+  assert.equal(mocks.length, 3, 'WebSocket must not reuse the SSE warm client');
+  assert.equal(openOptsSeen[2].transport, 'websocket');
+  assert.equal(openOptsSeen[2].biliRelayUrl, undefined, 'WebSocket must bypass the Fast HTTP relay');
+  assert.equal(createRouteCalls.length, 1, 'WebSocket must not create a relay route');
+  assert.equal(mocks[2].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
+  transport = 'sse';
+  const fast3 = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  assert.equal(fast3.find(chunk => chunk.type === 'text-delta').text, 'warm answer 5');
+  assert.equal(mocks.length, 3, 'the SSE warm client must be reused after switching back');
   await adapter.dispose();
 });
 
@@ -5293,7 +5406,7 @@ test('MCP mode sends a single user message with images as plain text instead of 
   await adapter.dispose();
 });
 
-test('accumulates multi-step usage inside one output() turn and emits once at turn/completed', async () => {
+test('emits cumulative per-step usage immediately on each valid update without repeating it at turn/completed', async () => {
   const mock = mockClient({
     async onRequest(method) {
       if (method !== 'turn/start') return;
@@ -5340,22 +5453,19 @@ test('accumulates multi-step usage inside one output() turn and emits once at tu
   const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client });
   const chunks = await collect(adapter.stream(baseOptions()));
   const usageChunks = chunks.filter(c => c.type === 'usage');
-  assert.equal(usageChunks.length, 1);
-  assert.deepEqual(usageChunks[0].usage, {
-    inputTokens: 270,
-    outputTokens: 45,
-    totalTokens: 405,
-    cacheReadTokens: 90,
-    cacheWriteTokens: 0,
-    reasoningTokens: 10,
-  });
+  assert.deepEqual(usageChunks.map(c => c.usage), [
+    { inputTokens: 80, outputTokens: 10, totalTokens: 110, cacheReadTokens: 20, cacheWriteTokens: 0, reasoningTokens: 2 },
+    { inputTokens: 170, outputTokens: 25, totalTokens: 245, cacheReadTokens: 50, cacheWriteTokens: 0, reasoningTokens: 5 },
+    { inputTokens: 270, outputTokens: 45, totalTokens: 405, cacheReadTokens: 90, cacheWriteTokens: 0, reasoningTokens: 10 },
+  ]);
 });
 
-test('emits accumulated usage before throwing on error, interrupted, or empty-response turn', async () => {
+test('emits accumulated usage before throwing on error, interrupted, empty-response, or closed turn', async () => {
   const cases = [
     { method: 'error', params: { threadId: 'thr_1', turnId: 'turn_1', willRetry: false, error: { codexErrorInfo: 'serverOverloaded' } }, code: 'SERVER' },
     { method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'interrupted', items: [] } }, code: 'CODEX_TURN_INTERRUPTED' },
     { method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } }, code: 'EMPTY_RESPONSE' },
+    { code: 'STREAM_CLOSED' },
   ];
   for (const tc of cases) {
     const mock = mockClient({
@@ -5373,7 +5483,8 @@ test('emits accumulated usage before throwing on error, interrupted, or empty-re
               },
             },
           });
-          mock.emit({ method: tc.method, params: tc.params });
+          if (tc.method) mock.emit({ method: tc.method, params: tc.params });
+          else mock.closeWith(new Error('Codex subprocess exited'));
         });
         return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
       },
@@ -5765,11 +5876,11 @@ test('MCP tool-call payloads are dropped before they can exceed the 16 MB stream
   const mock = mockClient({
     async onRequest(method) {
       if (method !== 'turn/start') return;
-      // Pre-ack: turnId is not bound yet; dsh_tools items are safe to drop, and
+      // Pre-ack: turnId is not bound yet; host_tools items are safe to drop, and
       // turn/completed keeps the MCP entry only as a small routing record.
       mock.emit({
         method: 'item/completed',
-        params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'mc1', type: 'mcpToolCall', server: 'dsh_tools', tool: 'bash', status: 'completed', result: huge } },
+        params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'mc1', type: 'mcpToolCall', server: 'host_tools', tool: 'bash', status: 'completed', result: huge } },
       });
       mock.emit({
         method: 'turn/completed',
@@ -5779,7 +5890,7 @@ test('MCP tool-call payloads are dropped before they can exceed the 16 MB stream
             id: 'turn_1',
             status: 'completed',
             items: [
-              { id: 'mc1', type: 'mcpToolCall', server: 'dsh_tools', status: 'completed', result: huge, arguments: { cmd: 'x' } },
+              { id: 'mc1', type: 'mcpToolCall', server: 'host_tools', status: 'completed', result: huge, arguments: { cmd: 'x' } },
               { id: 'm1', type: 'agentMessage', text: 'done', phase: 'final_answer' },
             ],
           },
@@ -5949,8 +6060,9 @@ test('cache-write usage normalizes last/total snapshots, rejects overflow, and i
     { total: breakdown(10, 2, 5, 4) },
     { total: breakdown(20, 4, 8, 8, 2) },
   ]), [
+    expected,
     { inputTokens: 8, outputTokens: 8, totalTokens: 28, cacheReadTokens: 4, cacheWriteTokens: 8, reasoningTokens: 2 },
-  ], 'a larger cumulative snapshot without last publishes only its delta buckets, once');
+  ], 'a larger cumulative snapshot without last publishes the step delta, then the cumulative step usage');
   assert.deepEqual(await run([
     { total: breakdown(10, 2, 5, 4) },
     { total: breakdown(20, 9, 12, 8) },
@@ -6037,7 +6149,7 @@ test('thread/inject_items unsupported falls back to legacy replay on one fresh t
   assert.equal(deletes[0].params.threadId, 'thr_1');
   // Legacy fallback keeps the old JSON-transcript turn shape (documented compatibility path)
   // instead of the structured items, and never leaves developer-use transcript injection behind.
-  assert.doesNotMatch(starts[1].params.developerInstructions, /Earlier DSH conversation transcript \(JSON\):/);
+  assert.doesNotMatch(starts[1].params.developerInstructions, /Earlier conversation transcript \(JSON\):/);
   const turn = mock.requests.find(r => r.method === 'turn/start').params;
   const transcript = JSON.parse(turn.input[0].text);
   assert.equal(transcript.length, 3);
@@ -6127,6 +6239,7 @@ test('fresh replay validates only the current tail and never reads historical im
   });
   const old = 'h'.repeat(1_000_000);
   await collect(adapter.stream(baseOptions({
+    tools: [toolSchema('read_file')],
     messages: [
       { role: 'user', content: [{ type: 'text', text: `old ${old}` }, { type: 'image', attachment: { attachmentId: 'gone', name: 'old.png' } }] },
       { role: 'assistant', content: [{ type: 'text', text: 'fine' }] },
@@ -6140,9 +6253,13 @@ test('fresh replay validates only the current tail and never reads historical im
   const joined = JSON.stringify(injected);
   // Direct CLI (no relay): the 1M-char historical turn must be elided by the replay budget, and the
   // unreadable image must degrade to its placeholder instead of ever being opened.
-  assert.ok(joined.includes('characters elided by the DSH replay budget'));
+  assert.ok(joined.includes('characters elided by the replay budget'));
   assert.ok(joined.includes('[Image #1: old.png]'));
   assert.equal(mock.requests.find(r => r.method === 'turn/start').params.input[0].text, 'current request');
+  const { developerInstructions } = mock.requests.find(r => r.method === 'thread/start').params;
+  assert.match(developerInstructions, /Answer the current conversation\. Use the registered tools whenever needed \(they run on the host/);
+  assert.match(developerInstructions, /Earlier turns arrive as native Responses items/);
+  assert.doesNotMatch(developerInstructions, /DSH/);
 });
 
 test('thread/inject_items splits by escaped wire bytes and a failed batch never starts the turn', async () => {
@@ -6231,7 +6348,7 @@ test('bili preference without an actual relay route still bounds the replay', as
   const injected = mock.requests.find(r => r.method === 'thread/inject_items').params.items;
   const joined = JSON.stringify(injected);
   assert.equal(joined.includes(`first ${big}`), false);
-  assert.ok(joined.includes('characters elided by the DSH replay budget') || joined.includes('Earlier DSH conversation history was condensed locally'));
+  assert.ok(joined.includes('characters elided by the replay budget') || joined.includes('Earlier conversation history was condensed locally'));
 });
 
 test('an MCP-only bridge with a bili preference but no upstream keeps host tools and bounded replay', async () => {
@@ -6271,7 +6388,10 @@ test('an MCP-only bridge with a bili preference but no upstream keeps host tools
   const injected = mock.requests.find(r => r.method === 'thread/inject_items').params.items;
   const joined = JSON.stringify(injected);
   assert.equal(joined.includes(`first ${big}`), false, 'without a physical relay the local bound stays in force');
-  assert.ok(joined.includes('characters elided by the DSH replay budget') || joined.includes('Earlier DSH conversation history was condensed locally'));
+  assert.ok(joined.includes('characters elided by the replay budget') || joined.includes('Earlier conversation history was condensed locally'));
+  const { developerInstructions } = mock.requests.find(r => r.method === 'thread/start').params;
+  assert.match(developerInstructions, /registered tools provided by the host_tools MCP server/);
+  assert.doesNotMatch(developerInstructions, /DSH/);
 });
 
 test('trailing tool-result images bind to their own source message and keep localImage placeholders', async () => {
@@ -6496,7 +6616,7 @@ test('long tool text plus an image is still trimmed by the replay budget before 
   assert.equal(Array.isArray(output.output), true);
   // The image backfill must reuse the retained replay text, never the raw 1M-char message: the
   // budget elision stays in force while the real image still travels next to it.
-  assert.ok(output.output[0].text.includes('characters elided by the DSH replay budget'));
+  assert.ok(output.output[0].text.includes('characters elided by the replay budget'));
   assert.ok(output.output[0].text.length < huge.length);
   assert.equal(output.output[1].type, 'input_image');
 });
@@ -6549,7 +6669,7 @@ test('a preserved relay turn over the 30 MiB body wall degrades to the bounded r
   // The preserved history (~24 MB of CJK wire text) plus the latest turn's images (~14 MB of base64)
   // would exceed the 30 MiB relay body wall, so the whole plan must fall back to the bounded replay
   // instead of sending a body the relay will refuse.
-  assert.ok(joined.includes('characters elided by the DSH replay budget'));
+  assert.ok(joined.includes('characters elided by the replay budget'));
   assert.ok(joined.length < 200_000, 'history must be locally bounded rather than preserved in full');
   assert.equal(joined.includes(big), false);
   const turn = mock.requests.find(r => r.method === 'turn/start').params;

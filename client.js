@@ -43,19 +43,28 @@ window.__ModuleLoader__.load({
         imageDetailOriginal: 'Original',
         imageDetailHint: 'Controls vision detail level for image attachments.',
         mcpBridgeLabel: 'Reverse MCP bridge',
-        mcpBridgeHint: 'Host the whole tool loop through a local loopback Streamable HTTP MCP bridge. Disable to fall back to dynamicTools.',
+        mcpBridgeHint: 'Host the whole tool loop through a local loopback Streamable HTTP MCP bridge. When enabled, Token Monitor settles per whole turn (including tool waits). Disable it to use dynamicTools and settle per DSH step; late usage receipts may fold into the next step, so tok/s can read high and is not step-by-step real time.',
         billionContextLabel: 'billion-context relay',
         billionContextHint: 'Relay Codex CLI model requests through the local billion-context proxy. Falls back to a direct connection when it is not running.',
         billionContextOriginLabel: 'billion-context proxy address',
         billionContextOriginPlaceholder: 'http://127.0.0.1:18787',
         billionContextOriginHint: 'Optional loopback http(s) origin only (127.0.0.1, localhost or [::1]); leave blank to auto-discover.',
         invalidBillionContextOrigin: 'Proxy address must be a loopback http:// or https:// origin (127.0.0.1, localhost or [::1]); leave blank to auto-discover.',
+        transportLabel: 'Transport protocol',
+        transportAuto: 'Auto',
+        transportSse: 'SSE',
+        transportWebsocket: 'WebSocket',
+        transportHint: 'Auto follows the CLI and existing relay policy. Explicit WebSocket connects directly and does not fall back to SSE on failure; it bypasses billion-context and Fast HTTP rewriting while still requesting native Fast.',
+        followUpModeLabel: 'Follow-up handling',
+        followUpQueue: 'Queue',
+        followUpSteer: 'Steer',
+        followUpModeHint: 'Queue waits for the next turn. Steer injects during the current turn when available and is retained if it fails.',
         toggleOn: 'Enabled',
         toggleOff: 'Disabled',
         idleTimeoutLabel: 'Idle timeout (seconds)',
         idleTimeoutHint: 'Whole number between 30 and 3600 seconds (default: 600).',
         toolUsageWaitLabel: 'Usage wait per tool step (ms)',
-        toolUsageWaitHint: 'Whole number between 300 and 1500 milliseconds (default: 1500). Codex can report a step\'s usage after the tool call returns; waiting longer attributes more steps correctly, but the worst case delays a tool call by that long.',
+        toolUsageWaitHint: 'Whole number between 300 and 1500 milliseconds (default: 1500). Applies only when the reverse MCP bridge is disabled (dynamicTools); waiting longer cannot guarantee the usage receipt arrives earlier, and the worst case delays a tool call by that long.',
         invalidCodexHome: 'CODEX_HOME must be an absolute path (for example /Users/yourname/.codex or C:\\Users\\yourname\\.codex) and must not start with ~.',
         invalidExecutable: 'Executable must be a command name or an absolute path (no ~).',
         invalidIdleTimeout: 'Idle timeout must be a whole number between 30 and 3600 seconds.',
@@ -105,19 +114,28 @@ window.__ModuleLoader__.load({
         imageDetailOriginal: '原图',
         imageDetailHint: '控制发送图片附件时的视觉解析细节度。',
         mcpBridgeLabel: '反向 MCP 桥接',
-        mcpBridgeHint: '通过本机回环 Streamable HTTP MCP 桥将整个工具循环留在 Codex 单轮内完成；关闭则回退到 dynamicTools。',
+        mcpBridgeHint: '通过本机回环 Streamable HTTP MCP 桥将整个工具循环留在 Codex 单轮内完成。开启时 Token Monitor 按整轮结算（含工具等待）；关闭后使用 dynamicTools，按 DSH 步骤结算，但用量回执可能晚到并入后一步，tok/s 可能偏高，并非逐步实时。',
         billionContextLabel: 'billion-context 中继',
         billionContextHint: '将 Codex CLI 模型请求中继到本机 billion-context 代理；未运行时自动降级直连。',
         billionContextOriginLabel: 'billion-context 代理地址',
         billionContextOriginPlaceholder: 'http://127.0.0.1:18787',
         billionContextOriginHint: '可选：仅接受本机回环 http(s) 地址（127.0.0.1、localhost 或 [::1]），留空自动发现。',
         invalidBillionContextOrigin: '代理地址必须是本机回环 http:// 或 https:// 源（仅 127.0.0.1、localhost 或 [::1]），留空可自动发现。',
+        transportLabel: '传输协议',
+        transportAuto: '自动',
+        transportSse: 'SSE',
+        transportWebsocket: 'WebSocket',
+        transportHint: '自动遵循 CLI 和现有中继策略；显式 WebSocket 直接连接，失败时不回退 SSE，绕过 billion-context 与 Fast HTTP 补写，仍请求原生 Fast。',
+        followUpModeLabel: '后续消息处理',
+        followUpQueue: '排队',
+        followUpSteer: '引导插话',
+        followUpModeHint: '排队等待下一轮；引导在当前轮可用时注入，失败时保留。',
         toggleOn: '开启',
         toggleOff: '关闭',
         idleTimeoutLabel: '空闲超时（秒）',
         idleTimeoutHint: '30 到 3600 之间的整数秒数（默认：600）。',
         toolUsageWaitLabel: '工具步骤用量等待（毫秒）',
-        toolUsageWaitHint: '300 到 1500 之间的整数毫秒（默认：1500）。Codex 的用量通知可能晚于工具调用返回；等待越久步骤归属越准，但最坏情况下工具调用会延迟该时长。',
+        toolUsageWaitHint: '300 到 1500 之间的整数毫秒（默认：1500）。仅在关闭反向 MCP 桥接（使用 dynamicTools）后生效；Codex 的用量通知可能晚于工具调用返回，延长等待不能保证回执提前到达，最坏情况下工具调用会延迟该时长。',
         invalidCodexHome: 'CODEX_HOME 必须是绝对路径（例如 /Users/yourname/.codex 或 C:\\Users\\yourname\\.codex），且不能以 ~ 开头。',
         invalidExecutable: '可执行文件请填命令名或绝对路径（不支持 ~）。',
         invalidIdleTimeout: '空闲超时必须是 30 到 3600 之间的整数（秒）。',
@@ -191,6 +209,15 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       ['high', 'imageDetailHigh'],
       ['original', 'imageDetailOriginal'],
     ];
+    const TRANSPORT_OPTIONS = [
+      ['auto', 'transportAuto'],
+      ['sse', 'transportSse'],
+      ['websocket', 'transportWebsocket'],
+    ];
+    const FOLLOW_UP_OPTIONS = [
+      ['queue', 'followUpQueue'],
+      ['steer', 'followUpSteer'],
+    ];
     const TOGGLE_OPTIONS = [
       ['on', 'toggleOn'],
       ['off', 'toggleOff'],
@@ -220,6 +247,14 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
 
     function imageDetailValue(value) {
       return choiceValue(value, IMAGE_DETAIL_OPTIONS, 'auto');
+    }
+
+    function transportValue(value) {
+      return choiceValue(value, TRANSPORT_OPTIONS, 'sse');
+    }
+
+    function followUpValue(value) {
+      return choiceValue(value, FOLLOW_UP_OPTIONS, 'queue');
     }
 
     function idleTimeoutValue(value) {
@@ -287,6 +322,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       const [outputVerbosity, setOutputVerbosity] = React.useState(() => verbosityValue(snap.value?.outputVerbosity));
       const [reasoningSummary, setReasoningSummary] = React.useState(() => reasoningSummaryValue(snap.value?.reasoningSummary));
       const [imageDetail, setImageDetail] = React.useState(() => imageDetailValue(snap.value?.imageDetail));
+      const [transport, setTransport] = React.useState(() => transportValue(snap.value?.transport));
+      const [followUpMode, setFollowUpMode] = React.useState(() => followUpValue(snap.value?.followUpMode));
       const [idleTimeoutSec, setIdleTimeoutSec] = React.useState(() => String(idleTimeoutValue(snap.value?.idleTimeoutSec)));
       const [toolUsageWaitMs, setToolUsageWaitMs] = React.useState(() => String(toolUsageWaitValue(snap.value?.toolUsageWaitMs)));
       const [mcpBridge, setMcpBridge] = React.useState(() => snap.value?.mcpBridge !== false);
@@ -304,6 +341,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         outputVerbosity,
         reasoningSummary,
         imageDetail,
+        transport,
+        followUpMode,
         idleTimeoutSec,
         toolUsageWaitMs,
         mcpBridge,
@@ -336,6 +375,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       const savedOutputVerbosity = isReady ? verbosityValue(snap.value?.outputVerbosity) : 'default';
       const savedReasoningSummary = isReady ? reasoningSummaryValue(snap.value?.reasoningSummary) : 'auto';
       const savedImageDetail = isReady ? imageDetailValue(snap.value?.imageDetail) : 'auto';
+      const savedTransport = isReady ? transportValue(snap.value?.transport) : 'sse';
+      const savedFollowUpMode = isReady ? followUpValue(snap.value?.followUpMode) : 'queue';
       const savedIdleTimeoutSec = isReady ? idleTimeoutValue(snap.value?.idleTimeoutSec) : DEFAULT_IDLE_TIMEOUT;
       const savedToolUsageWaitMs = isReady ? toolUsageWaitValue(snap.value?.toolUsageWaitMs) : DEFAULT_TOOL_USAGE_WAIT;
       const savedMcpBridge = isReady ? snap.value?.mcpBridge !== false : true;
@@ -354,6 +395,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         && outputVerbosity === savedOutputVerbosity
         && reasoningSummary === savedReasoningSummary
         && imageDetail === savedImageDetail
+        && transport === savedTransport
+        && followUpMode === savedFollowUpMode
         && parsedIdleTimeout !== null
         && parsedIdleTimeout === savedIdleTimeoutSec
         && parsedToolUsageWait !== null
@@ -368,6 +411,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         || outputVerbosity !== baselineRef.current.outputVerbosity
         || reasoningSummary !== baselineRef.current.reasoningSummary
         || imageDetail !== baselineRef.current.imageDetail
+        || transport !== baselineRef.current.transport
+        || followUpMode !== baselineRef.current.followUpMode
         || idleTimeoutSec !== baselineRef.current.idleTimeoutSec
         || toolUsageWaitMs !== baselineRef.current.toolUsageWaitMs
         || mcpBridge !== baselineRef.current.mcpBridge
@@ -384,6 +429,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
           outputVerbosity: savedOutputVerbosity,
           reasoningSummary: savedReasoningSummary,
           imageDetail: savedImageDetail,
+          transport: savedTransport,
+          followUpMode: savedFollowUpMode,
           idleTimeoutSec: String(savedIdleTimeoutSec),
           toolUsageWaitMs: String(savedToolUsageWaitMs),
           mcpBridge: savedMcpBridge,
@@ -396,6 +443,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         setOutputVerbosity(savedOutputVerbosity);
         setReasoningSummary(savedReasoningSummary);
         setImageDetail(savedImageDetail);
+        setTransport(savedTransport);
+        setFollowUpMode(savedFollowUpMode);
         setIdleTimeoutSec(String(savedIdleTimeoutSec));
         setToolUsageWaitMs(String(savedToolUsageWaitMs));
         setMcpBridge(savedMcpBridge);
@@ -411,6 +460,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         savedOutputVerbosity,
         savedReasoningSummary,
         savedImageDetail,
+        savedTransport,
+        savedFollowUpMode,
         savedIdleTimeoutSec,
         savedToolUsageWaitMs,
         savedMcpBridge,
@@ -430,6 +481,10 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         && savedReasoningSummary === 'auto'
         && imageDetail === 'auto'
         && savedImageDetail === 'auto'
+        && transport === 'sse'
+        && savedTransport === 'sse'
+        && followUpMode === 'queue'
+        && savedFollowUpMode === 'queue'
         && nextIdleTimeoutStr === String(DEFAULT_IDLE_TIMEOUT)
         && savedIdleTimeoutSec === DEFAULT_IDLE_TIMEOUT
         && nextToolUsageWaitStr === String(DEFAULT_TOOL_USAGE_WAIT)
@@ -460,6 +515,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             setOutputVerbosity(nextValues.outputVerbosity);
             setReasoningSummary(nextValues.reasoningSummary);
             setImageDetail(nextValues.imageDetail);
+            setTransport(nextValues.transport);
+            setFollowUpMode(nextValues.followUpMode);
             setIdleTimeoutSec(nextValues.idleTimeoutSec);
             setToolUsageWaitMs(nextValues.toolUsageWaitMs);
             setMcpBridge(nextValues.mcpBridge);
@@ -511,6 +568,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             { op: 'set', path: ['outputVerbosity'], value: outputVerbosity },
             { op: 'set', path: ['reasoningSummary'], value: reasoningSummary },
             { op: 'set', path: ['imageDetail'], value: imageDetail },
+            { op: 'set', path: ['transport'], value: transport },
+            { op: 'set', path: ['followUpMode'], value: followUpMode },
             { op: 'set', path: ['idleTimeoutSec'], value: parsedIdleTimeout },
             { op: 'set', path: ['toolUsageWaitMs'], value: parsedToolUsageWait },
             { op: 'set', path: ['mcpBridge'], value: mcpBridge },
@@ -524,6 +583,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             outputVerbosity,
             reasoningSummary,
             imageDetail,
+            transport,
+            followUpMode,
             idleTimeoutSec: String(parsedIdleTimeout),
             toolUsageWaitMs: String(parsedToolUsageWait),
             mcpBridge,
@@ -544,6 +605,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             { op: 'unset', path: ['outputVerbosity'] },
             { op: 'unset', path: ['reasoningSummary'] },
             { op: 'unset', path: ['imageDetail'] },
+            { op: 'unset', path: ['transport'] },
+            { op: 'unset', path: ['followUpMode'] },
             { op: 'unset', path: ['idleTimeoutSec'] },
             { op: 'unset', path: ['toolUsageWaitMs'] },
             { op: 'unset', path: ['mcpBridge'] },
@@ -557,6 +620,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
             outputVerbosity: 'default',
             reasoningSummary: 'auto',
             imageDetail: 'auto',
+            transport: 'sse',
+            followUpMode: 'queue',
             idleTimeoutSec: String(DEFAULT_IDLE_TIMEOUT),
             toolUsageWaitMs: String(DEFAULT_TOOL_USAGE_WAIT),
             mcpBridge: true,
@@ -630,6 +695,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         renderChoiceField('outputVerbosityLabel', outputVerbosity, VERBOSITY_OPTIONS, setOutputVerbosity, 'outputVerbosityHint'),
         renderChoiceField('reasoningSummaryLabel', reasoningSummary, REASONING_SUMMARY_OPTIONS, setReasoningSummary, 'reasoningSummaryHint'),
         renderChoiceField('imageDetailLabel', imageDetail, IMAGE_DETAIL_OPTIONS, setImageDetail, 'imageDetailHint'),
+        renderChoiceField('transportLabel', transport, TRANSPORT_OPTIONS, setTransport, 'transportHint'),
+        renderChoiceField('followUpModeLabel', followUpMode, FOLLOW_UP_OPTIONS, setFollowUpMode, 'followUpModeHint'),
         renderChoiceField('mcpBridgeLabel', mcpBridge ? 'on' : 'off', TOGGLE_OPTIONS, next => setMcpBridge(next === 'on'), 'mcpBridgeHint'),
         renderChoiceField('billionContextLabel', billionContext ? 'on' : 'off', TOGGLE_OPTIONS, next => setBillionContext(next === 'on'), 'billionContextHint'),
         h('div', { className: 'field' },

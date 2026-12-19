@@ -29,6 +29,11 @@ const [{ LlmAdapter }, { Config, apply, inject, name }] = await Promise.all([
   import('../index.js'),
 ]);
 
+function modelProviderFromArgv(argv) {
+  const raw = argv.find(arg => typeof arg === 'string' && arg.startsWith('model_provider='))?.slice('model_provider='.length);
+  return raw ? raw.replace(/^["']|["']$/g, '') : 'openai';
+}
+
 function mockSubprocess(handler) {
   let spawns = 0;
   let terminates = 0;
@@ -62,6 +67,7 @@ function mockSubprocess(handler) {
         return handle;
       }
       let buf = '';
+      const modelProvider = modelProviderFromArgv(spec.argv);
       stdin.on('data', chunk => {
         buf += chunk;
         let idx;
@@ -69,7 +75,7 @@ function mockSubprocess(handler) {
           const msg = JSON.parse(buf.slice(0, idx));
           buf = buf.slice(idx + 1);
           if (msg.method === 'initialize') stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
-          else if (msg.method === 'config/read') stdout.write(JSON.stringify({ id: msg.id, result: { config: { model_provider: 'openai', web_search: 'disabled' } } }) + '\n');
+          else if (msg.method === 'config/read') stdout.write(JSON.stringify({ id: msg.id, result: { config: { model_provider: modelProvider, web_search: 'disabled' } } }) + '\n');
           else handler?.(msg, stdout, spec);
         }
       });
@@ -78,7 +84,7 @@ function mockSubprocess(handler) {
   };
 }
 
-function mockCtx(subprocess, { failCommandRegister = false, attachments, tools, agents } = {}) {
+function mockCtx(subprocess, { failCommandRegister = false, attachments, tools, agents, subagents } = {}) {
   const effects = [];
   const adapters = [];
   const commands = [];
@@ -91,6 +97,7 @@ function mockCtx(subprocess, { failCommandRegister = false, attachments, tools, 
     get(service) {
       if (service === 'tools') return tools;
       if (service === 'agents') return agents;
+      if (service === 'subagents') return subagents;
       return service === 'attachments' ? attachments : undefined;
     },
     emit(event, ...args) { emitted.push([event, ...args]); },
@@ -261,6 +268,8 @@ test('plugin exports metadata and validates volatile Config schema', () => {
   assert.equal(def.outputVerbosity.get(), 'default');
   assert.equal(def.reasoningSummary.get(), 'auto');
   assert.equal(def.imageDetail.get(), 'auto');
+  assert.equal(def.transport.get(), 'sse');
+  assert.equal(def.followUpMode.get(), 'queue');
   assert.equal(def.idleTimeoutSec.get(), 600);
   assert.equal(def.toolUsageWaitMs.get(), 1500);
 
@@ -271,6 +280,8 @@ test('plugin exports metadata and validates volatile Config schema', () => {
     outputVerbosity: 'high',
     reasoningSummary: 'detailed',
     imageDetail: 'original',
+    transport: 'websocket',
+    followUpMode: 'steer',
     idleTimeoutSec: 120,
     toolUsageWaitMs: 900,
   });
@@ -280,6 +291,8 @@ test('plugin exports metadata and validates volatile Config schema', () => {
   assert.equal(filled.outputVerbosity.get(), 'high');
   assert.equal(filled.reasoningSummary.get(), 'detailed');
   assert.equal(filled.imageDetail.get(), 'original');
+  assert.equal(filled.transport.get(), 'websocket');
+  assert.equal(filled.followUpMode.get(), 'steer');
   assert.equal(filled.idleTimeoutSec.get(), 120);
   assert.equal(filled.toolUsageWaitMs.get(), 900);
 
@@ -291,6 +304,11 @@ test('plugin exports metadata and validates volatile Config schema', () => {
   assert.throws(() => Config({ outputVerbosity: 'verbose' }));
   assert.throws(() => Config({ reasoningSummary: 'full' }));
   assert.throws(() => Config({ imageDetail: 'ultra' }));
+  for (const transport of ['auto', 'sse', 'websocket']) assert.equal(Config({ transport }).transport.get(), transport);
+  for (const followUpMode of ['queue', 'steer']) assert.equal(Config({ followUpMode }).followUpMode.get(), followUpMode);
+  assert.throws(() => Config({ transport: 'ws' }));
+  assert.throws(() => Config({ transport: 'http' }));
+  assert.throws(() => Config({ followUpMode: 'interrupt' }));
   assert.throws(() => Config({ idleTimeoutSec: 10 }));
   assert.throws(() => Config({ idleTimeoutSec: 4000 }));
   assert.throws(() => Config({ idleTimeoutSec: 60.5 }));
@@ -380,7 +398,7 @@ test('apply wires ctx.get("attachments") to adapter stream without adding attach
   try {
     let seenRequestTarget;
     let seenTurnInput;
-    const sub = mockSubprocess((msg, stdout) => {
+    const sub = mockSubprocess((msg, stdout, spec) => {
       if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'apiKey' } } }) + '\n');
       if (msg.method === 'model/list') {
         stdout.write(JSON.stringify({
@@ -391,7 +409,7 @@ test('apply wires ctx.get("attachments") to adapter stream without adding attach
       if (msg.method === 'thread/start') {
         stdout.write(JSON.stringify({
           id: msg.id,
-          result: { thread: { id: 'thr_att', ephemeral: true }, model: msg.params.model, modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } },
+          result: { thread: { id: 'thr_att', ephemeral: true }, model: msg.params.model, modelProvider: modelProviderFromArgv(spec.argv), approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } },
         }) + '\n');
       }
       if (msg.method === 'turn/start') {
@@ -444,7 +462,7 @@ test('apply integrates Track A experimentalApi persistent tool-call loop and clo
         seenDynamicTools = msg.params.dynamicTools;
         stdout.write(JSON.stringify({
           id: msg.id,
-          result: { thread: { id: 'thr_t', ephemeral: msg.params.ephemeral !== false }, model: msg.params.model, modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } },
+          result: { thread: { id: 'thr_t', ephemeral: msg.params.ephemeral !== false }, model: msg.params.model, modelProvider: modelProviderFromArgv(spec.argv), approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } },
         }) + '\n');
       } else if (msg.method === 'thread/delete') {
         stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
@@ -505,6 +523,65 @@ test('apply integrates Track A experimentalApi persistent tool-call loop and clo
   }
 });
 
+test('apply reports the current agent accumulated native usage and speed without double counting', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-codex-meter-'));
+  try {
+    const agent = { id: 'agent_meter', session: { id: 'sess_meter' } };
+    const other = { id: 'agent_meter_other', session: { id: 'sess_meter_other' } };
+    const updates = [
+      { last: { inputTokens: 100, cachedInputTokens: 20, cacheWriteInputTokens: 0, outputTokens: 40, reasoningOutputTokens: 0, totalTokens: 140 }, total: { inputTokens: 100, cachedInputTokens: 20, cacheWriteInputTokens: 0, outputTokens: 40, reasoningOutputTokens: 0, totalTokens: 140 } },
+      { last: { inputTokens: 60, cachedInputTokens: 10, cacheWriteInputTokens: 0, outputTokens: 20, reasoningOutputTokens: 0, totalTokens: 80 }, total: { inputTokens: 160, cachedInputTokens: 30, cacheWriteInputTokens: 0, outputTokens: 60, reasoningOutputTokens: 0, totalTokens: 220 } },
+    ];
+    const sub = mockSubprocess((msg, stdout, spec) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'apiKey' } } }) + '\n');
+      else if (msg.method === 'model/list') stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ model: 'gpt-5-codex', inputModalities: ['text'] }], nextCursor: null } }) + '\n');
+      else if (msg.method === 'thread/start') stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: 'thr_meter', ephemeral: true }, model: msg.params.model, modelProvider: modelProviderFromArgv(spec.argv), approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } } }) + '\n');
+      else if (msg.method === 'turn/start') {
+        stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn_meter', status: 'inProgress', items: [] } } }) + '\n');
+        queueMicrotask(() => {
+          for (const tokenUsage of updates) stdout.write(JSON.stringify({ method: 'thread/tokenUsage/updated', params: { threadId: 'thr_meter', turnId: 'turn_meter', tokenUsage } }) + '\n');
+          stdout.write(JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId: 'thr_meter', turnId: 'turn_meter', itemId: 'msg_meter', delta: 'done' } }) + '\n');
+          stdout.write(JSON.stringify({ method: 'turn/completed', params: { threadId: 'thr_meter', turn: { id: 'turn_meter', status: 'completed', items: [] } } }) + '\n');
+        });
+      }
+    });
+    const env = mockCtx(sub, { agents: { get: sid => (sid === agent.session.id ? agent : undefined) } });
+    apply(env.ctx, { executable: '/bin/codex', codexHome: home });
+    env.adapters[0].adapter.refreshCatalog = async () => {};
+    const messages = [{ role: 'user', content: [{ type: 'text', text: 'measure me' }] }];
+    const runStep = async (turn, signal) => {
+      const admitted = await env.listeners.get('agent/pre-step')({ agent, modelSelection: { provider: 'codex-cli-native' }, turn, signal }, () => ({ kind: 'enter', messages }));
+      assert.deepEqual(admitted, { kind: 'enter', messages });
+      const chunks = [];
+      for await (const chunk of env.adapters[0].adapter.stream({ provider: 'codex-cli-native', model: 'gpt-5-codex', sessionId: agent.session.id, signal, messages })) chunks.push(chunk);
+      assert.deepEqual(chunks.filter(chunk => chunk.type === 'usage').map(chunk => [chunk.usage.totalTokens, chunk.usage.outputTokens]), [[140, 40], [220, 60]]);
+    };
+    const assertMeter = async (signal, total, output) => {
+      const res = await env.commands[0].handler({ agent, signal });
+      assert.equal(res.kind, 'success');
+      const meter = new RegExp(`最近原生轮次实测：合计 ${total} token · 输出 ${output} token · 均速 (\\d+\\.\\d) tok\\/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率）`).exec(res.text);
+      assert.ok(meter && Number(meter[1]) > 0, res.text);
+    };
+    const firstSignal = new AbortController().signal;
+    await runStep(1, firstSignal);
+    await assertMeter(firstSignal, 220, 60);
+    // A second step in the same turn re-reports 140→220 on a fresh thread: add it to the 220 already measured.
+    const secondSignal = new AbortController().signal;
+    await runStep(1, secondSignal);
+    await assertMeter(secondSignal, 440, 120);
+    const nextTurnSignal = new AbortController().signal;
+    await runStep(2, nextTurnSignal);
+    await assertMeter(nextTurnSignal, 220, 60);
+    const otherRes = await env.commands[0].handler({ agent: other, signal: nextTurnSignal });
+    assert.equal(otherRes.kind, 'success');
+    assert.doesNotMatch(otherRes.text, /最近原生轮次实测/);
+    await env.adapters[0].adapter.dispose?.();
+    env.dispose();
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test('apply gates MCP tools/call by the assembled toolSet and runs the initiator context end to end', async () => {
   const home = await mkdtemp(join(tmpdir(), 'dsh-codex-mcp-'));
   const ac = new AbortController();
@@ -542,10 +619,10 @@ test('apply gates MCP tools/call by the assembled toolSet and runs the initiator
       } else if (msg.method === 'thread/start') {
         stdout.write(JSON.stringify({
           id: msg.id,
-          result: { thread: { id: 'thr_mcp', ephemeral: msg.params.ephemeral !== false }, model: msg.params.model, modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } },
+          result: { thread: { id: 'thr_mcp', ephemeral: msg.params.ephemeral !== false }, model: msg.params.model, modelProvider: modelProviderFromArgv(spec.argv), approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } },
         }) + '\n');
       } else if (msg.method === 'turn/start') {
-        const prefix = 'mcp_servers.dsh_tools.url=';
+        const prefix = 'mcp_servers.host_tools.url=';
         const arg = spec.argv.find(a => a.startsWith(prefix));
         if (arg) mcpUrl = JSON.parse(arg.slice(prefix.length));
         stdoutRef = stdout;
@@ -663,11 +740,43 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
     assert.doesNotMatch(resOk.text, /输出详略/);
     assert.match(resOk.text, /推理摘要：concise/);
     assert.match(resOk.text, /图片细节：high/);
+    assert.match(resOk.text, /传输协议：SSE/);
+    assert.match(resOk.text, /后续消息处理：排队/);
+    assert.match(resOk.text, /配置偏好，非已运行连接的实际结果/);
+    assert.match(resOk.text, /反向 MCP 桥接：/);
+    assert.match(resOk.text, /billion-context 中继：已启用/);
     assert.match(resOk.text, /空闲超时：300 秒/);
     assert.match(resOk.text, /CLI 路径：\/bin\/codex/);
     assert.equal(subOk.terminates, 1);
     assert.deepEqual(envOk.emitted, [['llm/models-updated', 'codex-cli-native']]);
     envOk.dispose();
+
+    // Explicit WebSocket + steer: report bypass while retaining reverse MCP; auto stays on relay.
+    const subWs = mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'chatgpt', planType: 'plus' } } }) + '\n');
+      if (msg.method === 'account/rateLimits/read') stdout.write(JSON.stringify({ id: msg.id, result: { rateLimits: {} } }) + '\n');
+    });
+    const envWs = mockCtx(subWs);
+    apply(envWs.ctx, { executable: '/bin/codex', codexHome: home, transport: 'websocket', followUpMode: 'steer' });
+    envWs.adapters[0].adapter.refreshCatalog = async () => {};
+    const resWs = await envWs.commands[0].handler({ signal: new AbortController().signal });
+    assert.equal(resWs.kind, 'success');
+    assert.match(resWs.text, /传输协议：WebSocket 直连，绕过 billion-context 与 Fast HTTP 补写/);
+    assert.match(resWs.text, /仍保留原生 Fast \/ priority serviceTier/);
+    assert.match(resWs.text, /后续消息处理：引导插话/);
+    assert.match(resWs.text, /反向 MCP 桥接：/);
+    assert.match(resWs.text, /billion-context 中继：已绕过/);
+    assert.doesNotMatch(resWs.text, /billion-context 中继：已中继|billion-context 中继：已启用/);
+    envWs.dispose();
+    const envAuto = mockCtx(mockSubprocess((msg, stdout) => {
+      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'apiKey' } } }) + '\n');
+    }));
+    apply(envAuto.ctx, { executable: '/bin/codex', codexHome: home, transport: 'auto' });
+    envAuto.adapters[0].adapter.refreshCatalog = async () => {};
+    const resAuto = await envAuto.commands[0].handler({ signal: new AbortController().signal });
+    assert.match(resAuto.text, /传输协议：自动/);
+    assert.match(resAuto.text, /billion-context 中继：已启用/);
+    envAuto.dispose();
 
     // 2. ChatGPT when rateLimits has no valid windows or fails gracefully
     const subEmptyQuota = mockSubprocess((msg, stdout) => {
@@ -901,6 +1010,7 @@ test('apply subscribes to system-prompt/assemble without leaking gated tools and
 
   apply(ctx, { executable: '/bin/codex', codexHome: '/tmp' });
   assert.ok(listeners.has('system-prompt/assemble'));
+  assert.ok(listeners.has('agent/pre-step'));
   assert.ok(listeners.has('tools/change'));
 
   let nextCalled = 0;
@@ -932,6 +1042,7 @@ test('apply subscribes to system-prompt/assemble without leaking gated tools and
   while (cleanups.length) await cleanups.pop()();
   assert.ok(disposedEvents.includes('tools/change'));
   assert.ok(disposedEvents.includes('system-prompt/assemble'));
+  assert.ok(disposedEvents.includes('agent/pre-step'));
 
   // Rollback when commands.register throws also disposes tools/change and system-prompt/assemble.
   disposedEvents = [];
@@ -939,4 +1050,103 @@ test('apply subscribes to system-prompt/assemble without leaking gated tools and
   assert.throws(() => apply(ctx, { executable: '/bin/codex', codexHome: '/tmp' }), /cmd fail/);
   assert.ok(disposedEvents.includes('tools/change'));
   assert.ok(disposedEvents.includes('system-prompt/assemble'));
+  assert.ok(disposedEvents.includes('agent/pre-step'));
+});
+
+test('system-prompt/assemble neutralizes only the exact identity section on the Codex route', async () => {
+  const env = mockCtx(mockSubprocess());
+  apply(env.ctx, { executable: '/bin/codex', codexHome: '/tmp/codex' });
+  const assemble = env.listeners.get('system-prompt/assemble');
+  const identity = 'You are an AI agent powered by DeepSeek Harness.';
+  const nextResult = {
+    tools: ['read_file'],
+    variables: { mode: 'keep' },
+    sections: [
+      { name: 'harness:intro', text: 'Intro' },
+      { name: 'harness:identity', text: identity },
+      { name: 'harness:other', text: identity },
+      { name: 'harness:identity', text: `${identity} Extra` },
+      { name: 'harness:identity', text: 'Custom identity.' },
+    ],
+  };
+  const snapshot = structuredClone(nextResult), context = { modelSelection: { provider: 'codex-cli-native' } };
+  const decoy = { sections: [{ name: 'harness:identity', text: identity }] };
+  const out = await assemble(decoy, context, () => nextResult);
+  const expected = structuredClone(nextResult); expected.sections[1].text = 'You are an AI agent.';
+  assert.deepEqual(out, expected);
+  assert.ok(out.tools === nextResult.tools && out.variables === nextResult.variables && out.sections[0] === nextResult.sections[0]);
+  assert.deepEqual(nextResult, snapshot);
+  assert.deepEqual(decoy, { sections: [{ name: 'harness:identity', text: identity }] });
+  assert.equal(await assemble({}, { modelSelection: { provider: 'other' } }, () => nextResult), nextResult);
+  assert.equal(await assemble({}, {}, () => 'legacy'), 'legacy');
+  assert.equal(await assemble({}, context, () => undefined), undefined);
+  context.modelSelection.provider = 'other';
+  assert.equal(await assemble({}, context, () => nextResult), nextResult);
+  env.dispose();
+});
+
+test('agent/pre-step notice leases read the admitted enter result and gate silent endings', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-codex-notice-'));
+  const running = (id, parentId) => ({ kind: 'child', id, parentId, activity: 'running' });
+  const notice = sender => ({
+    role: 'user',
+    content: [{ type: 'text', text: 'a human-sounding body that must never decide' }],
+    source: { kind: 'subagent-settled', form: 'notice', summary: 'x', senderSessionId: sender },
+  });
+  const human = text => ({ role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } });
+  try {
+    for (const [label, messages, descendants, childStatus, listError, expected] of [
+      ['another child running', [notice('child_a')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'stop'],
+      ['another child idle', [notice('child_a')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'idle', undefined, 'EMPTY_RESPONSE'],
+      ['only the sender', [notice('child_a')], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
+      ['non-notice input', [human('hello')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
+      ['mixed human and notice', [notice('child_a'), human('hello')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
+      ['query failure', [notice('child_a')], [], 'running', new Error('listing failed'), 'EMPTY_RESPONSE'],
+    ]) {
+      const sub = mockSubprocess((msg, stdout) => {
+        if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'apiKey' } } }) + '\n');
+        if (msg.method === 'model/list') stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ model: 'gpt-5-codex', inputModalities: ['text'] }], nextCursor: null } }) + '\n');
+        if (msg.method === 'thread/start') stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: 'thr_notice', ephemeral: true }, model: msg.params.model, modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } } }) + '\n');
+        if (msg.method === 'thread/inject_items' || msg.method === 'thread/delete') stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
+        if (msg.method === 'turn/start') {
+          stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn_notice', status: 'inProgress', items: [] } } }) + '\n');
+          queueMicrotask(() => stdout.write(JSON.stringify({ method: 'turn/completed', params: { threadId: 'thr_notice', turn: { id: 'turn_notice', status: 'completed', items: [] } } }) + '\n'));
+        }
+      });
+      const agent = { id: 'agent_notice', session: { id: 'sess_parent' } };
+      const calls = [];
+      const env = mockCtx(sub, {
+        agents: { get: sid => (sid === 'sess_parent' ? agent : (['child_a', 'child_b'].includes(sid) ? { status: childStatus } : undefined)) },
+        subagents: { async listDescendants(rootId, signal) { calls.push([rootId, signal]); if (listError) throw listError; return descendants; } },
+      });
+      apply(env.ctx, { executable: '/bin/codex', codexHome: home, transport: 'auto' });
+      const ac = new AbortController();
+      let nextCalls = 0;
+      const result = await env.listeners.get('agent/pre-step')(
+        { agent, modelSelection: { provider: 'codex-cli-native' }, signal: ac.signal },
+        async () => { nextCalls++; return { kind: 'enter', messages }; },
+      );
+      assert.deepEqual(result, { kind: 'enter', messages }, label);
+      assert.equal(nextCalls, 1, label);
+      const chunks = [];
+      const stream = async () => {
+        for await (const chunk of env.adapters[0].adapter.stream({
+          provider: 'codex-cli-native', model: 'gpt-5-codex', sessionId: 'sess_parent', signal: ac.signal, messages,
+        })) chunks.push(chunk);
+      };
+      if (expected === 'stop') {
+        await stream();
+        assert.equal(chunks.at(-1)?.type, 'finish', label);
+        assert.equal(chunks.at(-1)?.reason.kind, 'stop', label);
+        assert.equal(calls.length, 1, label);
+        assert.equal(calls[0][0], 'sess_parent', label);
+      } else {
+        await assert.rejects(stream, err => err?.code === 'EMPTY_RESPONSE', label);
+      }
+      await env.adapters[0].adapter.dispose?.();
+      env.dispose();
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });

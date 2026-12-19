@@ -68,7 +68,10 @@ function mockSubprocess(configResult, options = {}) {
             if (!options.hangInit) stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
           }
           if (msg.method === 'config/read') {
-            if (!options.hangConfig) stdout.write(JSON.stringify({ id: msg.id, result: (options.ignoreMcpDisableFlags ? configResult : applyMcpDisables(configResult, spec)) }) + '\n');
+            if (!options.hangConfig) {
+              const base = typeof configResult === 'function' ? configResult(spec) : configResult;
+              stdout.write(JSON.stringify({ id: msg.id, result: (options.ignoreMcpDisableFlags ? base : applyMcpDisables(base, spec)) }) + '\n');
+            }
           }
         }
       });
@@ -307,6 +310,8 @@ test('preferences, model_verbosity, modelContextWindow, experimentalApi, and per
       imageDetail: 'auto',
       idleTimeoutSec: 600,
       toolUsageWaitMs: 1200,
+      transport: 'sse',
+      followUpMode: 'queue',
     };
     const sub = mockSubprocess({
       config: { model_provider: 'openai', model: 'gpt-5.4', web_search: 'disabled', model_context_window: 272000 },
@@ -321,6 +326,8 @@ test('preferences, model_verbosity, modelContextWindow, experimentalApi, and per
       imageDetail: { get: () => prefs.imageDetail },
       idleTimeoutSec: { get: () => prefs.idleTimeoutSec },
       toolUsageWaitMs: { get: () => prefs.toolUsageWaitMs },
+      transport: { get: () => prefs.transport },
+      followUpMode: { get: () => prefs.followUpMode },
     }, lifetime.signal);
 
     assert.deepEqual(open.preferences(), {
@@ -330,6 +337,8 @@ test('preferences, model_verbosity, modelContextWindow, experimentalApi, and per
       imageDetail: 'auto',
       idleTimeoutMs: 600000,
       toolUsageWaitMs: 1200,
+      transport: 'sse',
+      followUpMode: 'queue',
     });
 
     prefs = {
@@ -339,6 +348,8 @@ test('preferences, model_verbosity, modelContextWindow, experimentalApi, and per
       imageDetail: 'original',
       idleTimeoutSec: 120.4,
       toolUsageWaitMs: 300,
+      transport: 'auto',
+      followUpMode: 'steer',
     };
     assert.deepEqual(open.preferences(), {
       speedMode: 'fast',
@@ -347,10 +358,22 @@ test('preferences, model_verbosity, modelContextWindow, experimentalApi, and per
       imageDetail: 'original',
       idleTimeoutMs: 120000,
       toolUsageWaitMs: 300,
+      transport: 'auto',
+      followUpMode: 'steer',
     });
+    // transport/followUpMode are hot-read and invalid values fall back to sse/queue.
+    prefs.transport = 'websocket';
+    prefs.followUpMode = 'invalid';
+    assert.equal(open.preferences().transport, 'websocket');
+    assert.equal(open.preferences().followUpMode, 'queue');
+    prefs.transport = 'invalid';
+    assert.equal(open.preferences().transport, 'sse');
     assert.equal(open.speedMode(), 'fast');
 
-    // Out-of-range / invalid values fall back to defaults.
+    // Out-of-range / invalid values fall back to defaults. The later opens pass no
+    // transport preference, so they must keep the legacy (unforced) argv.
+    prefs.transport = 'sse';
+    prefs.followUpMode = 'queue';
     prefs.idleTimeoutSec = 10;
     prefs.outputVerbosity = 'invalid';
     assert.equal(open.preferences().idleTimeoutMs, 600000);
@@ -428,18 +451,26 @@ test('parseCodexTomlSummary, inspectCodexHome, and open() MCP/bili-relay argv ov
     assert.deepEqual(info.upstream, { kind: 'provider', provider: 'OpenAI', baseUrl: 'https://team.params.tech/v1' });
     assert.equal(info.hasApiKey, true);
 
-    const sub = mockSubprocess({ config: { model_provider: 'OpenAI', model: 'gpt-6-astra', web_search: 'disabled' } });
+    const bridgeUrl = 'http://127.0.0.1:54321/mcp/tok123';
+    const sub = mockSubprocess({ config: {
+      model_provider: 'OpenAI', model: 'gpt-6-astra', web_search: 'disabled',
+      mcp_servers: {
+        host_tools: { url: bridgeUrl, enabled: true },
+        dsh_tools: { url: 'http://127.0.0.1:54322/mcp/legacy', enabled: true },
+      },
+    } });
     const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
     const client = await open(undefined, {
       experimentalApi: true,
-      mcpBridgeUrl: 'http://127.0.0.1:54321/mcp/tok123',
+      mcpBridgeUrl: bridgeUrl,
       biliRelayUrl: 'http://127.0.0.1:54321/bili-relay/tok123',
       upstream: info.upstream,
       disableMcpServers: info.mcpServers,
     });
     const argv = sub.specs.find(spec => spec.argv[1] === 'app-server').argv;
-    assert.ok(argv.includes('mcp_servers.dsh_tools.url="http://127.0.0.1:54321/mcp/tok123"'));
-    assert.ok(argv.includes('mcp_servers.dsh_tools.enabled=true'));
+    assert.ok(argv.includes('mcp_servers.host_tools.url="http://127.0.0.1:54321/mcp/tok123"'));
+    assert.ok(argv.includes('mcp_servers.host_tools.enabled=true'));
+    assert.ok(sub.specs.at(-1).argv.includes('mcp_servers.dsh_tools.enabled=false'));
     assert.ok(argv.includes('features.mcp_tool_list_changed=true'));
     assert.ok(argv.includes('features.non_prefixed_mcp_tool_names=true'));
     assert.ok(argv.includes('mcp_servers.bili.enabled=false'));
@@ -448,6 +479,115 @@ test('parseCodexTomlSummary, inspectCodexHome, and open() MCP/bili-relay argv ov
     assert.ok(argv.includes('model_providers.OpenAI.supports_websockets=false'));
     assert.equal(sub.specs.find(spec => spec.argv[1] === 'app-server').env.NO_PROXY, '127.0.0.1,localhost,::1');
     await client.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('transport option: sse disables custom-provider WS, auto keeps relay, websocket rewrites to ws(s) and fails closed', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-transport-'));
+  try {
+    const configPath = join(root, 'config.toml');
+    let stamp = Date.now();
+    const setConfig = async lines => {
+      await writeFile(configPath, lines.join('\n'));
+      stamp += 1000;
+      await utimes(configPath, stamp, stamp);
+    };
+    const custom = ['model_provider = "OpenAI"', '[model_providers.OpenAI]', 'base_url = "https://api.example.test:8443/v1/responses"'];
+    await setConfig(custom);
+    const reply = { config: { model_provider: 'OpenAI', model: 'gpt-6-astra', web_search: 'disabled' } };
+    const sub = mockSubprocess(reply);
+    const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const openArgv = async opts => {
+      const client = await open(undefined, opts);
+      const argv = sub.specs.at(-1).argv;
+      await client.close();
+      return argv;
+    };
+    const hasWebsocketFlag = argv => argv.some(arg => typeof arg === 'string' && arg.includes('supports_websockets='));
+
+    // Explicit SSE forces the case-sensitive custom provider off; absent/auto add nothing.
+    let argv = await openArgv({ transport: 'sse' });
+    assert.ok(argv.includes('model_providers.OpenAI.supports_websockets=false'));
+    assert.ok(!argv.some(arg => typeof arg === 'string' && arg.includes('model_providers.OpenAI.base_url=')));
+    assert.ok(!argv.includes('model_providers.OpenAI.supports_websockets=true'));
+    assert.ok(!hasWebsocketFlag(await openArgv()));
+    assert.ok(!hasWebsocketFlag(await openArgv({ transport: 'auto' })));
+
+    // auto keeps the existing relay rule; relay still implies SSE for a custom provider.
+    argv = await openArgv({
+      transport: 'auto',
+      biliRelayUrl: 'http://127.0.0.1:54321/bili-relay/tok',
+      upstream: { kind: 'provider', provider: 'OpenAI', baseUrl: 'https://api.example.test:8443/v1' },
+    });
+    assert.ok(argv.includes('model_providers.OpenAI.base_url="http://127.0.0.1:54321/bili-relay/tok"'));
+    assert.ok(argv.includes('model_providers.OpenAI.supports_websockets=false'));
+
+    // Built-in openai uses a process-local SSE alias (and ws(s) via openai_base_url for WS).
+    await setConfig(['openai_base_url = "https://api.example.test:8443/v1"']);
+    const builtinSub = mockSubprocess(spec => ({
+      config: {
+        model_provider: spec.argv.find(arg => typeof arg === 'string' && arg.startsWith('model_provider='))?.slice('model_provider='.length) || 'openai',
+        web_search: 'disabled',
+      },
+    }));
+    const openBuiltin = createOpen(builtinSub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const builtin = await openBuiltin(undefined, { transport: 'sse' });
+    argv = builtinSub.specs.at(-1).argv;
+    const alias = argv.find(arg => typeof arg === 'string' && arg.startsWith('model_provider='))?.slice('model_provider='.length);
+    assert.match(alias, /^connector_sse_[0-9a-f]{16}$/);
+    assert.ok(argv.includes(`model_providers.${alias}.requires_openai_auth=true`));
+    assert.ok(argv.includes(`model_providers.${alias}.supports_websockets=false`));
+    assert.ok(argv.includes(`model_providers.${alias}.base_url="https://api.example.test:8443/v1"`));
+    assert.ok(!argv.some(arg => typeof arg === 'string' && arg.startsWith('model_providers.openai.')));
+    assert.equal(builtin.config.modelProvider, 'openai');
+    assert.equal(builtin.config.wireModelProvider, alias);
+    await builtin.close();
+
+    const builtinWs = await openBuiltin(undefined, { transport: 'websocket' });
+    argv = builtinSub.specs.at(-1).argv;
+    const wsIndex = argv.indexOf('openai_base_url="wss://api.example.test:8443/v1"');
+    assert.ok(wsIndex > 0 && argv[wsIndex - 1] === '-c');
+    assert.ok(!argv.some(arg => typeof arg === 'string' && (arg.startsWith('model_provider=') || arg.includes('connector_sse_'))));
+    assert.equal(builtinWs.config.modelProvider, 'openai');
+    assert.equal(builtinWs.config.wireModelProvider, undefined);
+    await builtinWs.close();
+
+    // Explicit WS bypasses the relay, ignores a stale upstream view, and rewrites https -> wss.
+    await setConfig(custom);
+    argv = await openArgv({
+      transport: 'websocket',
+      biliRelayUrl: 'http://127.0.0.1:54321/bili-relay/tok',
+      upstream: { kind: 'provider', provider: 'Stale', baseUrl: 'https://stale.example.test/v1' },
+    });
+    assert.ok(argv.includes('model_providers.OpenAI.base_url="wss://api.example.test:8443/v1/responses"'));
+    assert.ok(argv.includes('model_providers.OpenAI.supports_websockets=true'));
+    assert.ok(!argv.some(arg => typeof arg === 'string' && (arg.includes('bili-relay') || arg.includes('Stale') || arg.includes('supports_websockets=false'))));
+
+    // http -> ws and provider names needing TOML quoting are escaped.
+    await setConfig(['model_provider = "Team.Provider"', '[model_providers."Team.Provider"]', 'base_url = "http://gateway.example.test:8080/custom/v1"']);
+    const quotedSub = mockSubprocess({ config: { model_provider: 'Team.Provider', web_search: 'disabled' } });
+    const quoted = await createOpen(quotedSub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal)(undefined, { transport: 'websocket' });
+    argv = quotedSub.specs.at(-1).argv;
+    assert.ok(argv.includes('model_providers."Team.Provider".base_url="ws://gateway.example.test:8080/custom/v1"'));
+    assert.ok(argv.includes('model_providers."Team.Provider".supports_websockets=true'));
+    await quoted.close();
+
+    // Invalid/credentialed/query-bearing or unknown upstreams fail closed without spawning.
+    for (const toml of [
+      'model_provider = "OpenAI"\n[model_providers.OpenAI]\nbase_url = "https://user:secret@api.example.test/v1"',
+      'model_provider = "OpenAI"\n[model_providers.OpenAI]\nbase_url = "https://api.example.test/v1?api_key=secret"',
+      'model_provider = "OpenAI"\n[model_providers.OpenAI]\nbase_url = "ftp://api.example.test/v1"',
+      'model_provider = "ghost"',
+      'model_provider = "openai"\n[model_providers.openai]\nbase_url = "https://proxy.example.test/v1"',
+    ]) {
+      await setConfig([toml]);
+      const badSub = mockSubprocess({ config: { web_search: 'disabled' } });
+      const error = await createOpen(badSub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal)(undefined, { transport: 'websocket' }).catch(err => err);
+      assert.equal(error.code, 'CODEX_CONFIG_INVALID');
+      assert.equal(badSub.specs.length, 0);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -492,7 +632,7 @@ test('parseCodexTomlSummary tolerates trailing comments on table headers and ins
   }
 });
 
-test('dsh_tools tool_timeout_sec scales with idleTimeoutSec and keeps 600s floor', async () => {
+test('host_tools tool_timeout_sec scales with idleTimeoutSec and keeps 600s floor', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-codex-timeout-'));
   try {
     let idleTimeoutSec = 1200;
@@ -503,7 +643,7 @@ test('dsh_tools tool_timeout_sec scales with idleTimeoutSec and keeps 600s floor
       idleTimeoutSec: { get: () => idleTimeoutSec },
     }, new AbortController().signal);
     const client = await open(undefined, { mcpBridgeUrl: 'http://127.0.0.1:50000/mcp/tok' });
-    assert.ok(sub.specs.find(spec => spec.argv[1] === 'app-server').argv.includes('mcp_servers.dsh_tools.tool_timeout_sec=1200'));
+    assert.ok(sub.specs.find(spec => spec.argv[1] === 'app-server').argv.includes('mcp_servers.host_tools.tool_timeout_sec=1200'));
     await client.close();
 
     // Values below the 600 s floor (and the invalid/absent default) stay at 600.
@@ -516,7 +656,7 @@ test('dsh_tools tool_timeout_sec scales with idleTimeoutSec and keeps 600s floor
         idleTimeoutSec: { get: () => idleTimeoutSec },
       }, new AbortController().signal);
       const fallbackClient = await fallbackOpen(undefined, { mcpBridgeUrl: 'http://127.0.0.1:50000/mcp/tok' });
-      assert.ok(fallbackSub.specs.find(spec => spec.argv[1] === 'app-server').argv.includes('mcp_servers.dsh_tools.tool_timeout_sec=600'));
+      assert.ok(fallbackSub.specs.find(spec => spec.argv[1] === 'app-server').argv.includes('mcp_servers.host_tools.tool_timeout_sec=600'));
       await fallbackClient.close();
     }
   } finally {
@@ -556,7 +696,7 @@ test('parseCodexTomlSummary, inspectCodexHome defaults, unconditional disableMcp
     });
 
     // Built-in openai provider with biliRelayUrl does NOT emit supports_websockets=false;
-    // disableMcpServers still runs without mcpBridgeUrl (dsh_tools is not exempted).
+    // disableMcpServers still runs without mcpBridgeUrl (host_tools is not exempted).
     const sub = mockSubprocess({
       config: { model_provider: 'openai', model: 'gpt-5.4', web_search: 'disabled', service_tier: 'fast' },
     });
@@ -564,11 +704,11 @@ test('parseCodexTomlSummary, inspectCodexHome defaults, unconditional disableMcp
     const client = await open(undefined, {
       biliRelayUrl: 'http://127.0.0.1:54321/bili-relay/tok',
       upstream: withOpenaiSection.upstream,
-      disableMcpServers: ['root_dotted', 'dsh_tools'],
+      disableMcpServers: ['root_dotted', 'host_tools'],
     });
     const argv = sub.specs.find(spec => spec.argv[1] === 'app-server').argv;
     assert.ok(argv.includes('mcp_servers.root_dotted.enabled=false'));
-    assert.ok(argv.includes('mcp_servers.dsh_tools.enabled=false'));
+    assert.ok(argv.includes('mcp_servers.host_tools.enabled=false'));
     assert.ok(argv.includes('model_providers.openai.base_url="http://127.0.0.1:54321/bili-relay/tok"'));
     assert.ok(!argv.includes('model_providers.openai.supports_websockets=false'));
     assert.equal(client.config.serviceTier, 'fast');
@@ -667,6 +807,21 @@ test('open() disables MCP servers config/read still reports enabled, then fails 
     assert.ok(stubborn.specs[1].argv.includes('mcp_servers.hidden.enabled=false'));
     await assert.rejects(stat(stubborn.specs[0].cwd));
     await assert.rejects(stat(stubborn.specs[1].cwd));
+
+    // The bridge name is not trusted alone: an echoed foreign URL or command type fails closed.
+    const bridgeUrl = 'http://127.0.0.1:50000/mcp/local-secret';
+    for (const host_tools of [
+      { enabled: true, url: 'http://127.0.0.1:50001/mcp/external-secret' },
+      { enabled: true, command: '/bin/false' },
+    ]) {
+      const conflictSub = mockSubprocess({ config: { web_search: 'disabled', mcp_servers: { host_tools } } });
+      const conflict = createOpen(conflictSub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+      const conflictErr = await conflict(undefined, { mcpBridgeUrl: bridgeUrl }).catch(error => error);
+      assert.match(conflictErr.message, /独立文字聊天设置/);
+      assert.equal(conflictErr.code, 'CODEX_PROTOCOL_MISMATCH');
+      assert.ok(!conflictErr.message.includes('secret'));
+      await assert.rejects(stat(conflictSub.specs.at(-1).cwd));
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

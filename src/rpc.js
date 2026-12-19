@@ -274,7 +274,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) onAbort();
   try {
-    await request('initialize', { clientInfo: { name: 'dsh_codex_cli_native', title: 'DSH Codex CLI Native', version: PLUGIN_VERSION }, capabilities });
+    await request('initialize', { clientInfo: { name: 'codex_app_connector', title: 'Codex App Connector', version: PLUGIN_VERSION }, capabilities });
     write({ method: 'initialized' });
   } catch (error) {
     await close();

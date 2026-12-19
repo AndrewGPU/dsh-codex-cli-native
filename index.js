@@ -2,6 +2,7 @@ import { LlmAdapter } from '@deepseek-ai/dsh-llm';
 import Schema from '@deepseek-ai/schemastery';
 import { createAdapter, isAccountReady, PROVIDER, readAccount } from './src/adapter.js';
 import { createBridge } from './src/bridge.js';
+import { watchFollowUps } from './src/followup.js';
 import { createOpen } from './src/launch.js';
 
 export const name = 'codex-cli-native';
@@ -13,10 +14,12 @@ export const Config = Schema.object({
   outputVerbosity: Schema.union([Schema.const('default'), Schema.const('low'), Schema.const('medium'), Schema.const('high')]).default('default').volatile().description('输出详略度：default（默认）、low（简略）、medium（适中）或 high（详细）。'),
   reasoningSummary: Schema.union([Schema.const('auto'), Schema.const('concise'), Schema.const('detailed'), Schema.const('none')]).default('auto').volatile().description('推理摘要：auto（自动）、concise（精简）、detailed（详细）或 none（无）。'),
   imageDetail: Schema.union([Schema.const('auto'), Schema.const('low'), Schema.const('high'), Schema.const('original')]).default('auto').volatile().description('图片细节等级：auto（自动）、low（低）、high（高）或 original（原图）。'),
+  transport: Schema.union([Schema.const('auto'), Schema.const('sse'), Schema.const('websocket')]).default('sse').volatile().description('传输协议偏好：auto（遵循 CLI 与既有中继策略）、sse（默认）或 websocket（显式直连，绕过 billion-context 与 Fast HTTP 补写；Fast 仅请求原生 priority serviceTier，是否采用取决于服务端）。'),
+  followUpMode: Schema.union([Schema.const('queue'), Schema.const('steer')]).default('queue').volatile().description('后续消息处理偏好：queue（默认，排队等待下一轮）或 steer（当前轮可用时注入，失败时保留）。'),
   idleTimeoutSec: Schema.number().min(30).max(3600).step(1).default(600).volatile().description('空闲超时时间（秒，30–3600，默认 600）。'),
-  toolUsageWaitMs: Schema.number().min(300).max(1500).step(1).default(1500).volatile().description('工具调用步骤等待 Codex 用量回执的最长时间（毫秒，300–1500，默认 1500）。用量通知可能晚于工具调用返回，等待越久步骤归属越准；最坏情况下工具调用会延迟该时长。'),
+  toolUsageWaitMs: Schema.number().min(300).max(1500).step(1).default(1500).volatile().description('工具步骤等待 Codex 用量回执的最长时间（毫秒，300–1500，默认 1500）。仅在关闭反向 MCP 桥接（mcpBridge=false，使用 dynamicTools）后生效；Codex 的用量通知可能晚于工具调用返回，延长等待不能保证回执提前到达，最坏情况下工具调用会延迟该时长。'),
   mcpBridge: Schema.boolean().default(true).volatile().description('启用反向 Streamable HTTP MCP 桥接整轮托管（仿 dsh-agy-link），避免步间毁线程及 dsh-ops 动态工具变更导致缓存失效。'),
-  billionContext: Schema.boolean().default(true).volatile().description('自动将 Codex CLI 模型请求中继到本机 billion-context 代理，注入 DSH 会话头以启用统计与无损上下文压缩。'),
+  billionContext: Schema.boolean().default(true).volatile().description('自动将 Codex CLI 模型请求中继到本机 billion-context 代理，附带中继会话和压缩参数以启用统计与无损上下文压缩。'),
   billionContextOrigin: Schema.string().default('').volatile().description('可选：手动指定 billion-context 代理地址（如 http://127.0.0.1:18787）。留空自动从 ~/.local/state/billion-context/proxy-origin 发现。'),
 });
 
@@ -58,6 +61,12 @@ async function status(open, signal, refreshModels, bridge) {
     if (prefs?.reasoningSummary) lines.push(`推理摘要：${prefs.reasoningSummary}`);
     if (prefs?.imageDetail) lines.push(`图片细节：${prefs.imageDetail}`);
     if (Number.isFinite(prefs?.idleTimeoutMs) && prefs.idleTimeoutMs > 0) lines.push(`空闲超时：${Math.round(prefs.idleTimeoutMs / 1000)} 秒`);
+    const transport = prefs?.transport === 'websocket' ? 'websocket' : prefs?.transport === 'auto' ? 'auto' : 'sse';
+    const followUpMode = prefs?.followUpMode === 'steer' ? 'steer' : 'queue';
+    lines.push(transport === 'websocket'
+      ? '传输协议：WebSocket 直连，绕过 billion-context 与 Fast HTTP 补写，失败不回退 SSE；仍保留原生 Fast / priority serviceTier 与反向 MCP 工具桥接'
+      : `传输协议：${transport === 'auto' ? '自动' : 'SSE'}（配置偏好，非已运行连接的实际结果）`);
+    lines.push(`后续消息处理：${followUpMode === 'steer' ? '引导插话（当前轮可用时注入，失败时保留）' : '排队'}（配置偏好，非运行中消息的实际投递结果）`);
     const bridgePrefs = open.bridgePreferences?.();
     if (bridge && bridgePrefs) {
       const st = bridge.status(bridgePrefs.billionContextOrigin);
@@ -65,10 +74,14 @@ async function status(open, signal, refreshModels, bridge) {
         ? (bridge.hasTools() ? (st.listening ? `已启用（127.0.0.1:${st.port}，已调用 ${st.stats.mcpCalls} 次）` : '已启用（按需启动）') : '已配置（等待 DSH tools 服务）')
         : '已关闭（使用 dynamicTools）';
       lines.push(`反向 MCP 桥接：${mcpState}`);
-      const biliState = bridgePrefs.billionContext
-        ? (st.biliOrigin ? `已启用 → ${st.biliOrigin}（已中继 ${st.stats.biliRequests} 次，直连回退 ${st.stats.biliFallbacks} 次）` : '已启用（未检测到运行中的 billion-context，直连中）')
-        : '已关闭';
-      lines.push(`billion-context 中继：${biliState}`);
+      if (transport === 'websocket') {
+        lines.push('billion-context 中继：已绕过（WebSocket 直连；仍保留原生 Fast / priority serviceTier）');
+      } else {
+        const biliState = bridgePrefs.billionContext
+          ? (st.biliOrigin ? `已启用 → ${st.biliOrigin}（已中继 ${st.stats.biliRequests} 次，直连回退 ${st.stats.biliFallbacks} 次）` : '已启用（未检测到运行中的 billion-context，直连中）')
+          : '已关闭';
+        lines.push(`billion-context 中继：${biliState}`);
+      }
     }
     if (account.type === 'chatgpt') {
       try {
@@ -92,6 +105,30 @@ async function status(open, signal, refreshModels, bridge) {
 
 function createStepTracker(ctx) {
   const assemblies = new WeakMap();
+  // Per-agent native metering for the current turn: the timer starts at the
+  // first admitted step and each step contributes its own cumulative snapshot
+  // on top of the totals captured before that step.
+  const meters = new WeakMap();
+  // The last admitted step's notice-only input, keyed weakly by Agent. Each
+  // step overwrites or clears it, so a lease can only use its own step's record.
+  const noticeSteps = new WeakMap();
+
+  const noticeStep = (messages, signal, modelSelection) => {
+    // Only the host's own runtime-context recap is not real input. Every other
+    // claimed message must be a settled-child notice; text content is never read.
+    if (!signal || signal.aborted || modelSelection?.provider !== PROVIDER || !Array.isArray(messages)) return null;
+    const senders = new Set();
+    for (const message of messages) {
+      const source = message?.source;
+      if (source?.kind === 'runtime-context') continue;
+      if (message?.role !== 'user') return null;
+      if (source?.kind !== 'subagent-settled' || source?.form !== 'notice') return null;
+      if (typeof source.senderSessionId !== 'string' || !source.senderSessionId) return null;
+      senders.add(source.senderSessionId);
+    }
+    return senders.size > 0 ? { signal, senders } : null;
+  };
+
   const extractToolContext = assembly => {
     const toolStep = assembly?.toolStep && Array.isArray(assembly.toolStep.declarations) ? assembly.toolStep : undefined;
     if (assembly?.toolSet) return { toolSet: assembly.toolSet, ...(toolStep ? { toolStep } : {}) };
@@ -106,7 +143,7 @@ function createStepTracker(ctx) {
       },
     };
   };
-  const disposeListener = typeof ctx.on === 'function'
+  const disposeAssembleListener = typeof ctx.on === 'function'
     ? ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
         const agent = context?.agent ?? context?.toolStep?.agent;
         if (agent) {
@@ -115,7 +152,40 @@ function createStepTracker(ctx) {
             assemblies.set(agent, { agent, signal: context?.signal, ...toolCtx });
           }
         }
-        return typeof next === 'function' ? next() : undefined;
+        const presentation = typeof next === 'function' ? await next() : undefined;
+        if (context?.modelSelection?.provider !== PROVIDER || !Array.isArray(presentation?.sections)) return presentation;
+        let changed = false;
+        const sections = presentation.sections.map(section => {
+          if (section?.name !== 'harness:identity' || section?.text !== 'You are an AI agent powered by DeepSeek Harness.') return section;
+          changed = true;
+          return { ...section, text: 'You are an AI agent.' };
+        });
+        return changed ? { ...presentation, sections } : presentation;
+      })
+    : null;
+  const disposePreStepListener = typeof ctx.on === 'function'
+    ? ctx.on('agent/pre-step', async ({ agent, signal, modelSelection, turn }, next) => {
+        const tracked = agent && (typeof agent === 'object' || typeof agent === 'function');
+        // Clear before awaiting so a step still in flight never reuses an older notice.
+        if (tracked) noticeSteps.delete(agent);
+        const result = typeof next === 'function' ? await next() : undefined;
+        // Only the host's actual admitted input counts; denials and empty results stay cleared.
+        if (tracked && result?.kind === 'enter' && Array.isArray(result.messages)) {
+          const record = noticeStep(result.messages, signal, modelSelection);
+          if (record) noticeSteps.set(agent, record);
+        }
+        if (tracked && result?.kind === 'enter' && modelSelection?.provider === PROVIDER && !signal?.aborted) {
+          const previous = meters.get(agent);
+          if (previous && turn !== undefined && previous.turn === turn) {
+            // Same turn: reuse the clock and cumulative totals, but only a step with
+            // the matching signal may attach to this record.
+            previous.signal = signal;
+          } else {
+            // A new turn starts a fresh measurement.
+            meters.set(agent, { turn, signal, startedAt: performance.now(), total: 0, output: 0, latestAt: null });
+          }
+        }
+        return result;
       })
     : null;
 
@@ -126,7 +196,7 @@ function createStepTracker(ctx) {
     return agents.get(sessionId) ?? (!sessionId.startsWith('session-') ? agents.get(`session-${sessionId}`) : undefined);
   }
 
-  function enterStep({ sessionId, signal, options }) {
+  function enterStep({ sessionId, signal, options, followUpMode }) {
     const agents = ctx.get?.('agents');
     const agent = resolveAgentBySession(sessionId);
     const captured = agent ? assemblies.get(agent) : undefined;
@@ -141,21 +211,88 @@ function createStepTracker(ctx) {
       };
       runInInitiator = fn => (matchesInitiator() ? agents.withInitiator(agent, fn) : fn());
     }
+    const notice = agent ? noticeSteps.get(agent) : undefined;
+    const currentNotice = notice && stepSignal && notice.signal === stepSignal ? notice : undefined;
+    let followUps;
+    if (agent && !options?.purpose) {
+      try {
+        followUps = watchFollowUps(ctx, { agent, signal, mode: followUpMode });
+      } catch { /* follow-up watching is best-effort; the native route still streams */ }
+    }
+    const meter = agent && !options?.purpose ? meters.get(agent) : undefined;
+    const meterSignal = stepSignal ?? signal;
+    const activeMeter = meter && meter.signal === meterSignal && !meterSignal?.aborted ? meter : undefined;
+    const before = activeMeter ? { total: activeMeter.total, output: activeMeter.output } : undefined;
     return {
       agent,
       signal,
       ...(validCaptured?.toolSet ? { toolSet: validCaptured.toolSet } : {}),
       ...(validCaptured?.toolStep ? { toolStep: validCaptured.toolStep } : {}),
       ...(runInInitiator ? { runInInitiator } : {}),
-      close() {},
+      ...(followUps ? { bindSteer: (...args) => followUps.bind(...args) } : {}),
+      ...(activeMeter ? {
+        recordUsage(usage) {
+          if (meters.get(agent) !== activeMeter || activeMeter.signal !== meterSignal) return;
+          if (!Number.isFinite(usage?.totalTokens) || !Number.isFinite(usage?.outputTokens)) return;
+          // Each step reports a cumulative snapshot; replace, never add again.
+          activeMeter.total = before.total + usage.totalTokens;
+          activeMeter.output = before.output + usage.outputTokens;
+          activeMeter.latestAt = performance.now();
+        },
+      } : {}),
+      close: toolsPending => followUps?.close(toolsPending),
+      async mayEndSilently() {
+        if (options?.purpose || !agent || !currentNotice || noticeSteps.get(agent) !== currentNotice) return false;
+        if (!stepSignal || currentNotice.signal !== stepSignal || stepSignal.aborted || signal?.aborted) return false;
+        const rootId = agent.session?.id;
+        if (typeof rootId !== 'string' || !rootId) return false;
+        let subagents;
+        try { subagents = ctx.get?.('subagents'); } catch { return false; }
+        if (!subagents || typeof subagents.listDescendants !== 'function') return false;
+        let descendants;
+        try {
+          descendants = await subagents.listDescendants(rootId, signal ?? stepSignal);
+        } catch {
+          return false;
+        }
+        if (stepSignal.aborted || signal?.aborted) return false;
+        // The listing awaited: a newer step, a cleared record or cancellation now forbids silence.
+        if (noticeSteps.get(agent) !== currentNotice) return false;
+        return Array.isArray(descendants) && descendants.some(entry => {
+          if (!(entry?.kind === 'child'
+            && entry.parentId === rootId
+            && entry.activity === 'running'
+            && typeof entry.id === 'string'
+            && !currentNotice.senders.has(entry.id))) return false;
+          // Host 0.3.0-rc.4 lists resident sessions as "running"; only a live
+          // agent or one with queued inbox input is still doing work.
+          try {
+            const child = agents?.get?.(entry.id);
+            return child?.status === 'running' || child?.inbox?.hasPending === true;
+          } catch {
+            return false;
+          }
+        });
+      },
     };
+  }
+
+  function meterText(agent) {
+    const meter = agent && (typeof agent === 'object' || typeof agent === 'function') ? meters.get(agent) : undefined;
+    if (!meter || meter.latestAt == null) return '';
+    const elapsed = (meter.latestAt - meter.startedAt) / 1000;
+    if (!(elapsed > 0) || !Number.isFinite(elapsed)) return '';
+    if (!Number.isFinite(meter.total) || !Number.isFinite(meter.output)) return '';
+    return `最近原生轮次实测：合计 ${meter.total} token · 输出 ${meter.output} token · 均速 ${(meter.output / elapsed).toFixed(1)} tok/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率）`;
   }
 
   return {
     resolveAgentBySession,
     enterStep,
+    meterText,
     dispose() {
-      try { disposeListener?.(); } catch { /* ignore */ }
+      try { disposeAssembleListener?.(); } catch { /* ignore */ }
+      try { disposePreStepListener?.(); } catch { /* ignore */ }
     },
   };
 }
@@ -189,7 +326,12 @@ export function apply(ctx, config = {}) {
       name: 'codex-cli-status',
       description: '查看原生 Codex CLI 的连接配置、登录/额度状态并刷新模型列表（不调用模型）',
       recordInput: false,
-      handler: ({ signal }) => status(open, signal, refreshModels, bridge),
+      handler: async ({ agent, signal }) => {
+        const result = await status(open, signal, refreshModels, bridge);
+        const meter = stepTracker.meterText(agent);
+        if (result?.kind === 'success' && meter) result.text += `\n${meter}`;
+        return result;
+      },
     };
     const rollback = error => {
       try { lifetime.abort(); } catch { /* ignore */ }

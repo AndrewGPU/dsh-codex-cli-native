@@ -202,7 +202,16 @@ test('module metadata and ctx.apply registrations', () => {
   assert.equal(el.props.t, t);
 });
 
-test('ConfigPage validates, saves all 11 fields, and resets to defaults', async () => {
+test('transport and follow-up hints are localized in zh/en', () => {
+  const { en, zh } = setupPlugin(createReactHarness().React, null).locales[0].dicts;
+  for (const [dict, direct, noFallback, turn, wait] of [[en, /direct/i, /does not fall back to SSE/i, /whole turn/i, /tool waits/i], [zh, /直接连接|直连/, /不回退 SSE/, /整轮结算/, /工具等待/]]) {
+    for (const key of ['transportLabel', 'transportAuto', 'transportSse', 'transportWebsocket', 'followUpModeLabel', 'followUpQueue', 'followUpSteer']) assert.ok(dict[key], key);
+    for (const re of [/WebSocket/, direct, noFallback, /billion-context/, /Fast HTTP/, /native Fast|原生 Fast/]) assert.match(dict.transportHint, re);
+    for (const re of [turn, wait, /Token Monitor/, /dynamicTools/, /tok\/s/, /DSH/]) assert.match(dict.mcpBridgeHint, re);
+  }
+});
+
+test('ConfigPage validates, saves all 13 fields, and resets to defaults', async () => {
   const harness = createReactHarness();
   const mutations = [];
   let snapshot = {
@@ -269,6 +278,22 @@ test('ConfigPage validates, saves all 11 fields, and resets to defaults', async 
   getInputs()[0].props.onChange({ target: { value: '/usr/local/bin/codex' } });
   assert.equal(getSaveBtn().props.disabled, true);
 
+  // New choice fields default to sse/queue; changing one marks the form dirty and reverting clears it.
+  assert.equal(getBtn('transportSse').props['aria-pressed'], true);
+  assert.equal(getBtn('followUpQueue').props['aria-pressed'], true);
+  getBtn('transportWebsocket').props.onClick();
+  assert.equal(getSaveBtn().props.disabled, false);
+  getBtn('transportSse').props.onClick();
+  assert.equal(getSaveBtn().props.disabled, true);
+  getBtn('transportAuto').props.onClick();
+  assert.equal(getSaveBtn().props.disabled, false);
+  getBtn('transportSse').props.onClick();
+  assert.equal(getSaveBtn().props.disabled, true);
+  getBtn('followUpSteer').props.onClick();
+  assert.equal(getSaveBtn().props.disabled, false);
+  getBtn('followUpQueue').props.onClick();
+  assert.equal(getSaveBtn().props.disabled, true);
+
   // Invalid ~ and relative codexHome values are rejected client-side without calling mutate.
   getInputs()[1].props.onChange({ target: { value: '  ~/.codex-alt  ' } });
   await getSaveBtn().props.onClick();
@@ -313,6 +338,8 @@ test('ConfigPage validates, saves all 11 fields, and resets to defaults', async 
   getBtn('verbosityHigh').props.onClick();
   getBtn('reasoningSummaryDetailed').props.onClick();
   getBtn('imageDetailOriginal').props.onClick();
+  getBtn('transportWebsocket').props.onClick();
+  getBtn('followUpSteer').props.onClick();
   getToggle('toggleOff')[0].props.onClick();
   getToggle('toggleOff')[1].props.onClick();
   getInputs()[2].props.onChange({ target: { value: '300' } });
@@ -329,6 +356,8 @@ test('ConfigPage validates, saves all 11 fields, and resets to defaults', async 
       { op: 'set', path: ['outputVerbosity'], value: 'high' },
       { op: 'set', path: ['reasoningSummary'], value: 'detailed' },
       { op: 'set', path: ['imageDetail'], value: 'original' },
+      { op: 'set', path: ['transport'], value: 'websocket' },
+      { op: 'set', path: ['followUpMode'], value: 'steer' },
       { op: 'set', path: ['idleTimeoutSec'], value: 300 },
       { op: 'set', path: ['toolUsageWaitMs'], value: 900 },
       { op: 'set', path: ['mcpBridge'], value: false },
@@ -341,13 +370,15 @@ test('ConfigPage validates, saves all 11 fields, and resets to defaults', async 
   assert.equal(getBtn('verbosityHigh').props['aria-pressed'], true);
   assert.equal(getBtn('reasoningSummaryDetailed').props['aria-pressed'], true);
   assert.equal(getBtn('imageDetailOriginal').props['aria-pressed'], true);
+  assert.equal(getBtn('transportWebsocket').props['aria-pressed'], true);
+  assert.equal(getBtn('followUpSteer').props['aria-pressed'], true);
   assert.equal(getToggle('toggleOff')[0].props['aria-pressed'], true);
   assert.equal(getToggle('toggleOff')[1].props['aria-pressed'], true);
   assert.equal(getInputs()[2].props.value, '300');
   assert.equal(getInputs()[3].props.value, '900');
   assert.equal(getInputs()[4].props.value, 'http://127.0.0.1:19001');
 
-  // Reset calls form.mutate with unset ops for all 11 fields and resets local state to defaults.
+  // Reset calls form.mutate with unset ops for all 13 fields and resets local state to defaults.
   await getResetBtn().props.onClick();
   assert.equal(mutations.length, 2);
   assert.deepEqual(mutations[1], {
@@ -358,6 +389,8 @@ test('ConfigPage validates, saves all 11 fields, and resets to defaults', async 
       { op: 'unset', path: ['outputVerbosity'] },
       { op: 'unset', path: ['reasoningSummary'] },
       { op: 'unset', path: ['imageDetail'] },
+      { op: 'unset', path: ['transport'] },
+      { op: 'unset', path: ['followUpMode'] },
       { op: 'unset', path: ['idleTimeoutSec'] },
       { op: 'unset', path: ['toolUsageWaitMs'] },
       { op: 'unset', path: ['mcpBridge'] },
@@ -375,6 +408,8 @@ test('ConfigPage validates, saves all 11 fields, and resets to defaults', async 
   assert.equal(getBtn('verbosityDefault').props['aria-pressed'], true);
   assert.equal(getBtn('reasoningSummaryAuto').props['aria-pressed'], true);
   assert.equal(getBtn('imageDetailAuto').props['aria-pressed'], true);
+  assert.equal(getBtn('transportSse').props['aria-pressed'], true);
+  assert.equal(getBtn('followUpQueue').props['aria-pressed'], true);
   assert.equal(getToggle('toggleOn')[0].props['aria-pressed'], true);
   assert.equal(getToggle('toggleOn')[1].props['aria-pressed'], true);
   assert.equal(getSaveBtn().props.disabled, true);
@@ -427,6 +462,8 @@ test('ConfigPage handles loading, unavailable, read-only, Windows paths, and mut
       outputVerbosity: 'low',
       reasoningSummary: 'concise',
       imageDetail: 'high',
+      transport: 'websocket',
+      followUpMode: 'steer',
       idleTimeoutSec: 120,
     },
     revision: 2,
@@ -438,6 +475,12 @@ test('ConfigPage handles loading, unavailable, read-only, Windows paths, and mut
   assert.equal(getButtons().find(b => b.props.children[0] === 'verbosityLow').props['aria-pressed'], true);
   assert.equal(getButtons().find(b => b.props.children[0] === 'reasoningSummaryConcise').props['aria-pressed'], true);
   assert.equal(getButtons().find(b => b.props.children[0] === 'imageDetailHigh').props['aria-pressed'], true);
+  const transportWs = getButtons().find(b => b.props.children[0] === 'transportWebsocket');
+  const followUpSteer = getButtons().find(b => b.props.children[0] === 'followUpSteer');
+  assert.equal(transportWs.props['aria-pressed'], true);
+  assert.equal(transportWs.props.disabled, true);
+  assert.equal(followUpSteer.props['aria-pressed'], true);
+  assert.equal(followUpSteer.props.disabled, true);
   assert.equal(getSaveBtn().props.disabled, true);
   assert.equal(getResetBtn().props.disabled, true);
 
@@ -450,11 +493,14 @@ test('ConfigPage handles loading, unavailable, read-only, Windows paths, and mut
       outputVerbosity: 'low',
       reasoningSummary: 'concise',
       imageDetail: 'high',
+      transport: 'websocket',
+      followUpMode: 'steer',
       idleTimeoutSec: 120,
     },
     revision: 2,
     writable: true,
   });
+  assert.equal(getButtons().find(b => b.props.children[0] === 'transportWebsocket').props.disabled, false);
   assert.equal(getSaveBtn().props.disabled, true); // unchanged
   assert.equal(getResetBtn().props.disabled, false); // non-default values present
 
@@ -565,12 +611,13 @@ test('ConfigPage fences expected revision at dirty base when external updates ad
   const { slotRegistrations } = setupPlugin(harness.React, form);
   harness.mount(slotRegistrations[0].renderer({ view: 'page', t: k => k }));
 
-  const getInputs = () => harness.findAll(n => n.type === 'input');
-  const getSaveBtn = () => harness.findAll(n => n.type === 'button').find(b => b.props.children[0] === 'save' || b.props.children[0] === 'saving');
+  const getButtons = () => harness.findAll(n => n.type === 'button');
+  const getSaveBtn = () => getButtons().find(b => b.props.children[0] === 'save' || b.props.children[0] === 'saving');
   const getStatuses = () => harness.findAll(n => n.type === 'p' && n.props.role === 'status');
 
-  // Edit executable at revision 7 so ConfigPage becomes dirty.
-  getInputs()[0].props.onChange({ target: { value: '/opt/homebrew/bin/codex' } });
+  // Select non-default transport/follow-up at revision 7 so ConfigPage becomes dirty.
+  getButtons().find(b => b.props.children[0] === 'transportWebsocket').props.onClick();
+  getButtons().find(b => b.props.children[0] === 'followUpSteer').props.onClick();
 
   // External update (e.g. SpeedShortcut) bumps snapshot to revision 8 while dirty === true.
   snapshot = { ...snapshot, value: { ...snapshot.value, speedMode: 'fast' }, revision: 8 };

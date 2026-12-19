@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
@@ -7,7 +8,7 @@ import { ensureDirectToolCatalog } from './model-catalog.js';
 const APP_CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
 // `code_mode_host` is enabled by default and registers a built-in MCP server named
 // "codex" (tool `exec`), which DSH must never accept; code execution goes through the
-// dsh_tools bridge instead.
+// host_tools bridge instead.
 const DISABLE_FEATURES = [
   'apps', 'plugins', 'plugin_sharing', 'remote_plugin', 'shell_tool', 'unified_exec', 'code_mode', 'code_mode_host', 'hooks',
   'tool_suggest', 'skill_search',
@@ -76,6 +77,111 @@ function readBoolSetting(value, fallback) {
 
 function tomlKeySegment(name) {
   return /^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name);
+}
+
+const TRANSPORT_MODES = ['auto', 'sse', 'websocket'];
+const FOLLOW_UP_MODES = ['queue', 'steer'];
+
+// Codex only speaks WebSocket when the base URL itself is ws(s): `supports_websockets=true`
+// with an https URL falls back to an HTTP POST after a failed handshake. Parse endpoints
+// ourselves so credentials, query strings, fragments and control characters never reach argv.
+function parseEndpoint(baseUrl, protocols) {
+  if (typeof baseUrl !== 'string') return null;
+  const raw = baseUrl.trim();
+  if (!raw || /[\s\u0000-\u001f\u007f]/.test(raw)) return null;
+  let parsed;
+  try { parsed = new URL(raw); } catch { return null; }
+  if (!protocols.includes(parsed.protocol) || !parsed.hostname) return null;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+  return parsed;
+}
+
+function websocketBaseUrl(baseUrl) {
+  const parsed = parseEndpoint(baseUrl, ['https:', 'http:', 'wss:', 'ws:']);
+  if (!parsed) return null;
+  if (parsed.protocol === 'https:') parsed.protocol = 'wss:';
+  else if (parsed.protocol === 'http:') parsed.protocol = 'ws:';
+  return parsed.toString();
+}
+
+const BUILTIN_API_BASE = 'https://api.openai.com/v1';
+const BUILTIN_CHATGPT_BASE = 'https://chatgpt.com/backend-api/codex';
+
+function appendCodexPath(baseUrl) {
+  const withoutSlash = baseUrl.replace(/\/+$/, '');
+  return /\/codex$/.test(withoutSlash) ? withoutSlash : `${withoutSlash}/codex`;
+}
+
+// The effective built-in inference endpoint. `openai_base_url` is literal (no extra
+// `/codex`); ChatGPT endpoints need that prefix, and the relay is a base URL as well.
+function builtinInferenceBase(info) {
+  if (info?.providers?.openai?.baseUrl) {
+    throw codedError('内置 openai 不能通过 model_providers.openai.base_url 覆盖，请改用 openai_base_url。', 'CODEX_CONFIG_INVALID');
+  }
+  if (typeof info?.openaiBaseUrl === 'string' && info.openaiBaseUrl.trim()) return info.openaiBaseUrl.trim();
+  const usesChatGPT = info?.usesChatGPT === true || !info?.hasApiKey;
+  return usesChatGPT ? BUILTIN_CHATGPT_BASE : BUILTIN_API_BASE;
+}
+
+// A bridge forwards `upstreamBaseUrl + suffix`. For the default ChatGPT API the
+// inspected upstream is .../backend-api, so the alias must add the /codex prefix.
+function builtinAliasBase(info, relayUrl) {
+  const direct = builtinInferenceBase(info);
+  if (!relayUrl) return direct;
+  if (typeof info?.openaiBaseUrl === 'string' && info.openaiBaseUrl.trim()) return relayUrl;
+  const usesChatGPT = info?.usesChatGPT === true || !info?.hasApiKey;
+  if (!usesChatGPT) return relayUrl;
+  // chatgpt_base_url only changes auxiliary endpoints. Do not send inference or its
+  // credential to that host; the legacy auxiliary relay below remains available.
+  if (typeof info?.chatgptBaseUrl === 'string' && info.chatgptBaseUrl.trim()) return direct;
+  return appendCodexPath(relayUrl);
+}
+
+// Only the built-in provider may be aliased. A custom `model_provider` (even with no
+// base_url) must stay on the legacy path and is never mistaken for built-in OpenAI.
+function isBuiltinOpenAiConfig(info) {
+  if (!info) return false;
+  const selected = typeof info.modelProvider === 'string' ? info.modelProvider.trim() : '';
+  return !selected || selected === 'openai';
+}
+
+// Resolve the argv overrides for an explicit WebSocket preference on custom providers.
+function websocketTransportArgs(upstream) {
+  if (upstream?.kind !== 'provider' || typeof upstream.provider !== 'string' || !upstream.provider
+    || upstream.provider === 'openai') {
+    throw codedError('WebSocket 传输需要可识别的自定义模型上游提供方与地址，请检查 Codex 配置。', 'CODEX_CONFIG_INVALID');
+  }
+  const wsUrl = websocketBaseUrl(upstream.baseUrl);
+  if (!wsUrl) {
+    throw codedError('WebSocket 传输需要有效的 http(s) 或 ws(s) 模型上游地址，且地址不能包含凭据、查询参数或片段。请检查 Codex 配置。', 'CODEX_CONFIG_INVALID');
+  }
+  const key = tomlKeySegment(upstream.provider);
+  return [
+    '-c', `model_providers.${key}.base_url=${JSON.stringify(wsUrl)}`,
+    '-c', `model_providers.${key}.supports_websockets=true`,
+  ];
+}
+
+// Built-in `openai` ignores supports_websockets and cannot have its provider table
+// overridden. A process-local alias with OpenAI auth gives SSE without touching config.
+function sseAliasArgs(alias, baseUrl) {
+  return [
+    '-c', `model_provider=${alias}`,
+    '-c', `model_providers.${alias}.name=OpenAI`,
+    '-c', `model_providers.${alias}.requires_openai_auth=true`,
+    '-c', `model_providers.${alias}.wire_api=responses`,
+    '-c', `model_providers.${alias}.supports_websockets=false`,
+    '-c', `model_providers.${alias}.base_url=${JSON.stringify(baseUrl)}`,
+  ];
+}
+
+function builtinWebsocketArgs(info) {
+  const wsUrl = websocketBaseUrl(builtinInferenceBase(info));
+  if (!wsUrl) {
+    throw codedError('WebSocket 传输需要有效的内置模型地址，且地址不能包含凭据、查询参数或片段。请检查 Codex 配置。', 'CODEX_CONFIG_INVALID');
+  }
+  // openai_base_url is the only working override for the reserved built-in provider.
+  return ['-c', `openai_base_url=${JSON.stringify(wsUrl)}`];
 }
 
 function unquoteTomlString(raw) {
@@ -320,9 +426,12 @@ export async function inspectCodexHome(codexHome) {
   try { tomlRaw = await readFile(configPath, 'utf8'); } catch { /* absent */ }
   const summary = parseCodexTomlSummary(tomlRaw);
   let hasApiKey = false;
+  let usesChatGPT = false;
   try {
     const auth = JSON.parse(await readFile(authPath, 'utf8'));
     hasApiKey = typeof auth?.OPENAI_API_KEY === 'string' && auth.OPENAI_API_KEY.trim().length > 0;
+    const mode = typeof auth?.auth_mode === 'string' ? auth.auth_mode.trim().toLowerCase() : '';
+    usesChatGPT = mode === 'chatgpt' || (!mode && !hasApiKey && Boolean(auth?.tokens));
   } catch { /* absent or keyring */ }
   let upstream = null;
   const configuredProvider = summary.modelProvider || (summary.providers.openai?.baseUrl ? 'openai' : null);
@@ -341,7 +450,7 @@ export async function inspectCodexHome(codexHome) {
       ? { kind: 'openai', provider: null, baseUrl: 'https://api.openai.com/v1' }
       : { kind: 'chatgpt', provider: null, baseUrl: 'https://chatgpt.com/backend-api' };
   }
-  const info = { ...summary, hasApiKey, upstream };
+  const info = { ...summary, hasApiKey, usesChatGPT, upstream };
   inspectCache.delete(codexHome);
   inspectCache.set(codexHome, { signature, until: Date.now() + INSPECT_CACHE_TTL_MS, info });
   while (inspectCache.size > INSPECT_CACHE_MAX) inspectCache.delete(inspectCache.keys().next().value);
@@ -371,17 +480,21 @@ function readToolUsageWaitMs(value) {
   return Math.min(MAX_TOOL_USAGE_WAIT_MS, Math.max(MIN_TOOL_USAGE_WAIT_MS, Math.round(num)));
 }
 
-function unexpectedEnabledMcpServers(config, allowDshTools) {
+function unexpectedEnabledMcpServers(config, allowHostTools) {
   const servers = config?.mcp_servers;
   if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return [];
   return Object.keys(servers).filter(name =>
-    servers[name]?.enabled !== false && (!allowDshTools || name !== 'dsh_tools'));
+    servers[name]?.enabled !== false && (!allowHostTools || name !== 'host_tools'));
 }
 
 function checkNativeConfig(result, options = {}) {
   const config = result?.config;
+  // `-c` overrides a user's same-name URL, but never trust the echoed entry on name alone.
+  const hostBridge = config?.mcp_servers?.host_tools;
   if (!config || config.web_search !== 'disabled'
-    || unexpectedEnabledMcpServers(config, Boolean(options.allowDshTools)).length > 0) {
+    || unexpectedEnabledMcpServers(config, Boolean(options.allowHostTools)).length > 0
+    || (options.allowHostTools && hostBridge
+      && (hostBridge.enabled === false || hostBridge.url !== options.mcpBridgeUrl || hostBridge.command != null))) {
     throw codedError('Codex 未采用独立文字聊天设置。请检查 Codex 版本或配置。', 'CODEX_PROTOCOL_MISMATCH');
   }
   return {
@@ -408,6 +521,8 @@ export function createOpen(subprocess, config, lifetime) {
     imageDetail: readEnumSetting(config?.imageDetail, ['auto', 'low', 'high', 'original'], 'auto'),
     idleTimeoutMs: readIdleTimeoutMs(config?.idleTimeoutSec),
     toolUsageWaitMs: readToolUsageWaitMs(config?.toolUsageWaitMs),
+    transport: readEnumSetting(config?.transport, TRANSPORT_MODES, 'sse'),
+    followUpMode: readEnumSetting(config?.followUpMode, FOLLOW_UP_MODES, 'queue'),
   });
   const readBridgePreferences = () => ({
     mcpBridge: readBoolSetting(config?.mcpBridge, true),
@@ -435,11 +550,70 @@ export function createOpen(subprocess, config, lifetime) {
     const mcpBridgeUrl = typeof options?.mcpBridgeUrl === 'string' && options.mcpBridgeUrl ? options.mcpBridgeUrl : '';
     const biliRelayUrl = typeof options?.biliRelayUrl === 'string' && options.biliRelayUrl ? options.biliRelayUrl : '';
     const upstream = options?.upstream ?? null;
+    // Discovery/login/catalog opens pass no transport preference and must stay byte-identical
+    // to the legacy argv. Only callers that explicitly forward the preference get overrides.
+    const transport = options?.transport === 'auto' || options?.transport === 'sse' || options?.transport === 'websocket'
+      ? options.transport
+      : null;
+    let transportUpstream = upstream;
+    const relayRequested = Boolean(biliRelayUrl) && transport !== 'websocket';
+    let inspected = null;
+    let websocketArgs = [];
+    let builtinAlias = null;
+    let builtinSse = [];
+    let builtinAuxRelay = false;
+    if (transport === 'sse' || transport === 'websocket') {
+      inspected = await inspectCodexHome(codexHome);
+      signal.throwIfAborted();
+      transportUpstream = inspected?.upstream ?? null;
+      const builtin = isBuiltinOpenAiConfig(inspected);
+      if (transport === 'websocket') {
+        if (builtin) websocketArgs = builtinWebsocketArgs(inspected);
+        else {
+          const selected = typeof inspected?.modelProvider === 'string' ? inspected.modelProvider.trim() : '';
+          if (!selected || transportUpstream?.kind !== 'provider' || transportUpstream.provider !== selected) {
+            throw codedError('WebSocket 传输需要为所选模型上游提供有效的 http(s) 或 ws(s) base_url。请检查 Codex 配置。', 'CODEX_CONFIG_INVALID');
+          }
+          websocketArgs = websocketTransportArgs(transportUpstream);
+        }
+      } else if (builtin) {
+        // One random alias per process, keeping OpenAI auth without overriding config.
+        builtinAlias = `connector_sse_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
+        builtinAuxRelay = inspected.upstream?.kind === 'chatgpt';
+        const base = builtinAliasBase(inspected, relayRequested ? biliRelayUrl : '');
+        if (!parseEndpoint(base, ['https:', 'http:'])) {
+          throw codedError('SSE 传输需要有效的 http(s) 内置模型地址，且地址不能包含凭据、查询参数或片段。请检查 Codex 配置。', 'CODEX_CONFIG_INVALID');
+        }
+        builtinSse = sseAliasArgs(builtinAlias, base);
+      }
+    }
+    const relayArgs = builtinAlias
+      // The alias base_url already carries the relay for inference. Only ChatGPT auxiliary
+      // endpoints (chatgpt_base_url) still use their historical relay override.
+      ? (relayRequested && builtinAuxRelay ? ['-c', `chatgpt_base_url=${JSON.stringify(biliRelayUrl)}`] : [])
+      : relayRequested && upstream
+        ? upstream.kind === 'provider' && upstream.provider
+          ? ['-c', `model_providers.${tomlKeySegment(upstream.provider)}.base_url=${JSON.stringify(biliRelayUrl)}`]
+          : upstream.kind === 'openai'
+            ? ['-c', `openai_base_url=${JSON.stringify(biliRelayUrl)}`]
+            : upstream.kind === 'chatgpt'
+              ? ['-c', `chatgpt_base_url=${JSON.stringify(biliRelayUrl)}`]
+              : []
+        : [];
+    // Built-in `openai` is protected and case-sensitive: only custom providers get forced off.
+    const websocketFalseProviders = new Set();
+    if (relayRequested && upstream?.kind === 'provider' && upstream.provider && upstream.provider !== 'openai') {
+      websocketFalseProviders.add(upstream.provider);
+    }
+    if (transport === 'sse' && inspected && typeof inspected.modelProvider === 'string'
+      && inspected.modelProvider.trim() && inspected.modelProvider.trim() !== 'openai') {
+      websocketFalseProviders.add(inspected.modelProvider.trim());
+    }
     const disableMcpServers = Array.isArray(options?.disableMcpServers) ? options.disableMcpServers : [];
     // Codex marks most models `code_mode_only`, which routes every tool call through the
     // code-mode host that DSH deliberately disables; MCP tools then fail closed with
     // "code-mode host is disabled". A catalog with the direct tool surface keeps the host
-    // disabled while letting Codex expose dsh_tools directly.
+    // disabled while letting Codex expose host_tools directly.
     let catalogPath = null;
     if (mcpBridgeUrl) {
       const runDebugModels = (probeSignal, extraArgs) => new Promise((resolve, reject) => {
@@ -485,7 +659,7 @@ export function createOpen(subprocess, config, lifetime) {
         catalogPath = null; // Never block startup on optional model metadata.
       }
     }
-    let cwd = await mkdtemp(join(tmpdir(), 'dsh-codex-cli-'));
+    let cwd = await mkdtemp(join(tmpdir(), 'codex-connector-'));
     const buildArgs = (disableNames) => [path, 'app-server', '--listen', 'stdio://',
       '-c', 'web_search="disabled"',
       '-c', 'analytics.enabled=false',
@@ -504,32 +678,23 @@ export function createOpen(subprocess, config, lifetime) {
       ...DISABLE_TOOLS.flatMap(setting => ['-c', setting]),
       ...(catalogPath ? ['-c', `model_catalog_json=${JSON.stringify(catalogPath)}`] : []),
       ...disableNames
-        .filter(name => typeof name === 'string' && name && (!mcpBridgeUrl || name !== 'dsh_tools'))
+        .filter(name => typeof name === 'string' && name && (!mcpBridgeUrl || name !== 'host_tools'))
         .flatMap(name => ['-c', `mcp_servers.${tomlKeySegment(name)}.enabled=false`]),
       ...(mcpBridgeUrl ? [
-        '-c', `mcp_servers.dsh_tools.url=${JSON.stringify(mcpBridgeUrl)}`,
-        '-c', 'mcp_servers.dsh_tools.enabled=true',
-        '-c', `mcp_servers.dsh_tools.tool_timeout_sec=${toolTimeoutSec}`,
+        '-c', `mcp_servers.host_tools.url=${JSON.stringify(mcpBridgeUrl)}`,
+        '-c', 'mcp_servers.host_tools.enabled=true',
+        '-c', `mcp_servers.host_tools.tool_timeout_sec=${toolTimeoutSec}`,
         '-c', 'features.mcp_tool_list_changed=true',
         '-c', 'features.non_prefixed_mcp_tool_names=true',
       ] : []),
-      ...(biliRelayUrl && upstream ? (
-        upstream.kind === 'provider' && upstream.provider
-          ? [
-              '-c', `model_providers.${tomlKeySegment(upstream.provider)}.base_url=${JSON.stringify(biliRelayUrl)}`,
-              ...(upstream.provider !== 'openai'
-                ? ['-c', `model_providers.${tomlKeySegment(upstream.provider)}.supports_websockets=false`]
-                : []),
-            ]
-          : upstream.kind === 'openai'
-            ? ['-c', `openai_base_url=${JSON.stringify(biliRelayUrl)}`]
-            : upstream.kind === 'chatgpt'
-              ? ['-c', `chatgpt_base_url=${JSON.stringify(biliRelayUrl)}`]
-              : []
-      ) : [])];
+      ...relayArgs,
+      ...websocketArgs,
+      ...builtinSse,
+      ...[...websocketFalseProviders].flatMap(provider =>
+        ['-c', `model_providers.${tomlKeySegment(provider)}.supports_websockets=false`])];
     const capabilities = options?.experimentalApi === true ? { experimentalApi: true } : null;
     const childEnv = nativeEnvironment(codexHome);
-    if (mcpBridgeUrl || biliRelayUrl) {
+    if (mcpBridgeUrl || relayRequested) {
       childEnv.NO_PROXY = '127.0.0.1,localhost,::1';
       childEnv.no_proxy = '127.0.0.1,localhost,::1';
     }
@@ -582,10 +747,27 @@ export function createOpen(subprocess, config, lifetime) {
         client = null;
         await discardCwd();
         if (attempt > 0) throw codedError('Codex 未采用独立文字聊天设置。请检查 Codex 版本或配置。', 'CODEX_PROTOCOL_MISMATCH');
-        cwd = await mkdtemp(join(tmpdir(), 'dsh-codex-cli-'));
+        cwd = await mkdtemp(join(tmpdir(), 'codex-connector-'));
         disableNames = [...new Set([...disableNames, ...unexpected])];
       }
-      const effectiveConfig = checkNativeConfig(nativeResult, { allowDshTools: Boolean(mcpBridgeUrl) });
+      const effectiveConfig = checkNativeConfig(nativeResult, { allowHostTools: Boolean(mcpBridgeUrl), mcpBridgeUrl });
+      if (builtinAlias) {
+        if (effectiveConfig.modelProvider !== builtinAlias) {
+          throw codedError('Codex 未采用隔离的 OpenAI 传输提供商。请检查 Codex 版本或配置。', 'CODEX_PROTOCOL_MISMATCH');
+        }
+        effectiveConfig.wireModelProvider = builtinAlias;
+        effectiveConfig.modelProvider = 'openai';
+      } else if (inspected && typeof inspected.modelProvider === 'string'
+        && inspected.modelProvider.trim() && inspected.modelProvider.trim() !== 'openai') {
+        // A forced custom provider must be echoed back unchanged, whether or not its
+        // base_url exists; otherwise the CLI may silently use another provider/endpoint.
+        if (effectiveConfig.modelProvider !== inspected.modelProvider.trim()) {
+          throw codedError('Codex 未采用所选模型上游提供方。请检查 Codex 版本或配置。', 'CODEX_PROTOCOL_MISMATCH');
+        }
+      } else if (transport === 'websocket' && inspected && isBuiltinOpenAiConfig(inspected)
+        && effectiveConfig.modelProvider && effectiveConfig.modelProvider !== 'openai') {
+        throw codedError('Codex 未采用内置 OpenAI 提供方。请检查 Codex 版本或配置。', 'CODEX_PROTOCOL_MISMATCH');
+      }
       signal.throwIfAborted();
       return { ...client, executable: path, config: effectiveConfig, close: async () => { try { await client.close(); } finally { await discardCwd(); } } };
     } catch (error) {

@@ -241,19 +241,22 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back
     { name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } },
   ];
   // Exactly the outdated definitions Codex could have cached while the proxy was down: two
-  // proxy-owned DSH ACP tools under their wire names, one unowned bridge tool, one foreign-server
-  // tool that merely shares the `compress` stem. Only the two bridge-owned entries may disappear.
+  // proxy-owned ACP tools under the current wire prefix plus legacy-prefixed leftovers from older
+  // builds, one unowned bridge tool, one foreign-server tool that merely shares the `compress`
+  // stem. Only the bridge-owned entries under either recognized prefix may disappear.
   const cachedToolDefs = [
-    { type: 'function', name: 'mcp__dsh_tools__compress', description: 'cached', parameters: { type: 'object', properties: {} } },
-    { type: 'function', name: 'mcp__dsh_tools__search_context', description: 'cached', parameters: { type: 'object', properties: {} } },
-    { type: 'function', name: 'mcp__dsh_tools__read', description: 'keep', parameters: { type: 'object', properties: {} } },
+    { type: 'function', name: 'mcp__host_tools__compress', description: 'cached', parameters: { type: 'object', properties: {} } },
+    { type: 'function', name: 'mcp__host_tools__search_context', description: 'cached', parameters: { type: 'object', properties: {} } },
+    { type: 'function', name: 'mcp__host_tools__read', description: 'keep', parameters: { type: 'object', properties: {} } },
+    { type: 'function', name: 'mcp__dsh_tools__compress', description: 'cached legacy', parameters: { type: 'object', properties: {} } },
+    { type: 'function', name: 'mcp__dsh_tools__search_context', description: 'cached legacy', parameters: { type: 'object', properties: {} } },
     { type: 'function', name: 'mcp__other__compress', description: 'foreign', parameters: { type: 'object', properties: {} } },
   ];
   const recoveryTurn = {
     model: 'gpt-6-astra',
     input: [],
     tools: cachedToolDefs,
-    tool_choice: { type: 'function', name: 'mcp__dsh_tools__compress' },
+    tool_choice: { type: 'function', name: 'mcp__host_tools__compress' },
   };
   const bridge = createBridge({
     discoverBiliOrigin: () => biliOrigin,
@@ -295,7 +298,7 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back
     assert.match(resp.raw, /response\.output_text\.delta/);
     assert.equal(receivedByBili.length, 1);
     assert.equal(receivedByBili[0].url, `/bili/http://127.0.0.1:${directPort}/v1/responses`);
-    assert.equal(receivedByBili[0].headers['x-bili-plugin'], 'dsh');
+    assert.equal(receivedByBili[0].headers['x-bili-plugin'], 'codex_app_connector');
     assert.equal(receivedByBili[0].headers['x-bili-plugin-conversation'], 'dsh-sess-99');
     assert.equal(receivedByBili[0].headers['x-bili-plugin-model'], 'gpt-6-astra');
     assert.equal(receivedByBili[0].headers['x-bili-plugin-context-window'], '272000');
@@ -353,14 +356,14 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back
     assert.equal(recovered.status, 200);
     assert.equal(recovered.headers['x-dsh-codex-bili-routed'], '1');
     assert.equal(receivedByBili.length, 2);
-    assert.equal(receivedByBili[1].headers['x-bili-plugin'], 'dsh');
+    assert.equal(receivedByBili[1].headers['x-bili-plugin'], 'codex_app_connector');
     assert.equal(receivedByBili[1].headers['x-bili-plugin-conversation'], 'dsh-sess-99');
     assert.equal(receivedByBili[1].headers['x-bili-plugin-compression'], 'proxy');
     // The recovery packet must not forward the stale DSH wire definitions to Bili: only the
     // unowned bridge tool and the foreign same-stem tool survive, and the forced tool_choice is
     // dropped because the definition it named no longer exists. Everything else stays identical.
     const proxiedBody = JSON.parse(receivedByBili[1].body);
-    assert.deepEqual(proxiedBody.tools.map(tool => tool.name), ['mcp__dsh_tools__read', 'mcp__other__compress']);
+    assert.deepEqual(proxiedBody.tools.map(tool => tool.name), ['mcp__host_tools__read', 'mcp__other__compress']);
     assert.equal(proxiedBody.tool_choice, undefined);
     const proxiedRest = { ...proxiedBody };
     delete proxiedRest.tools;
@@ -423,7 +426,7 @@ test('bridge guards loopback Host/Origin, rejects idle tool calls, and normalize
     bridge.unbindStep(route.token);
     const idle = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'img_tool', arguments: {} } });
     assert.equal(idle.json.result.isError, true);
-    assert.equal(idle.json.result.content[0].text, 'No active DSH turn for tool execution.');
+    assert.equal(idle.json.result.content[0].text, 'No active host turn for tool execution.');
 
     const originBlocked = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 5, method: 'ping' }, { origin: 'https://evil.example' });
     assert.equal(originBlocked.status, 403);
@@ -879,7 +882,7 @@ test('bridge aborts an in-flight tool call on notifications/cancelled', async ()
 });
 
 test('bridge appends a next-turn hint when a tool reports CAPABILITY_NOT_SELECTED', async () => {
-  const hint = '(Newly discovered dsh-ops tools become callable on the next host turn; finish this turn before invoking them.)';
+  const hint = '(Newly discovered host tools become callable on the next host turn; finish this turn before invoking them.)';
   const toolsService = {
     schemas: () => [{ name: 'cap_tool', description: 'Cap', parameters: { type: 'object', properties: {} } }],
     async execute(input) {
@@ -1028,6 +1031,7 @@ test('bridge negotiates MCP protocolVersion against a whitelist and reports the 
         params: requested === undefined ? {} : { protocolVersion: requested },
       });
       assert.equal(init.json.result.protocolVersion, expected, `protocolVersion for ${requested}`);
+      assert.equal(init.json.result.serverInfo.name, 'codex-app-connector');
       assert.equal(init.json.result.serverInfo.version, pkg.version, 'serverInfo.version must track package.json');
     }
   } finally {
@@ -1300,7 +1304,7 @@ test('bridge bili routes always request the proxy compression lane and hide the 
 
     await httpPostJson(`${biliRoute.relayBaseUrl}/responses`, { input: [] });
     // Even with a DSH compress schema on the route, Codex would only ever declare it as
-    // `mcp__dsh_tools__compress`, which Bili 0.1.219 never matches: the relay must always ask
+    // `mcp__host_tools__compress`, which Bili 0.1.219 never matches: the relay must always ask
     // for the proxy lane or the whole compression surface stays off.
     assert.equal(received[0]['x-bili-plugin-compression'], 'proxy');
     assert.equal(received[0]['x-bili-plugin-conversation'], 'sess_bili');

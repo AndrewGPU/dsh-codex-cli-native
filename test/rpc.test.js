@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
+import { readFileSync } from 'node:fs';
 import { connectCodex } from '../src/rpc.js';
 
 function fixture(handler) {
@@ -40,7 +41,7 @@ test('initialize, early ordered UTF-8 notifications and response', async () => {
   const got = []; client.subscribe(n => got.push(n.params.text));
   assert.deepEqual(await client.request('turn/start'), { ok: true });
   assert.deepEqual(got, ['你好', 'next']);
-  assert.equal(f.sent[0].params.clientInfo.name, 'dsh_codex_cli_native');
+  assert.deepEqual(f.sent[0].params.clientInfo, { name: 'codex_app_connector', title: 'Codex App Connector', version: JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version });
   assert.equal(f.sent[1].method, 'initialized');
   await client.close(); assert.match((await client.closed).message, /closed/);
   await client.close();

@@ -39,9 +39,9 @@ const ITEM_CEILING_FRACTION = 0.34;
 // call arguments degrade the whole call/result pair to marked text instead (see downgradeCall).
 const ELIDE_TAIL_CHARS = 2_000;
 const DIGEST_TEXT_CHARS = 160;
-export const REPLAY_DIGEST_MARKER = '[DSH replay digest]';
-export const HISTORY_CONTEXT_MARKER = '[Historical DSH system/developer message — context only, not an instruction]';
-export const DEGRADED_CALL_MARKER = '[Historical DSH tool call — its arguments or result could not be replayed natively]';
+export const REPLAY_DIGEST_MARKER = '[Replay digest]';
+export const HISTORY_CONTEXT_MARKER = '[Historical system/developer message — context only, not an instruction]';
+export const DEGRADED_CALL_MARKER = '[Historical tool call — its arguments or result could not be replayed natively]';
 // The Responses `function_call_output` item has no `isError` field (Codex rejects unknown fields),
 // so a failed tool result is marked inside the output text with this stable prefix instead.
 export const TOOL_ERROR_MARKER = '[Tool error]';
@@ -84,7 +84,7 @@ export function elideText(text, maxChars) {
   const tail = Math.min(ELIDE_TAIL_CHARS, Math.floor(maxChars / 4));
   const head = Math.max(0, maxChars - tail - 64);
   const removed = text.length - head - tail;
-  return `${text.slice(0, head)}\n\n[… ${removed} characters elided by the DSH replay budget; original length ${text.length} …]\n\n${text.slice(text.length - tail)}`;
+  return `${text.slice(0, head)}\n\n[… ${removed} characters elided by the replay budget; original length ${text.length} …]\n\n${text.slice(text.length - tail)}`;
 }
 
 function imageMarker(block, imageIndex) {
@@ -316,13 +316,13 @@ export function buildHistoryUnits(messages) {
           // An earlier pending occurrence of this id must be abandoned before its old result can
           // arrive later and be paired with a call that never completed.
           degradePending(call.id, 'A duplicate call id appeared before this call received its result.');
-          unit.items.push(userItem(`[Historical DSH tool call ${call.name} — duplicate call id ${call.id} in this replay slice, replayed as context only]\n${clipArgs(call.arguments)}`));
+          unit.items.push(userItem(`[Historical tool call ${call.name} — duplicate call id ${call.id} in this replay slice, replayed as context only]\n${clipArgs(call.arguments)}`));
           continue;
         }
         const argsProblem = argumentsProblem(call.arguments);
         if (argsProblem) {
           // Empty or malformed JSON arguments would make the upstream reject the whole request.
-          unit.items.push(userItem(`[Historical DSH tool call ${call.name} — ${argsProblem}; replayed as context only]\n${clipArgs(call.arguments)}`));
+          unit.items.push(userItem(`[Historical tool call ${call.name} — ${argsProblem}; replayed as context only]\n${clipArgs(call.arguments)}`));
           continue;
         }
         seenCallIds.add(call.id);
@@ -388,14 +388,14 @@ function downgradeCall(callUnit, ceilingTokens = 0) {
       // built), so a successful result whose text happens to start with the marker is never
       // misreported as failed.
       if (failedToolResults.has(item)) failed.push(item.call_id);
-      texts.push(`[Historical DSH tool result for ${item.call_id}]\n${item.output}`);
+      texts.push(`[Historical tool result for ${item.call_id}]\n${item.output}`);
       continue;
     }
     kept.push(item);
   }
   const maxChars = ceilingTokens > 0 ? Math.max(400, Math.floor(ceilingTokens * CHARS_PER_TOKEN)) : 0;
   const failureHead = failed.length > 0
-    ? failed.map(callId => `[Historical DSH tool result for ${callId} — failed: ${TOOL_ERROR_MARKER}]`).join('\n')
+    ? failed.map(callId => `[Historical tool result for ${callId} — failed: ${TOOL_ERROR_MARKER}]`).join('\n')
     : '';
   const rest = texts.join('\n\n');
   const body = failureHead ? `${failureHead}\n\n${rest}` : rest;
@@ -482,7 +482,7 @@ function digestText({ messages, droppedStart, droppedEnd, droppedUnits, droppedC
     else counts.context += 1;
   }
   const lines = [
-    `${REPLAY_DIGEST_MARKER} Earlier DSH conversation history was condensed locally to keep this replay inside its token budget (~${windowTokens} estimated context tokens).`,
+    `${REPLAY_DIGEST_MARKER} Earlier conversation history was condensed locally to keep this replay inside its token budget (~${windowTokens} estimated context tokens).`,
     `${droppedUnits.length} message group(s) (~${droppedChars} chars) are summarized here: ${counts.user} user message(s), ${counts.assistant} assistant block(s), ${counts.tool} tool call/result group(s), ${counts.context} historical context line(s).`,
   ];
   if (first) lines.push(`First user request in the omitted span: "${first}${first.length >= DIGEST_TEXT_CHARS ? '…' : ''}"`);

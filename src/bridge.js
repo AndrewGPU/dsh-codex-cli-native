@@ -31,7 +31,7 @@ const PLUGIN_VERSION = (() => {
 const DEFER_TOOL_NAME = 'defer_execute_tool';
 
 // Tools that Bili's proxy compression lane injects and executes itself. On a Bili-routed bridge
-// route these DSH tools must not also appear under `mcp__dsh_tools__*`: Codex's namespaced wire
+// route these host tools must not also appear under `mcp__host_tools__*`: Codex's namespaced wire
 // names never match Bili's host-scoped `compress`/`mcp__bili__compress` detection, so leaving both
 // copies visible would either disable Bili's compression surface or let the model run two
 // competing compress tools against the same conversation.
@@ -42,9 +42,13 @@ const BILI_PROXY_OWNED_TOOL_NAMES = new Set([
   'acp_status',
   'acp_cache',
 ]);
-// launch.js registers this bridge as the `dsh_tools` MCP server, so Codex's cached wire name for
+// launch.js registers this bridge as the `host_tools` MCP server, so Codex's cached wire name for
 // any bridge tool is exactly this fixed prefix plus the route alias the bridge assigned.
-const CODEX_DSH_TOOL_WIRE_PREFIX = 'mcp__dsh_tools__';
+const CODEX_HOST_TOOL_WIRE_PREFIX = 'mcp__host_tools__';
+// Older plugin builds registered the bridge as `dsh_tools`; Codex can still echo definitions it
+// cached under that prefix. Recognize them only on the inbound relay path (never advertise or emit
+// the legacy prefix).
+const LEGACY_CODEX_DSH_TOOL_WIRE_PREFIX = 'mcp__dsh_tools__';
 const MAX_SCHEMA_DEPTH = 32;
 const SCHEMA_MAP_KEYS = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
 const LITERAL_SCHEMA_KEYS = new Set(['enum', 'const', 'default']); // 'examples' is metadata, see sanitizeSchemaNode
@@ -63,9 +67,9 @@ const DEFERRED_ERROR_PATTERNS = [
   /\bnot\s+yet\s+loaded\b[\s\S]*\bdefer_execute_tool\b/i,
 ];
 const CAPABILITY_NOT_SELECTED_CODE = 'CAPABILITY_NOT_SELECTED';
-// Newly discovered dsh-ops tools only become callable on the next host turn; tell the model so it
+// Newly discovered host tools only become callable on the next host turn; tell the model so it
 // finishes this Codex turn instead of retrying the same call in a loop and burning tokens.
-const CAPABILITY_NOT_SELECTED_HINT = '\n(Newly discovered dsh-ops tools become callable on the next host turn; finish this turn before invoking them.)';
+const CAPABILITY_NOT_SELECTED_HINT = '\n(Newly discovered host tools become callable on the next host turn; finish this turn before invoking them.)';
 const DENIED_ERROR_CODES = new Set([
   'PERMISSION_DENIED',
   'E_PERMISSION_DENIED',
@@ -735,7 +739,7 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
 function extractSettledResult(batchOrSingle, callId) {
   if (Array.isArray(batchOrSingle?.results)) {
     const found = batchOrSingle.results.find(item => item?.callId === callId)?.result;
-    if (found == null) throw new Error('DSH returned no settled result for this tool call.');
+    if (found == null) throw new Error('The host returned no settled result for this tool call.');
     return found;
   }
   return batchOrSingle;
@@ -823,7 +827,10 @@ function stripCachedBiliOwnedToolDefs(buffer, req, suffix, route) {
     const alias = byName.get(dshName);
     // Exact registered alias only: a prefix-wide match could swallow an unrelated tool that
     // merely shares the stem, and an unregistered tool was never cached from this bridge.
-    if (text(alias)) ownedWireNames.add(`${CODEX_DSH_TOOL_WIRE_PREFIX}${alias}`);
+    if (text(alias)) {
+      ownedWireNames.add(`${CODEX_HOST_TOOL_WIRE_PREFIX}${alias}`);
+      ownedWireNames.add(`${LEGACY_CODEX_DSH_TOOL_WIRE_PREFIX}${alias}`);
+    }
   }
   if (!ownedWireNames.size) return buffer;
   let parsed;
@@ -1056,7 +1063,7 @@ export function createBridge({
   function refreshRouteTools(route, { pushIfChanged = false, force = false } = {}) {
     const rawSchemas = resolveLiveSchemas(route);
     // Codex only reaches DSH through this MCP bridge, and its wire names are namespaced
-    // (`mcp__dsh_tools__compress`), which Bili 0.1.219 never recognizes as its host-scoped
+    // (`mcp__host_tools__compress`), which Bili 0.1.219 never recognizes as its host-scoped
     // `compress`. Bili-routed conversations therefore always request Bili's proxy compression
     // lane (see buildBiliExtraHeaders): Bili injects and executes compress/decompress/
     // search_context/acp_status/acp_cache itself. Mirroring Bili's own `mergeOwnedTools`
@@ -1112,11 +1119,11 @@ export function createBridge({
     if (!route.step) {
       // Idle resident bridge: Codex may still probe/call tools between DSH turns; never execute
       // them outside an attributable DSH turn (no lease, no initiator wrapping, no billing signal).
-      return { content: [{ type: 'text', text: 'No active DSH turn for tool execution.' }], isError: true };
+      return { content: [{ type: 'text', text: 'No active host turn for tool execution.' }], isError: true };
     }
     const toolsSvc = getTools?.();
     if (!toolsSvc || typeof toolsSvc.execute !== 'function') {
-      return { content: [{ type: 'text', text: 'DSH tools service is unavailable.' }], isError: true };
+      return { content: [{ type: 'text', text: 'Host tools service is unavailable.' }], isError: true };
     }
     // The bind-time refresh already populated the tool map; only a route that lost it (e.g. a
     // manual reset) needs a rebuild here, so the hot path stays cheap until the call completes.
@@ -1280,7 +1287,7 @@ export function createBridge({
             ? msg.params.protocolVersion
             : MCP_PROTOCOL_FALLBACK,
           capabilities: { tools: { listChanged: true } },
-          serverInfo: { name: 'dsh-codex-cli-native', version: PLUGIN_VERSION },
+          serverInfo: { name: 'codex-app-connector', version: PLUGIN_VERSION },
         },
       };
     }
@@ -1427,11 +1434,11 @@ export function createBridge({
       const extra = {};
       const sid = asciiHeader(route.sessionId);
       if (sid) {
-        extra['x-bili-plugin'] = 'dsh';
+        extra['x-bili-plugin'] = 'codex_app_connector';
         extra['x-bili-plugin-conversation'] = sid;
         const purpose = asciiHeader(route.purpose || 'conversation');
         if (purpose) extra['x-bili-plugin-purpose'] = purpose;
-        // Codex's MCP tool surface is namespaced (`mcp__dsh_tools__compress`), which Bili 0.1.219
+        // Codex's MCP tool surface is namespaced (`mcp__host_tools__compress`), which Bili 0.1.219
         // never matches against its host-scoped `compress`/`mcp__bili__compress`: with plugin mode
         // on, compressReachable stays false and Bili disables the whole compression surface
         // (nudge, tools, and any fold beyond the one-shot preflight). This relay only exists for
