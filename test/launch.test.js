@@ -28,21 +28,42 @@ function applyMcpDisables(configResult, spec) {
 
 function mockSubprocess(configResult, options = {}) {
   const specs = [];
+  const versionSpecs = [];
   const sent = [];
   return {
     specs,
+    versionSpecs,
     sent,
     async resolveExecutable(cmd, env, signal) {
       if (options.resolveExecutable) return options.resolveExecutable(cmd, env, signal);
       return cmd;
     },
     spawn(spec) {
-      specs.push(spec);
+      // Version probes are tracked apart so existing specs/count assertions stay unchanged.
+      const isVersion = Array.isArray(spec.argv) && spec.argv[1] === '--version';
+      (isVersion ? versionSpecs : specs).push(spec);
       const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
       let finish;
       const done = new Promise(resolve => { finish = resolve; });
       if (typeof spec.signal?.addEventListener === 'function') {
         spec.signal.addEventListener('abort', () => finish({ exitCode: null, signal: 'SIGTERM' }), { once: true });
+      }
+      if (isVersion) {
+        setImmediate(() => {
+          options.onVersionProbe?.(spec);
+          const source = options.versionOutput;
+          const out = typeof source === 'function' ? source(spec) : source ?? 'codex-cli 1.2.3\n';
+          if (out === undefined || spec.signal?.aborted) return; // hang or abort
+          // Resolve `done` only after stdout is delivered; `terminate` is inert, so a
+          // stream error must fail the probe with exitCode still 0.
+          stdout.end(out, () => {
+            if (options.versionStreamError) stdout.emit('error', new Error('secret-stream-error'));
+            stderr.end(options.versionStderr ?? '', () => finish({
+              exitCode: options.versionExitCode === undefined ? 0 : options.versionExitCode, signal: null,
+            }));
+          });
+        });
+        return { stdin, stdout, stderr, done, terminate() {} };
       }
       if (Array.isArray(spec.argv) && spec.argv[1] === 'debug') {
         if (!options.hangDebug) {
@@ -276,7 +297,7 @@ test('isolated official CLI initializes and reports no account', { skip: !localC
       return command;
     },
     spawn({ argv, env, cwd }) {
-      cwdTracker.push(cwd);
+      if (argv[1] !== '--version') cwdTracker.push(cwd);
       const child = spawn(argv[0], [...argv.slice(1), '-c', 'cli_auth_credentials_store="file"'], {
         cwd, env: { ...process.env, ...env }, stdio: 'pipe', shell: false,
       });
@@ -967,4 +988,60 @@ test('an empty refresh falls back to the bundled catalog before launching', asyn
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('each open probes the resolved Codex binary --version and sends that version as codex_exec', async () => {
+  const resolved = '/opt/codex-real/bin/codex-cli';
+  const outputs = ['codex-cli 1.2.3\n', '  codex-cli 2.0.0-rc.1  \n'];
+  const sub = mockSubprocess(
+    { config: { model_provider: 'openai', web_search: 'disabled' } },
+    { resolveExecutable: cmd => { assert.equal(cmd, 'codex'); return resolved; }, versionOutput: () => outputs.shift() },
+  );
+  const open = createOpen(sub, { executable: 'codex', codexHome: tmpdir() }, new AbortController().signal);
+  for (const expected of ['1.2.3', '2.0.0-rc.1']) {
+    const client = await open();
+    assert.deepEqual(sub.versionSpecs.at(-1).argv, [resolved, '--version']);
+    assert.deepEqual(sub.specs.at(-1).argv.slice(0, 2), [resolved, 'app-server']);
+    assert.deepEqual(sub.versionSpecs.at(-1).env, sub.specs.at(-1).env);
+    assert.deepEqual(sub.sent.filter(msg => msg.method === 'initialize').at(-1).params.clientInfo, { name: 'codex_exec', version: expected });
+    await client.close();
+  }
+  assert.equal(sub.versionSpecs.length, 2);
+  assert.equal(sub.specs.length, 2);
+});
+
+test('bad --version output or exit fails closed without leaking output, and aborts stay aborts', async () => {
+  const resolved = '/opt/codex-real/bin/codex-cli';
+  const message = '无法读取所选 Codex CLI 的版本。请确认该可执行文件能正常运行 --version 后再试。';
+  const cases = [
+    { versionOutput: 'codex-cli 1.2.3-secret-raw\n', versionExitCode: 1, versionStderr: 'codex-cli 1.2.3\n' },
+    { versionOutput: 'codex 1.2.3\n' },
+    { versionOutput: 'codex-cli 1.2.3\nextra-secret\n' },
+    { versionOutput: 'codex-cli 1.2.3\n', versionExitCode: null },
+    // Legal prefix then a stdout error: exit 0 and an inert terminate must not mask it.
+    { versionOutput: 'codex-cli 1.2.3\n', versionStreamError: true },
+  ];
+  for (const options of cases) {
+    const sub = mockSubprocess(
+      { config: { model_provider: 'openai', web_search: 'disabled' } },
+      { ...options, resolveExecutable: () => resolved },
+    );
+    const err = await createOpen(sub, { executable: 'codex', codexHome: tmpdir() }, new AbortController().signal)().catch(error => error);
+    assert.equal(err.code, 'CODEX_CLI_VERSION_UNAVAILABLE');
+    assert.equal(err.message, message); // no plugin version and no raw stdout/stderr
+    assert.deepEqual(sub.versionSpecs[0].argv, [resolved, '--version']);
+    assert.equal(sub.versionSpecs[0].cwd, tmpdir());
+    assert.equal(sub.versionSpecs[0].env.CODEX_HOME, tmpdir());
+    assert.equal(sub.versionSpecs.length, 1);
+    assert.equal(sub.specs.length, 0); // no app-server initialized on a bad version
+  }
+
+  const ac = new AbortController();
+  const aborted = mockSubprocess(
+    { config: { model_provider: 'openai', web_search: 'disabled' } },
+    { resolveExecutable: () => resolved, onVersionProbe: () => ac.abort() },
+  );
+  await assert.rejects(createOpen(aborted, { executable: 'codex', codexHome: tmpdir() }, new AbortController().signal)(ac.signal), { name: 'AbortError' });
+  assert.equal(aborted.versionSpecs.length, 1);
+  assert.equal(aborted.specs.length, 0);
 });

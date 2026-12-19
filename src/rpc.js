@@ -1,11 +1,7 @@
 // Minimal JSONL transport for the stable Codex app-server protocol.
-import { readFileSync } from 'node:fs';
 
-// Keep the advertised client version in lock-step with the package manifest; fall back when unreadable.
-let PLUGIN_VERSION = '0.2.5';
-try {
-  PLUGIN_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '0.2.5';
-} catch { /* keep fallback */ }
+// Official Codex CLI exec client name (exec/src/lib.rs:889-891 @ 57b32ed); version is read from the selected CLI program.
+export const CODEX_CLIENT_NAME = 'codex_exec';
 
 const MAX_LINE = 24 * 1024 * 1024;
 const MAX_PENDING = 256;
@@ -30,8 +26,9 @@ function sanitizeStderr(text) {
     .slice(-STDERR_TAIL_CHARS);
 }
 
-export async function connectCodex({ subprocess, argv, cwd, env, signal, capabilities = null, onToolCall = null }) {
+export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, signal, capabilities = null, onToolCall = null }) {
   signal?.throwIfAborted();
+  if (typeof codexVersion !== 'string' || !codexVersion.trim()) throw new TypeError('Codex CLI version is required');
   let child;
   try {
     child = subprocess.spawn({ argv, cwd, env, signal, graceMs: 500,
@@ -274,7 +271,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, signal, capabil
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) onAbort();
   try {
-    await request('initialize', { clientInfo: { name: 'codex_app_connector', title: 'Codex App Connector', version: PLUGIN_VERSION }, capabilities });
+    await request('initialize', { clientInfo: { name: CODEX_CLIENT_NAME, version: codexVersion }, capabilities });
     write({ method: 'initialized' });
   } catch (error) {
     await close();

@@ -25,6 +25,11 @@ const DISABLE_TOOLS = [
 // `codex debug models` prints the built-in catalog as one JSON object; bound how much
 // stdout is buffered so a misbehaving CLI cannot grow memory during launch.
 const PROBE_OUTPUT_LIMIT = 8 * 1024 * 1024;
+// `codex --version` prints one short official line. Bound both its runtime and stdout;
+// the version is only used for the RPC handshake, never parsed from stderr warnings.
+const VERSION_OUTPUT_LIMIT = 4096;
+const VERSION_PROBE_TIMEOUT_MS = 5000;
+const CODEX_VERSION_RE = /^codex-cli (\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/;
 const NATIVE_ENV = /^(HOME|USER|LOGNAME|PATH|SHELL|LANG|LC_\w+|TMPDIR|TEMP|TMP|SYSTEMROOT|WINDIR|USERPROFILE|APPDATA|LOCALAPPDATA|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS)$/i;
 
 export function nativeEnvironment(codexHome, ambient = process.env) {
@@ -48,6 +53,58 @@ async function resolveCodex(subprocess, executable, signal) {
     signal.throwIfAborted();
     throw codedError('未找到本机 Codex CLI。请安装官方 CLI，或在插件设置中指定 executable 的绝对路径。', 'CODEX_CLI_NOT_FOUND');
   }
+}
+
+// Per-open probe: no cache, so a same-path upgrade is seen by the next app-server.
+// stderr warnings are drained and ignored; stdout must be the complete official line.
+async function readCodexVersion(subprocess, path, codexHome, signal) {
+  signal.throwIfAborted();
+  const unavailable = () => codedError(
+    '无法读取所选 Codex CLI 的版本。请确认该可执行文件能正常运行 --version 后再试。',
+    'CODEX_CLI_VERSION_UNAVAILABLE',
+  );
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(VERSION_PROBE_TIMEOUT_MS)]);
+  let handle;
+  try {
+    handle = subprocess.spawn({
+      argv: [path, '--version'],
+      cwd: tmpdir(),
+      env: nativeEnvironment(codexHome),
+      signal: deadline,
+      graceMs: 500,
+      stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+    });
+  } catch {
+    signal.throwIfAborted();
+    throw unavailable();
+  }
+  if (!handle?.stdout || !handle?.done || typeof handle.stdout.on !== 'function') {
+    try { handle?.terminate?.(); } catch { /* already exited */ }
+    throw unavailable();
+  }
+  let output = '';
+  let failed = false;
+  const failStream = () => {
+    failed = true;
+    output = '';
+    try { handle.terminate?.(); } catch { /* already exited */ }
+  };
+  handle.stdout.on('data', chunk => {
+    if (failed) return;
+    const text = String(chunk);
+    if (output.length + text.length > VERSION_OUTPUT_LIMIT) { failStream(); return; }
+    output += text;
+  });
+  handle.stdout.on('error', failStream);
+  handle.stderr?.on?.('data', () => {});
+  handle.stderr?.on?.('error', failStream);
+  const result = await Promise.resolve(handle.done).catch(() => null);
+  signal.throwIfAborted();
+  if (deadline.aborted) throw unavailable();
+  const match = failed || result?.exitCode !== 0 || result?.signal != null
+    ? null : CODEX_VERSION_RE.exec(output.trim());
+  if (!match) throw unavailable();
+  return match[1];
 }
 
 function readRawSetting(value) {
@@ -587,6 +644,10 @@ export function createOpen(subprocess, config, lifetime) {
         builtinSse = sseAliasArgs(builtinAlias, base);
       }
     }
+    // Read the real CLI version for this launch before any app-server starts. It is
+    // deliberately not cached: a new open re-probes the resolved executable, so upgrading
+    // a CLI at the same path is picked up without restarting the plugin.
+    const codexVersion = await readCodexVersion(subprocess, path, codexHome, signal);
     const relayArgs = builtinAlias
       // The alias base_url already carries the relay for inference. Only ChatGPT auxiliary
       // endpoints (chatgpt_base_url) still use their historical relay override.
@@ -729,6 +790,7 @@ export function createOpen(subprocess, config, lifetime) {
           env: childEnv,
           signal: persistent ? lifetime : signal,
           capabilities,
+          codexVersion,
         });
         if (persistent && requestSignal?.aborted) {
           await client.close();

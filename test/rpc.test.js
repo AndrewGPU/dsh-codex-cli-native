@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { readFileSync } from 'node:fs';
 import { connectCodex } from '../src/rpc.js';
+
+// Deliberately synthetic: proves the launcher-provided version is forwarded verbatim.
+const CODEX_VERSION = '9.8.7-synthetic-fixture';
 
 function fixture(handler) {
   const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
@@ -24,7 +26,7 @@ function fixture(handler) {
 const init = (message, stdout) => {
   if (message.method === 'initialize') stdout.write(JSON.stringify({ id: message.id, result: {} }) + '\n');
 };
-const connect = f => connectCodex({ subprocess: f.subprocess, argv: ['codex', 'app-server'], cwd: '/', env: {} });
+const connect = f => connectCodex({ subprocess: f.subprocess, argv: ['codex', 'app-server'], cwd: '/', env: {}, codexVersion: CODEX_VERSION });
 
 test('initialize, early ordered UTF-8 notifications and response', async () => {
   const f = fixture((message, stdout) => {
@@ -41,7 +43,7 @@ test('initialize, early ordered UTF-8 notifications and response', async () => {
   const got = []; client.subscribe(n => got.push(n.params.text));
   assert.deepEqual(await client.request('turn/start'), { ok: true });
   assert.deepEqual(got, ['你好', 'next']);
-  assert.deepEqual(f.sent[0].params.clientInfo, { name: 'codex_app_connector', title: 'Codex App Connector', version: JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version });
+  assert.deepEqual(f.sent[0].params.clientInfo, { name: 'codex_exec', version: CODEX_VERSION });
   assert.equal(f.sent[1].method, 'initialized');
   await client.close(); assert.match((await client.closed).message, /closed/);
   await client.close();
@@ -72,7 +74,7 @@ test('malformed output and timeout safely close pending requests', async () => {
 
 test('abort, stream failure and spawn failure are sanitized', async () => {
   const controller = new AbortController(); const f = fixture(init);
-  const client = await connectCodex({ subprocess: f.subprocess, argv: ['x'], cwd: '/', signal: controller.signal });
+  const client = await connectCodex({ subprocess: f.subprocess, argv: ['x'], cwd: '/', codexVersion: CODEX_VERSION, signal: controller.signal });
   const pending = client.request('pending'); controller.abort();
   await assert.rejects(pending, /cancelled/); assert.match((await client.closed).message, /cancelled/);
   const g = fixture(init); const c = await connect(g);
@@ -111,16 +113,20 @@ test('initialize failure awaits child exit before rejecting, and aborts are not 
   const pre = new AbortController(); pre.abort();
   await assert.rejects(connectCodex({ subprocess: { spawn() { throw new Error('unexpected'); } }, argv: ['x'], cwd: '/', signal: pre.signal }), { name: 'AbortError' });
 
+  let spawnedWithoutVersion = false;
+  await assert.rejects(connectCodex({ subprocess: { spawn() { spawnedWithoutVersion = true; throw new Error('unexpected'); } }, argv: ['x'], cwd: '/', env: {} }), /Codex CLI version is required/);
+  assert.equal(spawnedWithoutVersion, false);
+
   const onSpawn = new AbortController();
   await assert.rejects(connectCodex({
     subprocess: { spawn() { onSpawn.abort(); throw new Error('spawn failed'); } },
-    argv: ['x'], cwd: '/', signal: onSpawn.signal,
+    argv: ['x'], cwd: '/', codexVersion: CODEX_VERSION, signal: onSpawn.signal,
   }), { name: 'AbortError' });
 
   const duringInit = new AbortController();
   const f = fixture(() => {});
   setTimeout(() => duringInit.abort(), 10);
-  await assert.rejects(connectCodex({ subprocess: f.subprocess, argv: ['x'], cwd: '/', signal: duringInit.signal }), { name: 'AbortError' });
+  await assert.rejects(connectCodex({ subprocess: f.subprocess, argv: ['x'], cwd: '/', codexVersion: CODEX_VERSION, signal: duringInit.signal }), { name: 'AbortError' });
 });
 
 test('JSON-RPC error rejects sanitized without closing transport and error: null resolves', async () => {
@@ -228,6 +234,7 @@ test('capabilities are passed in initialize and item/tool/call routes via setToo
     argv: ['codex', 'app-server'],
     cwd: '/',
     env: {},
+    codexVersion: CODEX_VERSION,
     capabilities: { experimentalApi: true },
   });
   assert.deepEqual(f.sent[0].params.capabilities, { experimentalApi: true });
@@ -261,6 +268,7 @@ test('throwing toolCallHandler and non-tool server requests still fail closed', 
     argv: ['codex', 'app-server'],
     cwd: '/',
     env: {},
+    codexVersion: CODEX_VERSION,
     onToolCall: () => { throw new Error('boom'); },
   });
   f.stdout.write(JSON.stringify({ method: 'item/tool/call', id: 'tc-err', params: {} }) + '\n');
@@ -273,6 +281,7 @@ test('throwing toolCallHandler and non-tool server requests still fail closed', 
     argv: ['codex', 'app-server'],
     cwd: '/',
     env: {},
+    codexVersion: CODEX_VERSION,
     onToolCall: ({ reply }) => reply({ ok: true }),
   });
   g.stdout.write(JSON.stringify({ method: 'item/commandExecution/requestApproval', id: 'srv-1', params: {} }) + '\n');
@@ -289,6 +298,7 @@ test('throwing toolCallHandler and non-tool server requests still fail closed', 
     argv: ['codex', 'app-server'],
     cwd: '/',
     env: {},
+    codexVersion: CODEX_VERSION,
     onToolCall: ({ reply }) => { reply({ ok: true }); throw new Error('after reply'); },
   });
   h.stdout.write(JSON.stringify({ method: 'item/tool/call', id: 'tc-after', params: {} }) + '\n');
@@ -314,6 +324,7 @@ test('reply() fails closed on undefined, non-serializable, and oversized results
       argv: ['codex', 'app-server'],
       cwd: '/',
       env: {},
+      codexVersion: CODEX_VERSION,
       onToolCall: ({ reply }) => { capturedReply = reply; },
     });
     f.stdout.write(JSON.stringify({ method: 'item/tool/call', id, params: {} }) + '\n');

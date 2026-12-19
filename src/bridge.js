@@ -10,6 +10,7 @@ import https from 'node:https';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { CODEX_CLIENT_NAME } from './rpc.js';
 
 const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_MCP_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -21,12 +22,9 @@ const MCP_PROTOCOL_FALLBACK = '2025-03-26';
 // future (unknown) revision gets the fallback instead of an unverifiable version claim.
 const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
 const PLUGIN_VERSION = (() => {
-  try {
-    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    return text(pkg?.version) ? pkg.version : '0.2.5';
-  } catch {
-    return '0.2.5';
-  }
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  if (!text(pkg?.version)) throw new Error('package.json is missing its version');
+  return pkg.version;
 })();
 const DEFER_TOOL_NAME = 'defer_execute_tool';
 
@@ -1287,7 +1285,7 @@ export function createBridge({
             ? msg.params.protocolVersion
             : MCP_PROTOCOL_FALLBACK,
           capabilities: { tools: { listChanged: true } },
-          serverInfo: { name: 'codex-app-connector', version: PLUGIN_VERSION },
+          serverInfo: { name: 'host_tools', version: PLUGIN_VERSION },
         },
       };
     }
@@ -1434,7 +1432,7 @@ export function createBridge({
       const extra = {};
       const sid = asciiHeader(route.sessionId);
       if (sid) {
-        extra['x-bili-plugin'] = 'codex_app_connector';
+        extra['x-bili-plugin'] = CODEX_CLIENT_NAME;
         extra['x-bili-plugin-conversation'] = sid;
         const purpose = asciiHeader(route.purpose || 'conversation');
         if (purpose) extra['x-bili-plugin-purpose'] = purpose;

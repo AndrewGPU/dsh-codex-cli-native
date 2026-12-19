@@ -298,7 +298,7 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back
     assert.match(resp.raw, /response\.output_text\.delta/);
     assert.equal(receivedByBili.length, 1);
     assert.equal(receivedByBili[0].url, `/bili/http://127.0.0.1:${directPort}/v1/responses`);
-    assert.equal(receivedByBili[0].headers['x-bili-plugin'], 'codex_app_connector');
+    assert.equal(receivedByBili[0].headers['x-bili-plugin'], 'codex_exec');
     assert.equal(receivedByBili[0].headers['x-bili-plugin-conversation'], 'dsh-sess-99');
     assert.equal(receivedByBili[0].headers['x-bili-plugin-model'], 'gpt-6-astra');
     assert.equal(receivedByBili[0].headers['x-bili-plugin-context-window'], '272000');
@@ -356,7 +356,7 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back
     assert.equal(recovered.status, 200);
     assert.equal(recovered.headers['x-dsh-codex-bili-routed'], '1');
     assert.equal(receivedByBili.length, 2);
-    assert.equal(receivedByBili[1].headers['x-bili-plugin'], 'codex_app_connector');
+    assert.equal(receivedByBili[1].headers['x-bili-plugin'], 'codex_exec');
     assert.equal(receivedByBili[1].headers['x-bili-plugin-conversation'], 'dsh-sess-99');
     assert.equal(receivedByBili[1].headers['x-bili-plugin-compression'], 'proxy');
     // The recovery packet must not forward the stale DSH wire definitions to Bili: only the
@@ -1031,7 +1031,7 @@ test('bridge negotiates MCP protocolVersion against a whitelist and reports the 
         params: requested === undefined ? {} : { protocolVersion: requested },
       });
       assert.equal(init.json.result.protocolVersion, expected, `protocolVersion for ${requested}`);
-      assert.equal(init.json.result.serverInfo.name, 'codex-app-connector');
+      assert.equal(init.json.result.serverInfo.name, 'host_tools');
       assert.equal(init.json.result.serverInfo.version, pkg.version, 'serverInfo.version must track package.json');
     }
   } finally {

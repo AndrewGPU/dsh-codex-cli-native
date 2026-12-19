@@ -44,8 +44,12 @@ function mockSubprocess(handler) {
     get terminates() { return terminates; },
     async resolveExecutable(cmd) { return cmd; },
     spawn(spec) {
-      spawns++;
-      specs.push(spec);
+      const isVersion = spec.argv[1] === '--version';
+      // Version probes are one-shot commands, not app-server or catalog launches.
+      if (!isVersion) {
+        spawns++;
+        specs.push(spec);
+      }
       const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
       let finish;
       const done = new Promise(resolve => { finish = resolve; });
@@ -53,6 +57,12 @@ function mockSubprocess(handler) {
         stdin, stdout, stderr, done,
         terminate() { terminates++; finish({ exitCode: 0, signal: null }); },
       };
+      if (isVersion) {
+        queueMicrotask(() => {
+          stdout.end('codex-cli 1.2.3\n', () => stderr.end(() => finish({ exitCode: 0, signal: null })));
+        });
+        return handle;
+      }
       if (spec.argv[1] === 'debug' && spec.argv[2] === 'models') {
         // The pre-launch catalog probe is a one-shot CLI command, not app-server JSON-RPC.
         // Complete it asynchronously so createOpen can attach its output listeners first.
