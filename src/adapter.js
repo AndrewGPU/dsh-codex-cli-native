@@ -1195,6 +1195,20 @@ function checkAction(method, p, allowDynamicTools = false, allowMcpTools = false
   }
 }
 
+const MAX_COALESCED_DELTA_BYTES = 1024;
+const BILI_MARKER_ID = /^msg-proxy-\d{13}-\d+$/;
+
+function sameDeltaStream(a, b) {
+  if (a?.method !== 'item/agentMessage/delta' || b?.method !== 'item/agentMessage/delta') return false;
+  const ap = a.params, bp = b.params;
+  if (!ap || !bp || typeof ap.delta !== 'string' || typeof bp.delta !== 'string') return false;
+  if (typeof ap.itemId !== 'string' || !ap.itemId || ap.itemId !== bp.itemId || BILI_MARKER_ID.test(ap.itemId)) return false;
+  if (ap.threadId !== bp.threadId || ap.turnId !== bp.turnId) return false;
+  const keys = Object.keys(ap);
+  if (keys.length !== Object.keys(bp).length) return false;
+  return keys.every(key => key === 'delta' || (Object.hasOwn(bp, key) && ap[key] === bp[key]));
+}
+
 function eventByteSize(event) {
   if (event.method === 'item/agentMessage/delta' && typeof event.params?.delta === 'string') {
     return Buffer.byteLength(event.params.delta) + 96;
@@ -1203,6 +1217,30 @@ function eventByteSize(event) {
     return Buffer.byteLength(JSON.stringify({ method: event.method, params: { ...event.params, reply: undefined } }));
   }
   return Buffer.byteLength(JSON.stringify(event));
+}
+
+// Share one reaction per client.closed promise. Subscribers can detach without
+// rebuilding the chain, and a closed client releases its listeners after notifying them.
+const closedListeners = new WeakMap();
+function onClientClosed(closed, listener) {
+  if (typeof closed?.then !== 'function') return () => {};
+  let listeners = closedListeners.get(closed);
+  if (!listeners) {
+    listeners = new Set();
+    closedListeners.set(closed, listeners);
+    const settle = value => {
+      if (closedListeners.get(closed) !== listeners) return;
+      closedListeners.delete(closed);
+      const pending = [...listeners];
+      listeners.clear();
+      for (const fn of pending) {
+        try { fn(value); } catch { /* subscriber isolation */ }
+      }
+    };
+    Promise.resolve(closed).then(settle, settle).catch(() => {});
+  }
+  listeners.add(listener);
+  return listeners.delete.bind(listeners, listener);
 }
 
 // A bounded mailbox bridges JSONL callbacks and a pull-based async generator. Retain
@@ -1229,7 +1267,9 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
   function enqueue(event) {
     const size = eventByteSize(event);
     if (pending.length >= 2048 || bytes + size > 16 * 1024 * 1024) return fail(codedError('Codex stream buffer exceeded its limit.', 'CODEX_STREAM_LIMIT'));
-    pending.push([event, size]);
+    // Pre-ack frames stay one entry per notification: bind() validates each of them and
+    // the existing stream contract delivers each raw frame separately until a turn is bound.
+    pending.push([event, size, turnId !== undefined]);
     bytes += size;
     onActivity?.();
     notify();
@@ -1309,7 +1349,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     else notify();
     onCloseCallback?.();
   };
-  client.closed?.then(onClosed, onClosed);
+  const detachClosed = onClientClosed(client.closed, onClosed);
   return {
     bind(id) {
       turnId = id;
@@ -1360,8 +1400,23 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
         if (failure) throw failure;
         stepSignal?.throwIfAborted();
         if (pending.length) {
-          const [event, size] = pending.shift(); bytes -= size;
-          if (hasTurn(event) === turnId) return event;
+          const [event, size, boundAtEnqueue] = pending.shift(); bytes -= size;
+          if (hasTurn(event) === turnId) {
+            // Only merge already-queued adjacent text deltas from the same stream item,
+            // after removing the first from the mailbox. Never merge receipt ids, never
+            // mix pre-ack and post-ack events, and never change the enqueue or per-event
+            // size checks (the raw 2048-event / 16 MB limits stay enforced on every frame).
+            let parts, mergedBytes = size;
+            if (timeoutMs === undefined && boundAtEnqueue) {
+              while (pending.length && pending[0][2] === boundAtEnqueue && sameDeltaStream(event, pending[0][0])
+                && mergedBytes + pending[0][1] <= MAX_COALESCED_DELTA_BYTES) {
+                const [nextEvent, nextSize] = pending.shift(); bytes -= nextSize;
+                mergedBytes += nextSize;
+                (parts ??= [event.params.delta]).push(nextEvent.params.delta);
+              }
+            }
+            return parts ? { ...event, params: { ...event.params, delta: parts.join('') } } : event;
+          }
           continue;
         }
         if (closed) {
@@ -1388,6 +1443,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     },
     dispose() {
       disposed = true;
+      detachClosed();
       onCloseCallback = undefined;
       stepSignal?.removeEventListener('abort', notify);
       stepController = undefined;
@@ -1540,7 +1596,6 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs
   // still charge a repeated complete receipt delta as a stream delta (it is not a snapshot), and
   // never retain the receipt text. Ordinary prose, a real text extension, a quoted [ACP] line or
   // a later round's msg-proxy-<round>-<hash> text still go through the normal reconciler.
-  const BILI_MARKER_ID = /^msg-proxy-\d{13}-\d+$/;
   // Receipt bodies are the result's first line: compress/decompress/search_context receipts
   // start with the confirmed operation words below; acp_cache has no explicit icon in the proxy
   // (it falls back to 📦) and its first line is "ACP CACHE REPORT (...) — ..."; search_context
@@ -2002,6 +2057,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
     if (!entry) return undefined;
     warmPool.delete(key);
     clearTimeout(entry.timer);
+    entry.detachClosed();
     if (entry.closed()) { closeWarmClient(entry.client); return undefined; }
     return entry.client;
   }
@@ -2011,6 +2067,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
     const existing = warmPool.get(key);
     if (existing) {
       clearTimeout(existing.timer);
+      existing.detachClosed();
       warmPool.delete(key);
       if (existing.client !== client) closeWarmClient(existing.client);
     }
@@ -2018,32 +2075,33 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       const oldestKey = warmPool.keys().next().value;
       const oldest = warmPool.get(oldestKey);
       warmPool.delete(oldestKey);
-      if (oldest) { clearTimeout(oldest.timer); closeWarmClient(oldest.client); }
+      if (oldest) { clearTimeout(oldest.timer); oldest.detachClosed(); closeWarmClient(oldest.client); }
     }
-    const timer = setTimeout(() => {
-      if (warmPool.get(key)?.client === client) warmPool.delete(key);
+    let closed = false;
+    const entry = { client, timer: undefined, closed: () => closed, detachClosed: () => {} };
+    entry.timer = setTimeout(() => {
+      if (warmPool.get(key) === entry) {
+        warmPool.delete(key);
+        entry.detachClosed();
+      }
       closeWarmClient(client);
     }, WARM_TTL_MS);
-    timer.unref?.();
-    let closed = false;
-    warmPool.set(key, { client, timer, closed: () => closed });
+    entry.timer.unref?.();
+    warmPool.set(key, entry);
     // Evict a client that closes while idle instead of handing a dead one to the next turn.
-    if (typeof client?.closed?.then === 'function') {
-      const onClosed = () => {
-        closed = true;
-        const entry = warmPool.get(key);
-        if (entry?.client !== client) return;
-        clearTimeout(entry.timer);
-        warmPool.delete(key);
-        closeWarmClient(client); // idempotent; also removes the client's scratch dir
-      };
-      client.closed.then(onClosed, onClosed).catch(() => {});
-    }
+    entry.detachClosed = onClientClosed(client?.closed, () => {
+      closed = true;
+      if (warmPool.get(key) !== entry) return;
+      clearTimeout(entry.timer);
+      warmPool.delete(key);
+      closeWarmClient(client); // idempotent; also removes the client's scratch dir
+    });
   }
   function drainWarmPool() {
     const closing = [];
     for (const entry of warmPool.values()) {
       clearTimeout(entry.timer);
+      entry.detachClosed();
       closing.push(entry.client.close().catch(() => {}));
     }
     warmPool.clear();

@@ -651,6 +651,34 @@ test('stream happy path emits reasoning, deltas, block-end, disjoint usage, and 
   assert.equal(mock.closeCalls, 1);
 });
 
+test('queued adjacent deltas coalesce in bounded batches only when a backpressured consumer drains them', async () => {
+  const deltas = Array.from({ length: 12 }, () => 'x');
+  let mock;
+  mock = mockClient({
+    onRequest(method) {
+      if (method !== 'turn/start') return;
+      setImmediate(() => {
+        for (const delta of deltas) mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta } });
+        mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'm1', type: 'agentMessage', text: deltas.join('') } } });
+        mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+      });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
+  const stream = adapter.stream(baseOptions());
+  const first = await stream.next();
+  assert.deepEqual(first.value, { type: 'block-start', index: 0, blockType: 'text' });
+  const second = await stream.next();
+  assert.equal(second.value.type, 'text-delta');
+  const chunks = await collect(stream);
+  const batches = [second.value, ...chunks].filter(c => c?.type === 'text-delta');
+  assert.ok(batches.length > 1);
+  assert.equal(batches.map(c => c.text).join(''), deltas.join(''));
+  assert.ok(batches.some(c => c.text.length > 1));
+  assert.equal(chunks.find(c => c.type === 'block-end')?.block.text, deltas.join(''));
+});
+
 test('stream handles dynamicTools, parallel item/tool/call batching, multi-step live resume, and usage.last', async () => {
   const openCalls = [];
   const mock = mockClient({
@@ -3389,6 +3417,7 @@ test('aborting during warm client startup rejects at once, passes the turn signa
 
 test('a pooled client that dies while idle is evicted and closed', async () => {
   const mocks = [];
+  const closedThenCalls = [];
   const open = async () => {
     const mock = mockClient({
       async onRequest(method) {
@@ -3401,17 +3430,25 @@ test('a pooled client that dies while idle is evicted and closed', async () => {
       },
     });
     mocks.push(mock);
+    let thenCalls = 0;
+    const closed = mock.client.closed;
+    const then = closed.then;
+    closed.then = (...args) => (++thenCalls, then.apply(closed, args));
+    closedThenCalls.push(() => thenCalls);
     return mock.client;
   };
   open.cacheKey = () => 'k1';
   const adapter = createAdapter(FakeLlmAdapter, { open });
   assert.deepEqual((await collect(adapter.stream(baseOptions()))).at(-1), { type: 'finish', reason: { kind: 'stop' } });
-  assert.equal(mocks.length, 1);
+  assert.deepEqual((await collect(adapter.stream(baseOptions()))).at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  assert.equal(mocks.length, 1); // the live warm client is reused across turns
+  assert.equal(closedThenCalls[0](), 1); // ...without accumulating one close subscription per turn
   mocks[0].closeWith(new Error('Codex app-server exited'));
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(mocks[0].closeCalls, 1); // eviction closes it so launch.js can remove its scratch dir
   assert.deepEqual((await collect(adapter.stream(baseOptions()))).at(-1), { type: 'finish', reason: { kind: 'stop' } });
   assert.equal(mocks.length, 2); // the dead client was never handed out again
+  assert.equal(closedThenCalls[1](), 1);
 });
 
 test('https image URLs share the inline byte budget while localImage paths do not', async () => {
