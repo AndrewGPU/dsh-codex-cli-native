@@ -970,8 +970,22 @@ function jsonWireBytes(value) {
   return Buffer.byteLength(JSON.stringify(value));
 }
 
-async function injectHistoryItems(client, threadId, items) {
-  if (jsonWireBytes(items) > MAX_INJECT_AGGREGATE_BYTES) {
+// Replay items are plain JSON objects owned by this request, so their array wire size is exactly
+// each item's serialized UTF-8 length plus brackets and commas. Measure once for budget and batches.
+function measureHistoryItems(items) {
+  const sizes = [];
+  let total = 2 + Math.max(0, items.length - 1);
+  for (const item of items) {
+    const bytes = jsonWireBytes(item);
+    sizes.push(bytes);
+    total += bytes;
+  }
+  return { sizes, total };
+}
+
+async function injectHistoryItems(client, threadId, items, measured = null) {
+  const { sizes, total } = measured ?? measureHistoryItems(items);
+  if (total > MAX_INJECT_AGGREGATE_BYTES) {
     throw codedError('Conversation history exceeds the relay body budget; start a new conversation or shorten the history.', 'CONTEXT_WINDOW_EXCEEDED');
   }
   const maxBatchBytes = injectBatchLimit();
@@ -983,8 +997,9 @@ async function injectHistoryItems(client, threadId, items) {
     batch = [];
     batchBytes = MAX_INJECT_ENVELOPE_BYTES;
   };
-  for (const item of items) {
-    const itemBytes = jsonWireBytes(item);
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index];
+    const itemBytes = sizes[index];
     if (itemBytes > MAX_INJECT_ITEM_BYTES) {
       throw codedError(`A replayed history item exceeds the ${MAX_INJECT_ITEM_BYTES} byte transport limit (actual ${itemBytes} bytes escaped). Start a new conversation or shorten the message.`, 'CONTEXT_WINDOW_EXCEEDED');
     }
@@ -2033,6 +2048,21 @@ function shouldRelayUpstream(codexInfo, useBiliRelay, speedMode, transport = 'ss
         && codexInfo.upstream.provider !== 'openai'));
 }
 
+// Build the route-closing view outside the per-turn stream generator so an idle, parked or
+// warm-pooled client does not keep that generator's options and transcript alive.
+function closeThroughBridge(opened, bridge, routeToken, relayUpstream) {
+  const rawClose = opened.close;
+  return {
+    ...opened,
+    routeToken,
+    relayUpstream: Boolean(relayUpstream),
+    close: async () => {
+      bridge.deleteRoute(routeToken);
+      return rawClose?.();
+    },
+  };
+}
+
 export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null, enterStep = null, toolBatchSettleMs = 40, toolBatchMaxMs = 300, toolUsageWaitMs = 0 }) {
   let cache, lastGood, shared, sharedKey; // Only successful metadata, never authority to generate.
   let catalogEpoch = 0;
@@ -2548,20 +2578,11 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           bridge.deleteRoute(routeInfo.token);
           throw err;
         }
-        const rawClose = opened.close;
         // `relayUpstream` records the physical relay capability of this CLI process: it is true
         // only when a configured upstream base_url makes the bridge relay the traffic. The Bili
         // lane additionally needs the preference, so callers combine it with `useBiliRelay` before
         // choosing the lossy-free history policy; preferences alone must never flip it.
-        return {
-          ...opened,
-          routeToken: routeInfo.token,
-          relayUpstream: Boolean(relayUpstream),
-          close: async () => {
-            bridge.deleteRoute(routeInfo.token);
-            return rawClose?.();
-          },
-        };
+        return closeThroughBridge(opened, bridge, routeInfo.token, relayUpstream);
       };
 
       let entry, client, mail, priorBlocks, receiptIds, gen, threadId;
@@ -2625,12 +2646,15 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 mail.attachStep({ controller, signal, onActivity: resetIdle });
                 resetIdle();
                 const effectiveEffort = reasoningEffort ?? cachedModelInfo()?.reasoning?.defaultEffort;
-                turn = (await client.request('turn/start', {
+                const resumed = Promise.resolve(client.request('turn/start', {
                   threadId,
                   input: serialized.input,
                   ...(effectiveEffort !== undefined ? { effort: effectiveEffort } : {}),
                   ...(prefs.reasoningSummary !== 'auto' ? { summary: prefs.reasoningSummary } : {}),
-                }))?.turn;
+                }));
+                // Abort may fire synchronously inside request(), before raceAbort can subscribe.
+                if (signal.aborted) resumed.catch(() => {});
+                turn = (await raceAbort(resumed, signal))?.turn;
               } catch (err) {
                 // Only a dead parked thread or a broken local transport may fall back to a fresh
                 // thread. A timeout, context limit, rate limit, or auth rejection may already have
@@ -2752,6 +2776,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           let developerInstructions;
           let input;
           let replay = null;
+          let replayMeasurement = null;
           let preparedTail = null;
           let preparedTrailingImages = null;
           if (options.messages.length > 1 && injectItemsSupported !== false) {
@@ -2876,7 +2901,8 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               };
               let plan = await planFreshReplay(planOptions);
               if (plan.replay?.preservedAll) {
-                const historyBytes = jsonWireBytes(plan.historyItems);
+                const measured = measureHistoryItems(plan.historyItems);
+                const historyBytes = measured.total;
                 // Batching splits RPC lines but not the relay HTTP body: bridge.js refuses relay
                 // bodies above MAX_RELAY_BODY_BYTES (32 MiB) before billion-context can fold them.
                 // The history alone must stay under its existing 24 MiB cap, and the whole turn
@@ -2887,7 +2913,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                   + jsonWireBytes(plan.turnInput ?? []);
                 if (historyBytes > MAX_INJECT_AGGREGATE_BYTES || turnBytes > MAX_RELAY_TURN_BYTES) {
                   plan = await planFreshReplay({ ...planOptions, preserveAll: false });
-                }
+                } else replayMeasurement = measured;
               }
               developerInstructions = plan.developerInstructions;
               input = plan.turnInput;
@@ -2915,7 +2941,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               // Raw Responses items, split into wire-safe batches: roles, order, and
               // function_call/function_call_output pairing stay native, and billion-context can
               // fold them because they live in `input`.
-              await injectHistoryItems(client, threadId, replay.historyItems);
+              await injectHistoryItems(client, threadId, replay.historyItems, replayMeasurement);
             } catch (err) {
               // Injection is all-or-nothing: no turn starts after a partial batch. Drop the thread
               // so a half-populated ephemeral thread can never be resumed, then either fall back

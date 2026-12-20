@@ -24,7 +24,8 @@
 
 // Conservative token estimate so CJK text and code are not mis-budgeted as English prose:
 // CJK/CJK-punctuation glyphs cost ~1 token each, other bytes ~1/3.4 token.
-const CJK_CHARS = /[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef\u3000-\u303f]/g;
+// Count CJK runs without allocating a match array entry for every character.
+const CJK_CHARS = /[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef\u3000-\u303f]+/g;
 const CHARS_PER_TOKEN = 3.4;
 const CJK_TOKENS = 1.05;
 // Budget = window * 0.55 minus space reserved for the system prompt, tool schemas, the current
@@ -58,8 +59,8 @@ function clamp(value, min, max) {
 export function estimateTokens(value) {
   const text = typeof value === 'string' ? value : '';
   if (!text) return 0;
-  const cjk = (text.match(CJK_CHARS) ?? []).length;
-  const rest = text.length - cjk;
+  const rest = text.replace(CJK_CHARS, '').length;
+  const cjk = text.length - rest;
   return Math.ceil(cjk * CJK_TOKENS + rest / CHARS_PER_TOKEN);
 }
 

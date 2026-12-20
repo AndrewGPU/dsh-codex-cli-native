@@ -3851,6 +3851,44 @@ test('cross-turn idle reuse works even when host does not backfill assistant ans
   assert.equal(mock.closeCalls, 1);
 });
 
+test('cancelling a reused parked turn while turn/start is unanswered interrupts promptly and closes once', { timeout: 1000 }, async () => {
+  const ac = new AbortController();
+  let turnCount = 0;
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return undefined;
+      if (++turnCount === 2) {
+        queueMicrotask(() => ac.abort());
+        return await new Promise(() => {});
+      }
+      queueMicrotask(() => {
+        mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm_1', delta: 'Ready.' } });
+        mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [{ id: 'm_1', type: 'agentMessage', text: 'Ready.', phase: 'final_answer' }] } } });
+      });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client, toolBatchSettleMs: 0, toolBatchMaxMs: 0 });
+  const first = await collect(adapter.stream(baseOptions({ sessionId: 'sess_cancel_parked' })));
+  assert.equal(first.at(-1).reason.kind, 'stop');
+  assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 1);
+  assert.equal(mock.closeCalls, 0);
+
+  const messages = [...baseOptions().messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'Ready.' }] },
+    { role: 'user', content: [{ type: 'text', text: 'second' }] }];
+  await assert.rejects(
+    collect(adapter.stream(baseOptions({ sessionId: 'sess_cancel_parked', messages, signal: ac.signal }))),
+    error => error.code === 'CODEX_TURN_INTERRUPTED',
+  );
+  assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 1, 'no fresh thread may be opened on cancel');
+  assert.equal(mock.requests.filter(r => r.method === 'turn/start').length, 2, 'reused turn/start must not be replayed or duplicated');
+  assert.equal(mock.requests.some(r => r.method === 'thread/delete'), false);
+  assert.equal(mock.closeCalls, 1, 'the parked client must be closed exactly once');
+  await adapter.dispose();
+  assert.equal(mock.closeCalls, 1);
+});
+
 test('fingerprint change falls back to a fresh ephemeral thread and closes the old one', async () => {
   let turnCount = 0;
   const mocks = [];
