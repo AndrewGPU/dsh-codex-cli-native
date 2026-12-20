@@ -39,6 +39,6 @@ test('npm installation documentation and the exact shipped allowlist match the p
     'LICENSE', 'THIRD_PARTY_NOTICES.md', 'docs/licensing.md', 'docs/releasing.md',
     'docs/market-entry.yml.example', 'docs/release-notes-0.2.6.md', 'docs/release-notes-0.2.7.md',
     'docs/release-notes-0.2.8.md', 'docs/release-notes-0.2.9.md',
-    'docs/release-notes-0.2.11.md', notesPath,
+    'docs/release-notes-0.2.11.md', 'docs/release-notes-0.2.12.md', notesPath,
   ]);
 });

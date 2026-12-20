@@ -1095,22 +1095,40 @@ test('system-prompt/assemble neutralizes only the exact identity section on the 
   env.dispose();
 });
 
-test('agent/pre-step notice leases read the admitted enter result and gate silent endings', async () => {
+test('agent/pre-step notice leases gate silent endings by sender and active children', async () => {
   const home = await mkdtemp(join(tmpdir(), 'dsh-codex-notice-'));
   const running = (id, parentId) => ({ kind: 'child', id, parentId, activity: 'running' });
+  const body = 'a human-sounding body that must never decide';
   const notice = sender => ({
     role: 'user',
-    content: [{ type: 'text', text: 'a human-sounding body that must never decide' }],
+    content: [{ type: 'text', text: body }],
     source: { kind: 'subagent-settled', form: 'notice', summary: 'x', senderSessionId: sender },
+  });
+  const relay = sender => ({
+    role: 'user',
+    content: [{ type: 'text', text: body }],
+    source: { kind: 'agent-message', form: 'relay', senderSessionId: sender },
+  });
+  const snapshot = (kind = 'runtime-context') => ({
+    role: 'user',
+    content: [{ type: 'text', text: body }],
+    source: { kind, form: 'snapshot' },
   });
   const human = text => ({ role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } });
   try {
     for (const [label, messages, descendants, childStatus, listError, expected] of [
+      ['relay, notice and snapshot from the same sender', [relay('child_a'), notice('child_a'), snapshot()], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'stop'],
+      ['external relay without a matching notice', [notice('child_a'), relay('child_c')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
+      ['external relay with same-sender notice and an active child', [relay('grandchild'), notice('grandchild')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent'), running('grandchild', 'child_a')], 'running', undefined, 'EMPTY_RESPONSE'],
+      ['unsettled direct relay sender with another running child', [notice('child_a'), relay('child_b')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent'), running('child_c', 'sess_parent')], 'running', undefined, 'stop'],
+      ['inactive direct relay and snapshots with another running child', [relay('child_a'), snapshot(), snapshot('time-context')], [{ ...running('child_a', 'sess_parent'), activity: 'inactive' }, running('child_b', 'sess_parent')], 'running', undefined, 'stop'],
+      ['direct relay only itself', [relay('child_a')], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
       ['another child running', [notice('child_a')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'stop'],
-      ['another child idle', [notice('child_a')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'idle', undefined, 'EMPTY_RESPONSE'],
+      ['another child idle with pending inbox', [notice('child_a')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'idle', undefined, 'EMPTY_RESPONSE'],
       ['only the sender', [notice('child_a')], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
       ['non-notice input', [human('hello')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
       ['mixed human and notice', [notice('child_a'), human('hello')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
+      ['mixed human with relay and notice from the same sender', [notice('child_a'), relay('child_a'), human('hello')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
       ['query failure', [notice('child_a')], [], 'running', new Error('listing failed'), 'EMPTY_RESPONSE'],
     ]) {
       const sub = mockSubprocess((msg, stdout) => {
@@ -1126,7 +1144,7 @@ test('agent/pre-step notice leases read the admitted enter result and gate silen
       const agent = { id: 'agent_notice', session: { id: 'sess_parent' } };
       const calls = [];
       const env = mockCtx(sub, {
-        agents: { get: sid => (sid === 'sess_parent' ? agent : (['child_a', 'child_b'].includes(sid) ? { status: childStatus } : undefined)) },
+        agents: { get: sid => (sid === 'sess_parent' ? agent : (descendants.some(entry => entry.id === sid) ? { status: childStatus, inbox: { hasPending: childStatus === 'idle' } } : undefined)) },
         subagents: { async listDescendants(rootId, signal) { calls.push([rootId, signal]); if (listError) throw listError; return descendants; } },
       });
       apply(env.ctx, { executable: '/bin/codex', codexHome: home, transport: 'auto' });

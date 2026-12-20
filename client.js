@@ -24,6 +24,8 @@ window.__ModuleLoader__.load({
         speedShortcutToFast: 'Fast mode · Standard → Fast (priority) · new turns only; the running turn is unchanged',
         speedShortcutToStandard: 'Fast mode · Fast → Standard · new turns only; the running turn is unchanged',
         speedToggleFailed: 'Speed mode change was not applied. Try again.',
+        speedPendingToFast: 'Fast mode · Standard → Fast after this turn · click again to cancel',
+        speedPendingToStandard: 'Fast mode · Fast → Standard after this turn · click again to cancel',
         outputVerbosityLabel: 'Output verbosity',
         verbosityDefault: 'Default',
         verbosityLow: 'Low',
@@ -95,6 +97,8 @@ window.__ModuleLoader__.load({
         speedShortcutToFast: '加速模式 · 标准 → 加速 (Fast) · 仅新 turn 生效，运行中的 turn 不变',
         speedShortcutToStandard: '加速模式 · 加速 → 标准 · 仅新 turn 生效，运行中的 turn 不变',
         speedToggleFailed: '速度模式切换未生效，请重试。',
+        speedPendingToFast: '加速模式 · 本轮结束后从标准切换到加速 (Fast) · 再点取消',
+        speedPendingToStandard: '加速模式 · 本轮结束后从加速切换到标准 · 再点取消',
         outputVerbosityLabel: '输出详略度',
         verbosityDefault: '默认',
         verbosityLow: '简洁',
@@ -771,12 +775,14 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       );
     }
 
-    function SpeedShortcut({ directory, configForms, t, locked }) {
+    function SpeedShortcut({ directory, configForms, t, locked, sessionId, useSession }) {
       const form = configForms && typeof configForms.get === 'function' ? configForms.get(formId) : null;
       const [dirSnap, setDirSnap] = React.useState(() => directory?.getSnapshot?.() ?? null);
       const [formSnap, setFormSnap] = React.useState(() => readSnapshot(form));
       const [busy, setBusy] = React.useState(false);
       const [failed, setFailed] = React.useState(false);
+      const [pending, setPending] = React.useState(null);
+      const running = Boolean(useSession?.(s => s.running));
       const aliveRef = React.useRef(false);
       const busyRef = React.useRef(false);
 
@@ -813,21 +819,22 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         return () => style.remove();
       }, [visible]);
 
-      if (!visible) return null;
-
       const speed = speedValue(formSnap.value?.speedMode);
       const isFast = speed === 'fast';
       const next = isFast ? 'standard' : 'fast';
-      const hint = failed ? t('speedToggleFailed') : t(isFast ? 'speedShortcutToStandard' : 'speedShortcutToFast');
       const disabled = Boolean(locked) || busy || !formSnap.writable;
+      const pendingSpeed = running && pending && pending.speed !== speed ? pending.speed : null;
+      const shownSpeed = pendingSpeed ?? speed;
+      const hint = pendingSpeed
+        ? t(pendingSpeed === 'fast' ? 'speedPendingToFast' : 'speedPendingToStandard')
+        : failed ? t('speedToggleFailed') : t(isFast ? 'speedShortcutToStandard' : 'speedShortcutToFast');
 
-      async function toggle() {
-        setFailed(false);
-        if (disabled || busyRef.current || !form || typeof form.set !== 'function') return;
+      async function writeSpeed(target) {
+        if (busyRef.current || !form || typeof form.set !== 'function') return;
         busyRef.current = true;
         setBusy(true);
         try {
-          const applied = await form.set('speedMode', next);
+          const applied = await form.set('speedMode', target);
           if (!applied && aliveRef.current) {
             console.warn('[codex-cli-native] speed mode change was not applied; the config may have changed.');
             setFailed(true);
@@ -840,14 +847,36 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         }
       }
 
-      return h('span', { className: 'codexCliNativeSpeedSeat', 'data-speed': speed },
+      React.useEffect(() => {
+        if (!pending) return;
+        const valid = pending.sessionId === sessionId && pending.form === form && visible && !locked && formSnap.writable && pending.speed !== speed;
+        if (valid && running) return;
+        setPending(null);
+        if (!valid) return;
+        setFailed(false);
+        void writeSpeed(pending.speed);
+      }, [pending, running, visible, locked, formSnap.writable, speed, sessionId, form]);
+
+      if (!visible) return null;
+
+      function toggle() {
+        setFailed(false);
+        if (disabled || busyRef.current || !form || typeof form.set !== 'function') return;
+        if (running) {
+          setPending(prev => prev ? null : { speed: next, sessionId, form });
+          return;
+        }
+        return writeSpeed(next);
+      }
+
+      return h('span', { className: 'codexCliNativeSpeedSeat', 'data-speed': shownSpeed },
         h('button', {
           type: 'button',
           className: 'codexCliNativeSpeedBtn',
-          'data-speed': speed,
+          'data-speed': shownSpeed,
           title: hint,
           'aria-label': hint,
-          'aria-pressed': isFast,
+          'aria-pressed': shownSpeed === 'fast',
           disabled,
           onClick: toggle,
         }, h('svg', { viewBox: '0 0 16 16', 'aria-hidden': 'true' },

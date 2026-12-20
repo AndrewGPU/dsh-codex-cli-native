@@ -114,17 +114,19 @@ function createStepTracker(ctx) {
   const noticeSteps = new WeakMap();
 
   const noticeStep = (messages, signal, modelSelection) => {
-    // Only the host's own runtime-context recap is not real input. Every other
-    // claimed message must be a settled-child notice; text content is never read.
+    // Only runtime-context and time-context snapshots are not input. Settled notices
+    // and relays contribute sender ids only; silence checks each against host children.
     if (!signal || signal.aborted || modelSelection?.provider !== PROVIDER || !Array.isArray(messages)) return null;
     const senders = new Set();
     for (const message of messages) {
       const source = message?.source;
-      if (source?.kind === 'runtime-context') continue;
+      if (source?.kind === 'runtime-context'
+        || (source?.kind === 'time-context' && source.form === 'snapshot')) continue;
       if (message?.role !== 'user') return null;
-      if (source?.kind !== 'subagent-settled' || source?.form !== 'notice') return null;
-      if (typeof source.senderSessionId !== 'string' || !source.senderSessionId) return null;
-      senders.add(source.senderSessionId);
+      if (typeof source?.senderSessionId !== 'string' || !source.senderSessionId) return null;
+      if ((source.kind === 'subagent-settled' && source.form === 'notice')
+        || (source.kind === 'agent-message' && source.form === 'relay')) senders.add(source.senderSessionId);
+      else return null;
     }
     return senders.size > 0 ? { signal, senders } : null;
   };
@@ -258,17 +260,17 @@ function createStepTracker(ctx) {
         if (stepSignal.aborted || signal?.aborted) return false;
         // The listing awaited: a newer step, a cleared record or cancellation now forbids silence.
         if (noticeSteps.get(agent) !== currentNotice) return false;
-        return Array.isArray(descendants) && descendants.some(entry => {
-          if (!(entry?.kind === 'child'
-            && entry.parentId === rootId
-            && entry.activity === 'running'
-            && typeof entry.id === 'string'
-            && !currentNotice.senders.has(entry.id))) return false;
-          // Host 0.3.0-rc.4 lists resident sessions as "running"; only a live
-          // agent or one with queued inbox input is still doing work.
+        if (!Array.isArray(descendants)) return false;
+        const children = descendants.filter(entry => entry?.kind === 'child'
+          && entry.parentId === rootId
+          && typeof entry.id === 'string');
+        // Every sender must be a listed direct child; completed children stay listed.
+        if (![...currentNotice.senders].every(id => children.some(entry => entry.id === id))) return false;
+        return children.some(entry => {
+          if (!(entry.activity === 'running' && !currentNotice.senders.has(entry.id))) return false;
+          // Catalog activity alone also lists resident sessions; require a live agent too.
           try {
-            const child = agents?.get?.(entry.id);
-            return child?.status === 'running' || child?.inbox?.hasPending === true;
+            return agents?.get?.(entry.id)?.status === 'running';
           } catch {
             return false;
           }

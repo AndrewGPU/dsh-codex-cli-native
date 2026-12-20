@@ -523,6 +523,7 @@ test('ConfigPage handles loading, unavailable, read-only, Windows paths, and mut
 test('SpeedShortcut lightning button renders only for codex-cli-native and toggles speedMode live', async () => {
   const harness = createReactHarness();
   const setCalls = [];
+  let running = false;
   let formSnap = { status: 'ready', value: { speedMode: 'standard' }, revision: 1, writable: true };
   const formListeners = new Set();
   const form = {
@@ -555,26 +556,56 @@ test('SpeedShortcut lightning button renders only for codex-cli-native and toggl
   assert.equal(shortcut.meta.inject('bad').directory, null);
 
   const injected = shortcut.meta.inject('sess-1');
-  harness.mount(harness.React.createElement(shortcut.renderer, { ...injected, t: k => k, locked: false }));
+  const element = harness.React.createElement(shortcut.renderer, {
+    ...injected, t: k => k, locked: false, useSession: select => select({ running }),
+  });
+  const button = () => harness.findAll(n => n.type === 'button')[0];
+  const shown = () => {
+    const { props } = button();
+    return [props['data-speed'], props['aria-pressed']];
+  };
+  const setRunning = value => { running = value; harness.mount(element); };
+  harness.mount(element);
   // Hidden when another provider is selected.
   assert.equal(harness.getTree(), null);
 
   // Appears when codex-cli-native is selected and toggles standard <-> fast.
   dirSnap = { current: { provider: 'codex-cli-native', model: 'gpt-6-sol' } };
   for (const fn of dirListeners) fn();
-  let btn = harness.findAll(n => n.type === 'button')[0];
+  let btn = button();
   assert.ok(btn);
-  assert.equal(btn.props['data-speed'], 'standard');
-  assert.equal(btn.props['aria-pressed'], false);
+  assert.deepEqual(shown(), ['standard', false]);
 
   await btn.props.onClick();
   assert.deepEqual(setCalls, [['speedMode', 'fast']]);
-  btn = harness.findAll(n => n.type === 'button')[0];
-  assert.equal(btn.props['data-speed'], 'fast');
-  assert.equal(btn.props['aria-pressed'], true);
-
+  assert.deepEqual(shown(), ['fast', true]);
+  btn = button();
   await btn.props.onClick();
   assert.deepEqual(setCalls, [['speedMode', 'fast'], ['speedMode', 'standard']]);
+
+  // While running, clicks stage/cancel visually; only going idle commits a single click once.
+  setCalls.length = 0;
+  setRunning(true);
+  btn = button();
+  await btn.props.onClick();
+  assert.deepEqual(setCalls, []);
+  assert.deepEqual(shown(), ['fast', true]);
+  btn = button();
+  await btn.props.onClick();
+  assert.deepEqual(shown(), ['standard', false]);
+  setRunning(false);
+  await Promise.resolve();
+  assert.deepEqual(setCalls, []);
+
+  setRunning(true);
+  await button().props.onClick();
+  assert.deepEqual(setCalls, []);
+  assert.deepEqual(shown(), ['fast', true]);
+  setRunning(false);
+  setRunning(false);
+  await Promise.resolve();
+  assert.deepEqual(setCalls, [['speedMode', 'fast']]);
+  assert.deepEqual(shown(), ['fast', true]);
   harness.unmount();
 });
 
