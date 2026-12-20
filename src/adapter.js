@@ -25,6 +25,8 @@ const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 const MAX_TOOL_USAGE_WAIT_MS = 1_500;
 const CATALOG_TTL_MS = 300_000;
 const DEGRADED_CACHE_TTL_MS = 60_000;
+// After a fresh healthy custom-provider catalog omits a model, remember just that name briefly.
+const UNLISTED_MODEL_TTL_MS = 60_000;
 const MAX_PARKED = 8;
 const PARK_TTL_MS = 15 * 60_000;
 const VALID_REASONING_SUMMARIES = new Set(['auto', 'concise', 'detailed', 'none']);
@@ -2120,6 +2122,11 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       return { models: result.models, config: result.config, fromCache: false };
     } finally { if (!providedClient) await client.close(); }
   }
+  function rememberUnlistedModel(target, model) {
+    if (!target || !isCustomProvider(target.config) || target.models.has(model)) return;
+    target.unlistedModel = model;
+    target.unlistedUntil = Date.now() + UNLISTED_MODEL_TTL_MS;
+  }
   function fetchCatalog(signal, { force = false } = {}) {
     signal?.throwIfAborted();
     const key = currentKey();
@@ -2187,9 +2194,29 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
     async resolveModel(provider, model, signal) {
       let entry = await fetchCatalog(signal);
       if (!entry) throw codedError(loginMessage, 'AUTH');
-      if (!entry.models.has(model) && entry.fromCache) {
+      let skipRefresh = !entry.models.has(model) && entry.fromCache
+        && cache?.models === entry.models && cache.unlistedModel === model && cache.unlistedUntil > Date.now();
+      if (skipRefresh) {
+        let inspected;
+        try {
+          inspected = typeof open.inspectCodexHome === 'function'
+            ? await raceAbort(Promise.resolve().then(() => open.inspectCodexHome()), signal)
+            : null;
+        } catch {
+          if (signal?.aborted) throw signal.reason;
+        }
+        signal?.throwIfAborted?.();
+        // A same-home provider switch can reuse the cache key; refresh if the current provider differs.
+        skipRefresh = text(inspected?.modelProvider) && inspected.modelProvider === entry.config?.modelProvider
+          && cache?.models === entry.models && cache.unlistedModel === model && cache.until > Date.now()
+          && cache.unlistedUntil > Date.now();
+      }
+      if (!entry.models.has(model) && entry.fromCache && !skipRefresh) {
         entry = await fetchCatalog(signal, { force: true });
         if (!entry) throw codedError(loginMessage, 'AUTH');
+      }
+      if (!entry.fromCache && cache?.models === entry.models && lastGood?.models === entry.models) {
+        rememberUnlistedModel(cache, model);
       }
       let found = entry.models.get(model);
       if (!found) {
@@ -2756,6 +2783,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             if (!result.degraded && epoch === catalogEpoch && currentKey() === key) {
               lastGood = { key, models: result.models, config: result.config };
               cache = { key, models: result.models, config: result.config, until: Date.now() + CATALOG_TTL_MS };
+              rememberUnlistedModel(cache, model);
             }
           }
           const advertised = models.get(model);

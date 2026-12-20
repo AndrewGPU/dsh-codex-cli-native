@@ -6769,6 +6769,37 @@ test('prepareCall honors an already-aborted signal before resolving the model', 
   await adapter.dispose();
 });
 
+test('prepareCall reuses unlisted custom-provider models but refreshes on provider switch or invalidateCatalog', async () => {
+  let openCalls = 0;
+  let modelProvider = 'sub2api';
+  const open = async () => {
+    openCalls++;
+    return mockClient({
+      account: null,
+      requiresOpenaiAuth: false,
+      config: { modelProvider, model: 'default' },
+      onRequest(method) {
+        if (method !== 'model/list') return;
+        const data = [{ model: 'listed' }];
+        if (openCalls > 1) data.push({ model: 'unlisted', inputModalities: ['text'] });
+        return { data, nextCursor: null };
+      },
+    }).client;
+  };
+  open.inspectCodexHome = async () => ({ modelProvider });
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  for (let i = 0; i < 5; i++) assert.equal((await adapter.prepareCall(PROVIDER, 'unlisted')).model.id, 'unlisted');
+  assert.equal(openCalls, 1);
+  assert.deepEqual((await adapter.listModels()).map(m => m.id), ['listed', 'default']);
+  modelProvider = 'other-custom';
+  assert.deepEqual((await adapter.prepareCall(PROVIDER, 'unlisted')).model.inputModalities, ['text']);
+  assert.equal(openCalls, 2);
+  adapter.invalidateCatalog();
+  assert.ok((await adapter.listModels()).some(m => m.id === 'unlisted'));
+  assert.equal(openCalls, 3);
+  await adapter.dispose();
+});
+
 test('imageRequestPricing prices cached Codex models synchronously without starting the CLI', async () => {
   const models = [
     { model: 'vision-model', inputModalities: ['text', 'image'] },

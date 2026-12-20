@@ -450,6 +450,7 @@ export function parseCodexTomlSummary(content) {
 // config/auth files stay unchanged. Kept tiny and TTL-bounded so edits are picked up quickly.
 const INSPECT_CACHE_MAX = 4;
 const INSPECT_CACHE_TTL_MS = 60_000;
+const CATALOG_PROBE_CACHE_TTL_MS = 60_000;
 const inspectCache = new Map(); // codexHome -> { signature, until, info }
 
 function copyInspected(info) {
@@ -588,6 +589,8 @@ export function createOpen(subprocess, config, lifetime) {
   });
   // Validate eagerly when a static non-volatile codexHome is passed at startup.
   if (typeof config?.codexHome?.get !== 'function') resolveSettings();
+  // Keep only the latest successful non-empty probe across opens in this closure.
+  let catalogProbeCache = null;
   async function open(requestSignal, options = {}) {
     const persistent = options?.persistent === true;
     const signal = requestSignal ? AbortSignal.any([requestSignal, lifetime]) : lifetime;
@@ -696,9 +699,11 @@ export function createOpen(subprocess, config, lifetime) {
             output += String(chunk);
           });
           handle.stderr?.on?.('data', () => {});
-          handle.done.then(() => {
+          handle.done.then(result => {
             let parsed = null;
-            try { parsed = output ? JSON.parse(output) : null; } catch { parsed = null; }
+            try {
+              if (result?.exitCode === 0 && result?.signal == null && output) parsed = JSON.parse(output);
+            } catch { parsed = null; }
             resolve(Array.isArray(parsed?.models) ? parsed : null);
           }, reject);
         } catch (error) {
@@ -706,12 +711,26 @@ export function createOpen(subprocess, config, lifetime) {
         }
       });
       const probeCatalog = async probeSignal => {
+        // Reuse the open's inspection; otherwise refresh the codexHome/config/auth signature.
+        if (!inspected) await inspectCodexHome(codexHome);
+        const signature = inspectCache.get(codexHome)?.signature;
+        const cacheKey = signature == null ? null : [codexHome, path, codexVersion, signature].join('\0');
+        if (cacheKey && catalogProbeCache?.key === cacheKey && catalogProbeCache.until > Date.now()) {
+          return catalogProbeCache.catalog;
+        }
         const refreshed = await runDebugModels(probeSignal, []);
-        if (refreshed?.models?.length) return refreshed;
+        let catalog = refreshed?.models?.length ? refreshed : null;
+        if (!catalog) {
+          probeSignal?.throwIfAborted?.();
+          // A provider whose catalog refresh failed leaves Codex with an empty model list even
+          // though built-in models still run; the bundled catalog keeps their direct surface.
+          catalog = (await runDebugModels(probeSignal, ['--bundled'])) ?? refreshed;
+        }
         probeSignal?.throwIfAborted?.();
-        // A provider whose catalog refresh failed leaves Codex with an empty model list even
-        // though built-in models still run; the bundled catalog keeps their direct surface.
-        return (await runDebugModels(probeSignal, ['--bundled'])) ?? refreshed;
+        if (cacheKey && catalog?.models?.length) {
+          catalogProbeCache = { key: cacheKey, until: Date.now() + CATALOG_PROBE_CACHE_TTL_MS, catalog };
+        }
+        return catalog;
       };
       try {
         catalogPath = (await ensureDirectToolCatalog({ codexHome, signal, probe: probeCatalog }))?.path ?? null;

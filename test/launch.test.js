@@ -921,6 +921,41 @@ test('stale cache probes models and uses the probe output when the cache is not 
   }
 });
 
+test('missing cache reuses one successful probe until CLI version or config changes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-catalog-reuse-'));
+  try {
+    const configPath = join(root, 'config.toml');
+    await writeFile(configPath, 'model_provider = "openai"\n');
+    let version = '1.2.3';
+    const sub = mockSubprocess({ config: { model_provider: 'openai', model: 'gpt-6.1-sol', web_search: 'disabled' } }, {
+      versionOutput: () => `codex-cli ${version}\n`,
+      debugModelsOutput: { models: [{ slug: 'probed-model', tool_mode: 'code_mode_only' }] },
+    });
+    const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+    const launch = async () => {
+      const client = await open(undefined, { mcpBridgeUrl: 'http://127.0.0.1:50000/mcp/tok' });
+      await client.close();
+    };
+    const count = pred => sub.specs.filter(pred).length;
+    const check = (debugs, opens) => {
+      assert.equal(count(spec => spec.argv.includes('debug')), debugs);
+      assert.equal(count(spec => spec.argv.includes('app-server')), opens);
+      assert.equal(sub.versionSpecs.length, opens);
+    };
+    await launch();
+    await launch();
+    check(1, 2); // cache still absent: one probe, two --version + app-server pairs
+    version = '2.0.0';
+    await launch();
+    check(2, 3); // CLI version change forces a new probe
+    await writeFile(configPath, 'model_provider = "openai"\n# changed\n');
+    await launch();
+    check(3, 4); // config.toml change forces a new probe
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('probe failure with a usable stale cache keeps the launch override', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-codex-catalog-probe-fail-'));
   try {

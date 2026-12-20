@@ -190,6 +190,8 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
       const decoded = decoder.decode(chunk, { stream: true });
       buffer += decoded;
       bufferBytes += Buffer.byteLength(decoded);
+      // A pending line has no newline and is within the limit: avoid rescanning and re-slicing it.
+      if (bufferBytes <= MAX_LINE && !decoded.includes('\n')) return;
       let start = 0;
       let end;
       while (!stopped && (end = buffer.indexOf('\n', start)) !== -1) {
