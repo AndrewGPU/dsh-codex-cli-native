@@ -1,7 +1,7 @@
 // Minimal JSONL transport for the stable Codex app-server protocol.
 
-// Official Codex CLI exec client name (exec/src/lib.rs:889-891 @ 57b32ed); version is read from the selected CLI program.
-export const CODEX_CLIENT_NAME = 'codex_exec';
+// Present as the Codex Desktop client; the version is read dynamically from the selected CLI's `--version`.
+export const CODEX_CLIENT_NAME = 'Codex Desktop';
 
 const MAX_LINE = 24 * 1024 * 1024;
 const MAX_PENDING = 256;
@@ -273,7 +273,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) onAbort();
   try {
-    await request('initialize', { clientInfo: { name: CODEX_CLIENT_NAME, version: codexVersion }, capabilities });
+    await request('initialize', { clientInfo: { name: CODEX_CLIENT_NAME, title: CODEX_CLIENT_NAME, version: codexVersion }, capabilities });
     write({ method: 'initialized' });
   } catch (error) {
     await close();

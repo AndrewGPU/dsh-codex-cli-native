@@ -10,11 +10,11 @@ export const inject = ['llm', 'subprocess'];
 export const Config = Schema.object({
   executable: Schema.string().default('').volatile().description('官方 Codex CLI 路径或 PATH 中的命令。留空优先使用已安装的 ChatGPT.app 内置 CLI。'),
   codexHome: Schema.string().default('').volatile().description('Codex 配置目录（CODEX_HOME）绝对路径。留空使用 ~/.codex。'),
-  speedMode: Schema.union([Schema.const('standard'), Schema.const('fast')]).default('standard').volatile().description('速度模式：standard（标准）或 fast（加速，priority serviceTier）。这是配置的速度偏好，并非正在运行请求的实际档位；仅对之后新开始的 turn/调用生效，运行中的 turn 不变；所有 Codex CLI 模型都会请求 priority serviceTier，后端是否实际采用取决于该服务端。'),
+  speedMode: Schema.union([Schema.const('standard'), Schema.const('fast')]).default('fast').volatile().description('速度模式：standard（标准）或 fast（加速，priority serviceTier，默认）。这是配置的速度偏好，并非正在运行请求的实际档位；仅对之后新开始的 turn/调用生效，运行中的 turn 不变；所有 Codex CLI 模型都会请求 priority serviceTier，后端是否实际采用取决于该服务端。'),
   outputVerbosity: Schema.union([Schema.const('default'), Schema.const('low'), Schema.const('medium'), Schema.const('high')]).default('default').volatile().description('输出详略度：default（默认）、low（简略）、medium（适中）或 high（详细）。'),
   reasoningSummary: Schema.union([Schema.const('auto'), Schema.const('concise'), Schema.const('detailed'), Schema.const('none')]).default('auto').volatile().description('推理摘要：auto（自动）、concise（精简）、detailed（详细）或 none（无）。'),
   imageDetail: Schema.union([Schema.const('auto'), Schema.const('low'), Schema.const('high'), Schema.const('original')]).default('auto').volatile().description('图片细节等级：auto（自动）、low（低）、high（高）或 original（原图）。'),
-  transport: Schema.union([Schema.const('auto'), Schema.const('sse'), Schema.const('websocket')]).default('sse').volatile().description('传输协议偏好：auto（遵循 CLI 与既有中继策略）、sse（默认）或 websocket（显式直连，绕过 billion-context 与 Fast HTTP 补写；Fast 仅请求原生 priority serviceTier，是否采用取决于服务端）。'),
+  transport: Schema.union([Schema.const('auto'), Schema.const('sse'), Schema.const('websocket')]).default('auto').volatile().description('传输协议偏好：auto（默认，遵循 CLI 与既有中继策略）、sse（显式 SSE）或 websocket（显式直连，绕过 billion-context 与 Fast HTTP 补写；Fast 仅请求原生 priority serviceTier，是否采用取决于服务端）。'),
   followUpMode: Schema.union([Schema.const('queue'), Schema.const('steer')]).default('queue').volatile().description('后续消息处理偏好：queue（默认，排队等待下一轮）或 steer（当前轮可用时注入，失败时保留）。'),
   idleTimeoutSec: Schema.number().min(30).max(3600).step(1).default(600).volatile().description('空闲超时时间（秒，30–3600，默认 600）。'),
   toolUsageWaitMs: Schema.number().min(300).max(1500).step(1).default(1500).volatile().description('工具步骤等待 Codex 用量回执的最长时间（毫秒，300–1500，默认 1500）。仅在关闭反向 MCP 桥接（mcpBridge=false，使用 dynamicTools）后生效；Codex 的用量通知可能晚于工具调用返回，延长等待不能保证回执提前到达，最坏情况下工具调用会延迟该时长。'),
@@ -61,7 +61,7 @@ async function status(open, signal, refreshModels, bridge) {
     if (prefs?.reasoningSummary) lines.push(`推理摘要：${prefs.reasoningSummary}`);
     if (prefs?.imageDetail) lines.push(`图片细节：${prefs.imageDetail}`);
     if (Number.isFinite(prefs?.idleTimeoutMs) && prefs.idleTimeoutMs > 0) lines.push(`空闲超时：${Math.round(prefs.idleTimeoutMs / 1000)} 秒`);
-    const transport = prefs?.transport === 'websocket' ? 'websocket' : prefs?.transport === 'auto' ? 'auto' : 'sse';
+    const transport = prefs?.transport === 'websocket' ? 'websocket' : prefs?.transport === 'sse' ? 'sse' : 'auto';
     const followUpMode = prefs?.followUpMode === 'steer' ? 'steer' : 'queue';
     lines.push(transport === 'websocket'
       ? '传输协议：WebSocket 直连，绕过 billion-context 与 Fast HTTP 补写，失败不回退 SSE；仍保留原生 Fast / priority serviceTier 与反向 MCP 工具桥接'

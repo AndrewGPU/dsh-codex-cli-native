@@ -106,9 +106,10 @@ test('Codex gets only the selected auth home, not DSH credential or endpoint ove
     CODEX_HOME: '/other', OPENAI_API_KEY: 'test', OPENAI_BASE_URL: 'https://invalid.test',
     CODEX_API_KEY: 'test', CODEX_HOME_FALLBACK: '/other', LD_PRELOAD: '/no',
     NODE_OPTIONS: '--inspect', DYLD_INSERT_LIBRARIES: '/no', ELECTRON_RUN_AS_NODE: '1', HTTP_PROXY: 'http://127.0.0.1:8080',
-    HOME: '/user', PATH: '/bin',
+    HOME: '/user', PATH: '/bin', CODEX_INTERNAL_ORIGINATOR_OVERRIDE: 'stale-originator',
   });
   assert.equal(overrides.CODEX_HOME, '/selected');
+  assert.equal(overrides.CODEX_INTERNAL_ORIGINATOR_OVERRIDE, 'Codex Desktop');
   for (const key of [
     'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY', 'CODEX_HOME_FALLBACK', 'LD_PRELOAD',
     'NODE_OPTIONS', 'DYLD_INSERT_LIBRARIES', 'ELECTRON_RUN_AS_NODE', 'HTTP_PROXY', 'NODE_USE_ENV_PROXY',
@@ -382,13 +383,16 @@ test('preferences, model_verbosity, modelContextWindow, experimentalApi, and per
       transport: 'auto',
       followUpMode: 'steer',
     });
-    // transport/followUpMode are hot-read and invalid values fall back to sse/queue.
+    // transport/followUpMode are hot-read and invalid values fall back to auto/queue.
     prefs.transport = 'websocket';
     prefs.followUpMode = 'invalid';
     assert.equal(open.preferences().transport, 'websocket');
     assert.equal(open.preferences().followUpMode, 'queue');
     prefs.transport = 'invalid';
-    assert.equal(open.preferences().transport, 'sse');
+    assert.equal(open.preferences().transport, 'auto');
+    prefs.speedMode = 'invalid';
+    assert.equal(open.speedMode(), 'fast');
+    prefs.speedMode = 'fast';
     assert.equal(open.speedMode(), 'fast');
 
     // Out-of-range / invalid values fall back to defaults. The later opens pass no
@@ -784,6 +788,42 @@ test('parseCodexTomlSummary accepts quoted keys, dotted/inline model_providers a
   }
 });
 
+test('parseCodexTomlSummary reads top-level service_tier only', () => {
+  assert.equal(parseCodexTomlSummary('service_tier = "priority"\n').serviceTier, 'priority');
+  assert.equal(parseCodexTomlSummary('model = "gpt-6"\n').serviceTier, null);
+  assert.equal(parseCodexTomlSummary('[profiles.dev]\nservice_tier = "priority"\n').serviceTier, null);
+});
+
+test('readCodexVersion caches a real executable by mtimeMs/size and re-probes after changes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-version-cache-'));
+  try {
+    const executable = join(root, 'codex-cli');
+    await writeFile(executable, '#!/bin/sh\necho codex-cli 1.2.3\n', { mode: 0o755 });
+    let probes = 0;
+    const sub = mockSubprocess(
+      { config: { model_provider: 'openai', web_search: 'disabled' } },
+      { resolveExecutable: () => executable, versionOutput: () => `codex-cli 1.${++probes}.0\n` },
+    );
+    const open = createOpen(sub, { executable, codexHome: root }, new AbortController().signal);
+    const launchVersion = async () => {
+      const client = await open();
+      const version = sub.sent.filter(msg => msg.method === 'initialize').at(-1).params.clientInfo.version;
+      await client.close();
+      return version;
+    };
+    assert.equal(await launchVersion(), '1.1.0');
+    assert.equal(await launchVersion(), '1.1.0');
+    assert.equal(sub.versionSpecs.length, 1);
+
+    // New contents change the size (and mtime), invalidating the cached probe.
+    await writeFile(executable, '#!/bin/sh\necho codex-cli 2.0.0\necho changed\n', { mode: 0o755 });
+    assert.equal(await launchVersion(), '1.2.0');
+    assert.equal(sub.versionSpecs.length, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('parseCodexTomlSummary collects project MCP servers and multi-line inline tables', () => {
   const toml = [
     'mcp_servers = {',
@@ -1025,7 +1065,7 @@ test('an empty refresh falls back to the bundled catalog before launching', asyn
   }
 });
 
-test('each open probes the resolved Codex binary --version and sends that version as codex_exec', async () => {
+test('each open probes the resolved Codex binary --version and sends Codex Desktop client identity and originator', async () => {
   const resolved = '/opt/codex-real/bin/codex-cli';
   const outputs = ['codex-cli 1.2.3\n', '  codex-cli 2.0.0-rc.1  \n'];
   const sub = mockSubprocess(
@@ -1038,7 +1078,9 @@ test('each open probes the resolved Codex binary --version and sends that versio
     assert.deepEqual(sub.versionSpecs.at(-1).argv, [resolved, '--version']);
     assert.deepEqual(sub.specs.at(-1).argv.slice(0, 2), [resolved, 'app-server']);
     assert.deepEqual(sub.versionSpecs.at(-1).env, sub.specs.at(-1).env);
-    assert.deepEqual(sub.sent.filter(msg => msg.method === 'initialize').at(-1).params.clientInfo, { name: 'codex_exec', version: expected });
+    assert.equal(sub.versionSpecs.at(-1).env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE, 'Codex Desktop');
+    assert.equal(sub.specs.at(-1).env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE, 'Codex Desktop');
+    assert.deepEqual(sub.sent.filter(msg => msg.method === 'initialize').at(-1).params.clientInfo, { name: 'Codex Desktop', title: 'Codex Desktop', version: expected });
     await client.close();
   }
   assert.equal(sub.versionSpecs.length, 2);

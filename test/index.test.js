@@ -274,11 +274,11 @@ test('plugin exports metadata and validates volatile Config schema', () => {
   const def = Config({});
   assert.equal(def.executable.get(), '');
   assert.equal(def.codexHome.get(), '');
-  assert.equal(def.speedMode.get(), 'standard');
+  assert.equal(def.speedMode.get(), 'fast');
   assert.equal(def.outputVerbosity.get(), 'default');
   assert.equal(def.reasoningSummary.get(), 'auto');
   assert.equal(def.imageDetail.get(), 'auto');
-  assert.equal(def.transport.get(), 'sse');
+  assert.equal(def.transport.get(), 'auto');
   assert.equal(def.followUpMode.get(), 'queue');
   assert.equal(def.idleTimeoutSec.get(), 600);
   assert.equal(def.toolUsageWaitMs.get(), 1500);
@@ -750,7 +750,8 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
     assert.doesNotMatch(resOk.text, /输出详略/);
     assert.match(resOk.text, /推理摘要：concise/);
     assert.match(resOk.text, /图片细节：high/);
-    assert.match(resOk.text, /传输协议：SSE/);
+    assert.match(resOk.text, /速度模式：加速/);
+    assert.match(resOk.text, /传输协议：自动/);
     assert.match(resOk.text, /后续消息处理：排队/);
     assert.match(resOk.text, /配置偏好，非已运行连接的实际结果/);
     assert.match(resOk.text, /反向 MCP 桥接：/);

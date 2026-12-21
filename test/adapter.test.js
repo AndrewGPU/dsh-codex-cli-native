@@ -7040,3 +7040,259 @@ test('auxiliary purpose calls skip the parked main thread and do not bind its Bi
   await adapter.dispose();
   assert.equal(mocks[0].closeCalls, 1);
 });
+
+test('auto transport keeps a custom provider with native priority on its own transport in Fast mode', async () => {
+  const createRouteCalls = [];
+  const openOptsSeen = [];
+  const mocks = [];
+  const fakeBridge = {
+    hasTools: () => false,
+    resolveBiliOrigin: () => undefined,
+    async createRoute(opts) {
+      createRouteCalls.push(opts);
+      return { token: `rt_${createRouteCalls.length}`, mcpUrl: 'http://127.0.0.1:50000/mcp/rt', relayBaseUrl: 'http://127.0.0.1:50000/bili-relay/rt' };
+    },
+    bindRoute() {},
+    unbindStep() {},
+    deleteRoute() {},
+  };
+  let serviceTier = 'priority';
+  let transport = 'auto';
+  const open = async (_signal, opts) => {
+    openOptsSeen.push(opts ?? {});
+    const mock = mockClient({
+      account: null,
+      config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+      onRequest(method) {
+        if (method === 'model/list') return { data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'] }], nextCursor: null };
+        if (method !== 'turn/start') return undefined;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'native transport' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  open.bridgePreferences = () => ({ mcpBridge: false, billionContext: false, billionContextOrigin: '' });
+  open.preferences = () => ({ speedMode: 'fast', transport, outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  open.inspectCodexHome = async () => ({
+    upstream: { kind: 'provider', provider: 'sub2api', baseUrl: 'https://up.example/v1' },
+    mcpServers: [],
+    ...(serviceTier ? { serviceTier } : {}),
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge: fakeBridge });
+
+  const autoPriority = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  assert.equal(autoPriority.find(chunk => chunk.type === 'text-delta').text, 'native transport');
+  assert.equal(createRouteCalls.length, 0, 'auto transport with native priority must not create a relay route');
+  assert.equal(openOptsSeen[0].transport, 'auto');
+  assert.equal(openOptsSeen[0].biliRelayUrl, undefined);
+  assert.equal(openOptsSeen[0].upstream, undefined);
+  assert.equal(mocks[0].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
+
+  // Explicit SSE and an auto provider without a native tier keep the existing relay behavior.
+  transport = 'sse';
+  const ssePriority = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  assert.equal(ssePriority.at(-1).reason.kind, 'stop');
+  assert.equal(createRouteCalls.length, 1);
+  assert.equal(typeof openOptsSeen[1].biliRelayUrl, 'string');
+
+  transport = 'auto';
+  serviceTier = '';
+  adapter.invalidateCatalog();
+  const autoUnconfigured = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  assert.equal(autoUnconfigured.at(-1).reason.kind, 'stop');
+  assert.equal(createRouteCalls.length, 2);
+  assert.equal(typeof openOptsSeen[2].biliRelayUrl, 'string');
+  await adapter.dispose();
+});
+
+test('stream starts account and model catalog probes concurrently and keeps AUTH authoritative', async () => {
+  const started = [];
+  let releaseAccount, releaseModels;
+  const accountGate = new Promise(resolve => { releaseAccount = resolve; });
+  const modelGate = new Promise(resolve => { releaseModels = resolve; });
+  const open = async () => mockClient({
+    account: null,
+    requiresOpenaiAuth: true,
+    onRequest(method) {
+      if (method === 'account/read') {
+        started.push('account');
+        return accountGate.then(() => ({ account: null, requiresOpenaiAuth: true }));
+      }
+      if (method === 'model/list') {
+        started.push('models');
+        return modelGate.then(() => { throw new Error('catalog probe failed'); });
+      }
+      return undefined;
+    },
+  }).client;
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const pending = collect(adapter.stream(baseOptions()));
+  pending.catch(() => {});
+  try {
+    for (let i = 0; i < 100 && started.length < 2; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual([...started].sort(), ['account', 'models'], 'both RPCs start before either settles');
+    releaseModels();
+    await new Promise(resolve => setImmediate(resolve));
+    releaseAccount();
+    await assert.rejects(pending, err => err?.code === 'AUTH');
+  } finally {
+    releaseAccount?.();
+    releaseModels?.();
+    await adapter.dispose();
+  }
+});
+
+test('a failed parallel prepareFreshTail closes an already-started or late warm client', async () => {
+  const failingMessages = [
+    ...baseOptions().messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'reply' }] },
+    { role: 'user', content: [{ type: 'image', attachment: { name: 'gone.png', bytes: 12 } }] },
+  ];
+  const makeBridge = (token, deleted) => ({
+    hasTools: () => false,
+    resolveBiliOrigin: () => undefined,
+    async createRoute() {
+      return { token, mcpUrl: 'http://127.0.0.1:50000/mcp/rt', relayBaseUrl: 'http://127.0.0.1:50000/bili-relay/rt' };
+    },
+    bindRoute() {},
+    unbindStep() {},
+    deleteRoute(t) { deleted.push(t); },
+  });
+  const preferences = () => ({ speedMode: 'fast', transport: 'sse', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  const inspectCodexHome = async () => ({
+    upstream: { kind: 'provider', provider: 'sub2api', baseUrl: 'https://up.example/v1' },
+    mcpServers: [],
+  });
+
+  // Case 1: the client resolves after prepareFreshTail has already failed.
+  let rejectImage1;
+  const imageGate1 = new Promise((_, reject) => { rejectImage1 = () => reject(new Error('missing attachment')); });
+  let resolveOpen;
+  const openGate = new Promise(resolve => { resolveOpen = resolve; });
+  let openCalledResolve;
+  const openCalled = new Promise(resolve => { openCalledResolve = resolve; });
+  const mocks1 = [];
+  const deleted1 = [];
+  const open1 = async () => {
+    openCalledResolve();
+    await openGate;
+    const mock = mockClient({ account: null, config: { modelProvider: 'sub2api', model: 'gpt-5.4' } });
+    mocks1.push(mock);
+    return mock.client;
+  };
+  open1.cacheKey = () => 'k1';
+  open1.preferences = preferences;
+  open1.bridgePreferences = () => ({ mcpBridge: false, billionContext: false, billionContextOrigin: '' });
+  open1.inspectCodexHome = inspectCodexHome;
+  const adapter1 = createAdapter(FakeLlmAdapter, {
+    open: open1,
+    bridge: makeBridge('rt_late', deleted1),
+    getAttachments: () => ({ readImageRequest: () => imageGate1 }),
+  });
+  try {
+    const pending1 = collect(adapter1.stream(baseOptions({ model: 'gpt-5.4', messages: failingMessages })));
+    pending1.catch(() => {});
+    await openCalled;
+    rejectImage1();
+    await assert.rejects(pending1, err => err?.code === 'CODEX_REQUEST_REJECTED');
+    resolveOpen();
+    for (let i = 0; i < 100 && !(mocks1[0]?.closeCalls === 1 && deleted1.length === 1); i++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(mocks1.length, 1);
+    assert.equal(mocks1[0].closeCalls, 1, 'a late client must be closed');
+    assert.deepEqual(deleted1, ['rt_late'], 'its bridge route must be removed');
+  } finally {
+    rejectImage1();
+    resolveOpen();
+    await adapter1.dispose();
+  }
+
+  // Case 2: the client is already open when prepareFreshTail fails.
+  let rejectImage;
+  const imageGate = new Promise((_, reject) => { rejectImage = () => reject(new Error('missing attachment')); });
+  const mocks2 = [];
+  const deleted2 = [];
+  const open2 = async () => {
+    const mock = mockClient({ account: null, config: { modelProvider: 'sub2api', model: 'gpt-5.4' } });
+    mocks2.push(mock);
+    return mock.client;
+  };
+  open2.cacheKey = () => 'k1';
+  open2.preferences = preferences;
+  open2.bridgePreferences = () => ({ mcpBridge: false, billionContext: false, billionContextOrigin: '' });
+  open2.inspectCodexHome = inspectCodexHome;
+  const adapter2 = createAdapter(FakeLlmAdapter, {
+    open: open2,
+    bridge: makeBridge('rt_open', deleted2),
+    getAttachments: () => ({ readImageRequest: () => imageGate }),
+  });
+  try {
+    const pending2 = collect(adapter2.stream(baseOptions({ model: 'gpt-5.4', messages: failingMessages })));
+    pending2.catch(() => {});
+    for (let i = 0; i < 100 && mocks2.length === 0; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(mocks2.length, 1, 'the CLI opens while the tail is still being prepared');
+    assert.equal(mocks2[0].closeCalls, 0);
+    rejectImage();
+    await assert.rejects(pending2, err => err?.code === 'CODEX_REQUEST_REJECTED');
+    assert.equal(mocks2[0].closeCalls, 1, 'the already-open client must be closed');
+    assert.deepEqual(deleted2, ['rt_open'], 'its bridge route must be removed');
+  } finally {
+    rejectImage();
+    await adapter2.dispose();
+  }
+});
+
+test('a failed parallel prepare aborts the in-flight client open signal', async () => {
+  const failingMessages = [
+    ...baseOptions().messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'reply' }] },
+    { role: 'user', content: [{ type: 'image', attachment: { name: 'gone.png', bytes: 12 } }] },
+  ];
+  let rejectImage;
+  const imageGate = new Promise((_, reject) => { rejectImage = () => reject(new Error('missing attachment')); });
+  let openSignal;
+  let openCalledResolve;
+  const openCalled = new Promise(resolve => { openCalledResolve = resolve; });
+  const open = signal => {
+    openSignal = signal;
+    openCalledResolve();
+    return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  };
+  open.cacheKey = () => 'k1';
+  open.preferences = () => ({ speedMode: 'fast', transport: 'sse', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  open.bridgePreferences = () => ({ mcpBridge: false, billionContext: false, billionContextOrigin: '' });
+  open.inspectCodexHome = async () => ({
+    upstream: { kind: 'provider', provider: 'sub2api', baseUrl: 'https://up.example/v1' },
+    mcpServers: [],
+  });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    bridge: {
+      hasTools: () => false,
+      resolveBiliOrigin: () => undefined,
+      async createRoute() { return { token: 'rt_abort', mcpUrl: 'http://127.0.0.1:50000/mcp/rt', relayBaseUrl: 'http://127.0.0.1:50000/bili-relay/rt' }; },
+      bindRoute() {},
+      unbindStep() {},
+      deleteRoute() {},
+    },
+    getAttachments: () => ({ readImageRequest: () => imageGate }),
+  });
+  try {
+    const pending = collect(adapter.stream(baseOptions({ model: 'gpt-5.4', messages: failingMessages })));
+    pending.catch(() => {});
+    await openCalled;
+    assert.equal(openSignal.aborted, false);
+    rejectImage();
+    await assert.rejects(pending, err => err?.code === 'CODEX_REQUEST_REJECTED');
+    assert.equal(openSignal.aborted, true, 'the in-flight open must be aborted once parallel preparation fails');
+  } finally {
+    rejectImage();
+    await adapter.dispose();
+  }
+});

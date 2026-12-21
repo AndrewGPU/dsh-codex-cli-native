@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { codedError, connectCodex } from './rpc.js';
+import { CODEX_CLIENT_NAME, codedError, connectCodex } from './rpc.js';
 import { ensureDirectToolCatalog } from './model-catalog.js';
 
 const APP_CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
@@ -29,6 +29,7 @@ const PROBE_OUTPUT_LIMIT = 8 * 1024 * 1024;
 // the version is only used for the RPC handshake, never parsed from stderr warnings.
 const VERSION_OUTPUT_LIMIT = 4096;
 const VERSION_PROBE_TIMEOUT_MS = 5000;
+const VERSION_CACHE_MAX = 8;
 const CODEX_VERSION_RE = /^codex-cli (\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/;
 const NATIVE_ENV = /^(HOME|USER|LOGNAME|PATH|SHELL|LANG|LC_\w+|TMPDIR|TEMP|TMP|SYSTEMROOT|WINDIR|USERPROFILE|APPDATA|LOCALAPPDATA|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS)$/i;
 
@@ -39,6 +40,7 @@ export function nativeEnvironment(codexHome, ambient = process.env) {
     ...Object.fromEntries(Object.keys(ambient).filter(key => !NATIVE_ENV.test(key)).map(key => [key, undefined])),
     NODE_USE_ENV_PROXY: undefined,
     CODEX_HOME: codexHome,
+    CODEX_INTERNAL_ORIGINATOR_OVERRIDE: CODEX_CLIENT_NAME,
   };
 }
 
@@ -55,10 +57,20 @@ async function resolveCodex(subprocess, executable, signal) {
   }
 }
 
-// Per-open probe: no cache, so a same-path upgrade is seen by the next app-server.
+// Cache only the latest successful probe per path, keyed by (mtimeMs, size). A changed
+// or unstattable file (e.g. a virtual test command) always re-probes.
+const versionProbeCache = new Map(); // path -> { mtimeMs, size, version }
 // stderr warnings are drained and ignored; stdout must be the complete official line.
 async function readCodexVersion(subprocess, path, codexHome, signal) {
   signal.throwIfAborted();
+  const fileStat = await stat(path).catch(() => null);
+  signal.throwIfAborted();
+  const cached = fileStat ? versionProbeCache.get(path) : null;
+  if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
+    versionProbeCache.delete(path);
+    versionProbeCache.set(path, cached);
+    return cached.version;
+  }
   const unavailable = () => codedError(
     '无法读取所选 Codex CLI 的版本。请确认该可执行文件能正常运行 --version 后再试。',
     'CODEX_CLI_VERSION_UNAVAILABLE',
@@ -104,6 +116,11 @@ async function readCodexVersion(subprocess, path, codexHome, signal) {
   const match = failed || result?.exitCode !== 0 || result?.signal != null
     ? null : CODEX_VERSION_RE.exec(output.trim());
   if (!match) throw unavailable();
+  if (fileStat) {
+    versionProbeCache.delete(path);
+    versionProbeCache.set(path, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, version: match[1] });
+    while (versionProbeCache.size > VERSION_CACHE_MAX) versionProbeCache.delete(versionProbeCache.keys().next().value);
+  }
   return match[1];
 }
 
@@ -324,6 +341,7 @@ export function parseCodexTomlSummary(content) {
     modelProvider: null,
     openaiBaseUrl: null,
     chatgptBaseUrl: null,
+    serviceTier: null,
     providers: {},
     mcpServers: [],
   };
@@ -438,6 +456,7 @@ export function parseCodexTomlSummary(content) {
       if (key === 'model_provider' && val) summary.modelProvider = val;
       else if (key === 'openai_base_url' && val) summary.openaiBaseUrl = val;
       else if (key === 'chatgpt_base_url' && val) summary.chatgptBaseUrl = val;
+      else if (key === 'service_tier' && val) summary.serviceTier = val;
     } else if (curProvider && key === 'base_url' && val) {
       summary.providers[curProvider].baseUrl = val;
     }
@@ -456,6 +475,7 @@ const inspectCache = new Map(); // codexHome -> { signature, until, info }
 function copyInspected(info) {
   return {
     ...info,
+    serviceTier: info.serviceTier ?? null,
     providers: Object.fromEntries(Object.entries(info.providers).map(([name, value]) => [name, { ...value }])),
     mcpServers: [...info.mcpServers],
     upstream: info.upstream ? { ...info.upstream } : null,
@@ -573,13 +593,13 @@ export function createOpen(subprocess, config, lifetime) {
     return { executable, codexHome };
   };
   const readPreferences = () => ({
-    speedMode: readEnumSetting(config?.speedMode, ['fast', 'standard'], 'standard'),
+    speedMode: readEnumSetting(config?.speedMode, ['fast', 'standard'], 'fast'),
     outputVerbosity: readEnumSetting(config?.outputVerbosity, ['default', 'low', 'medium', 'high'], 'default'),
     reasoningSummary: readEnumSetting(config?.reasoningSummary, ['auto', 'concise', 'detailed', 'none'], 'auto'),
     imageDetail: readEnumSetting(config?.imageDetail, ['auto', 'low', 'high', 'original'], 'auto'),
     idleTimeoutMs: readIdleTimeoutMs(config?.idleTimeoutSec),
     toolUsageWaitMs: readToolUsageWaitMs(config?.toolUsageWaitMs),
-    transport: readEnumSetting(config?.transport, TRANSPORT_MODES, 'sse'),
+    transport: readEnumSetting(config?.transport, TRANSPORT_MODES, 'auto'),
     followUpMode: readEnumSetting(config?.followUpMode, FOLLOW_UP_MODES, 'queue'),
   });
   const readBridgePreferences = () => ({
@@ -596,97 +616,29 @@ export function createOpen(subprocess, config, lifetime) {
     const signal = requestSignal ? AbortSignal.any([requestSignal, lifetime]) : lifetime;
     signal.throwIfAborted();
     const { executable, codexHome } = resolveSettings();
-    const path = await resolveCodex(subprocess, executable, signal);
-    const home = await stat(codexHome).catch(() => null);
-    signal.throwIfAborted();
-    if (!home?.isDirectory()) {
-      throw codedError('Codex 登录/配置目录不存在或不可用。请检查 codexHome 路径后再试。', 'CODEX_CONFIG_INVALID');
-    }
-    const { outputVerbosity, idleTimeoutMs } = readPreferences();
-    // MCP tool calls must be able to run as long as the turn heartbeat allows, otherwise a
-    // legitimately long tool is killed at 600 s even when idleTimeoutSec is larger. The
-    // 600 s floor keeps the historical default (idleTimeoutSec=600) byte-for-byte identical.
-    const toolTimeoutSec = Math.max(600, Math.round(idleTimeoutMs / 1000));
-    const mcpBridgeUrl = typeof options?.mcpBridgeUrl === 'string' && options.mcpBridgeUrl ? options.mcpBridgeUrl : '';
-    const biliRelayUrl = typeof options?.biliRelayUrl === 'string' && options.biliRelayUrl ? options.biliRelayUrl : '';
-    const upstream = options?.upstream ?? null;
     // Discovery/login/catalog opens pass no transport preference and must stay byte-identical
     // to the legacy argv. Only callers that explicitly forward the preference get overrides.
     const transport = options?.transport === 'auto' || options?.transport === 'sse' || options?.transport === 'websocket'
       ? options.transport
       : null;
-    let transportUpstream = upstream;
-    const relayRequested = Boolean(biliRelayUrl) && transport !== 'websocket';
-    let inspected = null;
-    let websocketArgs = [];
-    let builtinAlias = null;
-    let builtinSse = [];
-    let builtinAuxRelay = false;
-    if (transport === 'sse' || transport === 'websocket') {
-      inspected = await inspectCodexHome(codexHome);
-      signal.throwIfAborted();
-      transportUpstream = inspected?.upstream ?? null;
-      const builtin = isBuiltinOpenAiConfig(inspected);
-      if (transport === 'websocket') {
-        if (builtin) websocketArgs = builtinWebsocketArgs(inspected);
-        else {
-          const selected = typeof inspected?.modelProvider === 'string' ? inspected.modelProvider.trim() : '';
-          if (!selected || transportUpstream?.kind !== 'provider' || transportUpstream.provider !== selected) {
-            throw codedError('WebSocket 传输需要为所选模型上游提供有效的 http(s) 或 ws(s) base_url。请检查 Codex 配置。', 'CODEX_CONFIG_INVALID');
-          }
-          websocketArgs = websocketTransportArgs(transportUpstream);
-        }
-      } else if (builtin) {
-        // One random alias per process, keeping OpenAI auth without overriding config.
-        builtinAlias = `connector_sse_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
-        builtinAuxRelay = inspected.upstream?.kind === 'chatgpt';
-        const base = builtinAliasBase(inspected, relayRequested ? biliRelayUrl : '');
-        if (!parseEndpoint(base, ['https:', 'http:'])) {
-          throw codedError('SSE 传输需要有效的 http(s) 内置模型地址，且地址不能包含凭据、查询参数或片段。请检查 Codex 配置。', 'CODEX_CONFIG_INVALID');
-        }
-        builtinSse = sseAliasArgs(builtinAlias, base);
-      }
-    }
-    // Read the real CLI version for this launch before any app-server starts. It is
-    // deliberately not cached: a new open re-probes the resolved executable, so upgrading
-    // a CLI at the same path is picked up without restarting the plugin.
-    const codexVersion = await readCodexVersion(subprocess, path, codexHome, signal);
-    const relayArgs = builtinAlias
-      // The alias base_url already carries the relay for inference. Only ChatGPT auxiliary
-      // endpoints (chatgpt_base_url) still use their historical relay override.
-      ? (relayRequested && builtinAuxRelay ? ['-c', `chatgpt_base_url=${JSON.stringify(biliRelayUrl)}`] : [])
-      : relayRequested && upstream
-        ? upstream.kind === 'provider' && upstream.provider
-          ? ['-c', `model_providers.${tomlKeySegment(upstream.provider)}.base_url=${JSON.stringify(biliRelayUrl)}`]
-          : upstream.kind === 'openai'
-            ? ['-c', `openai_base_url=${JSON.stringify(biliRelayUrl)}`]
-            : upstream.kind === 'chatgpt'
-              ? ['-c', `chatgpt_base_url=${JSON.stringify(biliRelayUrl)}`]
-              : []
-        : [];
-    // Built-in `openai` is protected and case-sensitive: only custom providers get forced off.
-    const websocketFalseProviders = new Set();
-    if (relayRequested && upstream?.kind === 'provider' && upstream.provider && upstream.provider !== 'openai') {
-      websocketFalseProviders.add(upstream.provider);
-    }
-    if (transport === 'sse' && inspected && typeof inspected.modelProvider === 'string'
-      && inspected.modelProvider.trim() && inspected.modelProvider.trim() !== 'openai') {
-      websocketFalseProviders.add(inspected.modelProvider.trim());
-    }
-    const disableMcpServers = Array.isArray(options?.disableMcpServers) ? options.disableMcpServers : [];
-    // Codex marks most models `code_mode_only`, which routes every tool call through the
-    // code-mode host that DSH deliberately disables; MCP tools then fail closed with
-    // "code-mode host is disabled". A catalog with the direct tool surface keeps the host
-    // disabled while letting Codex expose host_tools directly.
-    let catalogPath = null;
-    if (mcpBridgeUrl) {
-      const runDebugModels = (probeSignal, extraArgs) => new Promise((resolve, reject) => {
+    const wantsInspection = transport === 'sse' || transport === 'websocket';
+    const mcpBridgeUrl = typeof options?.mcpBridgeUrl === 'string' && options.mcpBridgeUrl ? options.mcpBridgeUrl : '';
+    let cwd = null;
+    const cwdReady = mkdtemp(join(tmpdir(), 'codex-connector-')).then(dir => (cwd = dir));
+    const discardCwd = async () => {
+      try { await cwdReady; } catch { /* mkdtemp failed */ }
+      if (cwd) await rm(cwd, { recursive: true, force: true }).catch(() => {});
+    };
+    try {
+      const pathPromise = resolveCodex(subprocess, executable, signal);
+      const versionPromise = pathPromise.then(resolved => readCodexVersion(subprocess, resolved, codexHome, signal));
+      const inspectionPromise = wantsInspection ? inspectCodexHome(codexHome) : Promise.resolve(null);
+      const runDebugModels = (resolvedPath, probeSignal, extraArgs) => new Promise((resolve, reject) => {
         try {
-          // The probe runs before the scratch cwd exists (a long probe must not leak one on
-          // abort), and its stdout carries the built-in catalog when Codex cannot refresh
-          // the on-disk cache.
+          // The probe runs in tmpdir, not the scratch cwd (which is cleaned on abort), and its
+          // stdout carries the built-in catalog when Codex cannot refresh the on-disk cache.
           const handle = subprocess.spawn({
-            argv: [path, 'debug', 'models', ...extraArgs],
+            argv: [resolvedPath, 'debug', 'models', ...extraArgs],
             cwd: tmpdir(),
             env: nativeEnvironment(codexHome),
             signal: probeSignal,
@@ -711,20 +663,23 @@ export function createOpen(subprocess, config, lifetime) {
         }
       });
       const probeCatalog = async probeSignal => {
-        // Reuse the open's inspection; otherwise refresh the codexHome/config/auth signature.
-        if (!inspected) await inspectCodexHome(codexHome);
+        // A valid catalog never reaches this probe; only an actual refresh waits for the
+        // resolved binary/version and the config/auth inspection it is keyed on.
+        const [resolvedPath, resolvedVersion] = await Promise.all([pathPromise, versionPromise]);
+        if (wantsInspection) await inspectionPromise;
+        else await inspectCodexHome(codexHome);
         const signature = inspectCache.get(codexHome)?.signature;
-        const cacheKey = signature == null ? null : [codexHome, path, codexVersion, signature].join('\0');
+        const cacheKey = signature == null ? null : [codexHome, resolvedPath, resolvedVersion, signature].join('\0');
         if (cacheKey && catalogProbeCache?.key === cacheKey && catalogProbeCache.until > Date.now()) {
           return catalogProbeCache.catalog;
         }
-        const refreshed = await runDebugModels(probeSignal, []);
+        const refreshed = await runDebugModels(resolvedPath, probeSignal, []);
         let catalog = refreshed?.models?.length ? refreshed : null;
         if (!catalog) {
           probeSignal?.throwIfAborted?.();
           // A provider whose catalog refresh failed leaves Codex with an empty model list even
           // though built-in models still run; the bundled catalog keeps their direct surface.
-          catalog = (await runDebugModels(probeSignal, ['--bundled'])) ?? refreshed;
+          catalog = (await runDebugModels(resolvedPath, probeSignal, ['--bundled'])) ?? refreshed;
         }
         probeSignal?.throwIfAborted?.();
         if (cacheKey && catalog?.models?.length) {
@@ -732,14 +687,94 @@ export function createOpen(subprocess, config, lifetime) {
         }
         return catalog;
       };
-      try {
-        catalogPath = (await ensureDirectToolCatalog({ codexHome, signal, probe: probeCatalog }))?.path ?? null;
-      } catch (error) {
-        signal.throwIfAborted();
-        catalogPath = null; // Never block startup on optional model metadata.
+      // Codex marks most models `code_mode_only`, which routes every tool call through the
+      // code-mode host that DSH deliberately disables; MCP tools then fail closed with
+      // "code-mode host is disabled". A catalog with the direct tool surface keeps the host
+      // disabled while letting Codex expose host_tools directly. A valid catalog only stats
+      // both files, so it overlaps the rest of preflight; an actual probe waits inside
+      // probeCatalog for the resolved binary/version it needs.
+      const catalogPromise = mcpBridgeUrl
+        ? ensureDirectToolCatalog({ codexHome, signal, probe: probeCatalog })
+          .then(result => result?.path ?? null)
+          .catch(error => {
+            signal.throwIfAborted();
+            return null; // Never block startup on optional model metadata.
+          })
+        : Promise.resolve(null);
+      // Independent preflight work runs together; the version probe only waits for the
+      // resolved executable. readCodexVersion validates the file's (mtimeMs, size).
+      const [path, home, , inspected, codexVersion, catalogPath] = await Promise.all([
+        pathPromise,
+        stat(codexHome).catch(() => null),
+        cwdReady,
+        inspectionPromise,
+        versionPromise,
+        catalogPromise,
+      ]);
+      signal.throwIfAborted();
+      if (!home?.isDirectory()) {
+        throw codedError('Codex 登录/配置目录不存在或不可用。请检查 codexHome 路径后再试。', 'CODEX_CONFIG_INVALID');
       }
+      const { outputVerbosity, idleTimeoutMs } = readPreferences();
+      // MCP tool calls must be able to run as long as the turn heartbeat allows, otherwise a
+      // legitimately long tool is killed at 600 s even when idleTimeoutSec is larger. The
+      // 600 s floor keeps the historical default (idleTimeoutSec=600) byte-for-byte identical.
+      const toolTimeoutSec = Math.max(600, Math.round(idleTimeoutMs / 1000));
+      const biliRelayUrl = typeof options?.biliRelayUrl === 'string' && options.biliRelayUrl ? options.biliRelayUrl : '';
+      const upstream = options?.upstream ?? null;
+      let transportUpstream = upstream;
+      const relayRequested = Boolean(biliRelayUrl) && transport !== 'websocket';
+      let websocketArgs = [];
+      let builtinAlias = null;
+      let builtinSse = [];
+      let builtinAuxRelay = false;
+      if (wantsInspection) {
+        signal.throwIfAborted();
+        transportUpstream = inspected?.upstream ?? null;
+        const builtin = isBuiltinOpenAiConfig(inspected);
+        if (transport === 'websocket') {
+          if (builtin) websocketArgs = builtinWebsocketArgs(inspected);
+          else {
+            const selected = typeof inspected?.modelProvider === 'string' ? inspected.modelProvider.trim() : '';
+            if (!selected || transportUpstream?.kind !== 'provider' || transportUpstream.provider !== selected) {
+              throw codedError('WebSocket 传输需要为所选模型上游提供有效的 http(s) 或 ws(s) base_url。请检查 Codex 配置。', 'CODEX_CONFIG_INVALID');
+            }
+            websocketArgs = websocketTransportArgs(transportUpstream);
+          }
+        } else if (builtin) {
+          // One random alias per process, keeping OpenAI auth without overriding config.
+          builtinAlias = `connector_sse_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
+          builtinAuxRelay = inspected.upstream?.kind === 'chatgpt';
+          const base = builtinAliasBase(inspected, relayRequested ? biliRelayUrl : '');
+          if (!parseEndpoint(base, ['https:', 'http:'])) {
+            throw codedError('SSE 传输需要有效的 http(s) 内置模型地址，且地址不能包含凭据、查询参数或片段。请检查 Codex 配置。', 'CODEX_CONFIG_INVALID');
+          }
+          builtinSse = sseAliasArgs(builtinAlias, base);
+        }
+      }
+      const relayArgs = builtinAlias
+      // The alias base_url already carries the relay for inference. Only ChatGPT auxiliary
+      // endpoints (chatgpt_base_url) still use their historical relay override.
+      ? (relayRequested && builtinAuxRelay ? ['-c', `chatgpt_base_url=${JSON.stringify(biliRelayUrl)}`] : [])
+      : relayRequested && upstream
+        ? upstream.kind === 'provider' && upstream.provider
+          ? ['-c', `model_providers.${tomlKeySegment(upstream.provider)}.base_url=${JSON.stringify(biliRelayUrl)}`]
+          : upstream.kind === 'openai'
+            ? ['-c', `openai_base_url=${JSON.stringify(biliRelayUrl)}`]
+            : upstream.kind === 'chatgpt'
+              ? ['-c', `chatgpt_base_url=${JSON.stringify(biliRelayUrl)}`]
+              : []
+        : [];
+    // Built-in `openai` is protected and case-sensitive: only custom providers get forced off.
+    const websocketFalseProviders = new Set();
+    if (relayRequested && upstream?.kind === 'provider' && upstream.provider && upstream.provider !== 'openai') {
+      websocketFalseProviders.add(upstream.provider);
     }
-    let cwd = await mkdtemp(join(tmpdir(), 'codex-connector-'));
+    if (transport === 'sse' && inspected && typeof inspected.modelProvider === 'string'
+      && inspected.modelProvider.trim() && inspected.modelProvider.trim() !== 'openai') {
+      websocketFalseProviders.add(inspected.modelProvider.trim());
+    }
+    const disableMcpServers = Array.isArray(options?.disableMcpServers) ? options.disableMcpServers : [];
     const buildArgs = (disableNames) => [path, 'app-server', '--listen', 'stdio://',
       '-c', 'web_search="disabled"',
       '-c', 'analytics.enabled=false',
@@ -780,7 +815,6 @@ export function createOpen(subprocess, config, lifetime) {
     }
     let client;
     let spawnedHandle;
-    const discardCwd = () => rm(cwd, { recursive: true, force: true }).catch(() => {}); // Plugin-owned scratch may hold CLI files.
     const onStartupAbort = persistent && requestSignal
       ? () => {
           if (client) void client.close();
@@ -858,6 +892,11 @@ export function createOpen(subprocess, config, lifetime) {
       throw error;
     } finally {
       if (onStartupAbort) requestSignal.removeEventListener('abort', onStartupAbort);
+    }
+    } catch (error) {
+      await discardCwd();
+      signal.throwIfAborted();
+      throw error;
     }
   }
   open.cacheKey = () => {

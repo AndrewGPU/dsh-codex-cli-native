@@ -2040,9 +2040,14 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
 // Fast HTTP rewrite, while native Fast still requests serviceTier on thread/start.
 function shouldRelayUpstream(codexInfo, useBiliRelay, speedMode, transport = 'sse') {
   if (transport === 'websocket') return false;
+  // In auto mode a custom provider that already configures priority natively does not need the
+  // HTTP/1.1 relay solely for Fast mode's service_tier rewrite; Codex can use its own transport.
+  const nativePriority = transport === 'auto' && !useBiliRelay
+    && (codexInfo?.serviceTier === 'priority' || codexInfo?.serviceTier === 'fast');
   return Boolean(codexInfo?.upstream?.baseUrl)
     && (useBiliRelay
       || (speedMode === 'fast'
+        && !nativePriority
         && codexInfo.upstream.kind === 'provider'
         && Boolean(codexInfo.upstream.provider)
         && codexInfo.upstream.provider !== 'openai'));
@@ -2409,12 +2414,21 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
       let idleTimer;
       let activeToolCalls = 0;
-      const clearIdle = () => { clearTimeout(idleTimer); idleTimer = undefined; };
-      const resetIdle = () => {
+      let lastIdleArmedAt = 0;
+      const idleThrottleMs = Math.min(250, Math.floor(prefs.idleTimeoutMs / 4));
+      const clearIdle = () => {
         clearTimeout(idleTimer);
-        if (activeToolCalls > 0) { idleTimer = undefined; return; }
+        idleTimer = undefined;
+        lastIdleArmedAt = 0;
+      };
+      const resetIdle = () => {
+        if (activeToolCalls > 0) { clearIdle(); return; }
+        // High-rate deltas would otherwise rebuild the same idle timer twice per token.
+        if (idleTimer !== undefined && Date.now() - lastIdleArmedAt < idleThrottleMs) return;
+        clearTimeout(idleTimer);
         idleTimer = setTimeout(() => controller.abort(codedError('Codex turn timed out. Check CLI status and quota.', 'CODEX_IDLE_TIMEOUT')), prefs.idleTimeoutMs);
         idleTimer.unref?.();
+        lastIdleArmedAt = Date.now();
       };
       const onToolStart = () => {
         activeToolCalls++;
@@ -2779,60 +2793,135 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           let replayMeasurement = null;
           let preparedTail = null;
           let preparedTrailingImages = null;
-          if (options.messages.length > 1 && injectItemsSupported !== false) {
-            // Structure and current-turn payloads are validated before the CLI spawns, so a bad
-            // request fails cheaply. Only the tail is inspected: historical images are replayed as
-            // placeholders, so a full-history serialize would reject long threads on turns that no
-            // longer matter (or read attachments that are already gone).
-            assertReplayableConversation(options.messages);
-            const prepared = await prepareFreshTail(options.messages, {
-              attachments,
-              imageDetail: prefs.imageDetail,
-              hasTools,
-              useMcpTools: useMcpBridge,
-              signal,
-            });
-            preparedTail = prepared.tail;
-            preparedTrailingImages = prepared.trailingImages;
+          const needExperimentalApi = allowDynamicTools || useMcpBridge;
+          const openAbort = new AbortController();
+          const acquireSignal = AbortSignal.any([signal, openAbort.signal]);
+          const acquisition = { abandoned: false, result: null };
+          const closeAcquired = async acquired => {
+            try { await acquired?.client?.close?.(); } catch {}
+          };
+          let acquirePromise = null;
+          let resolveAcquisitionStarted;
+          const acquisitionStarted = new Promise(resolve => { resolveAcquisitionStarted = resolve; });
+          const launchAcquisition = () => {
+            if (acquirePromise) return acquirePromise;
+            acquirePromise = (async () => {
+              acquireSignal.throwIfAborted();
+              let acquiredClient;
+              let warmKey;
+              let warmHit = false;
+              if (warmPath) {
+                // outputVerbosity, bridge flags, and Codex's config.toml (upstream + MCP servers)
+                // are baked into the CLI argv at spawn, so they belong in the pool key; otherwise
+                // editing config.toml could keep hitting a warm CLI with stale argv for 90 s.
+                const warmCodexInfo = typeof open.inspectCodexHome === 'function' ? await open.inspectCodexHome() : undefined;
+                acquireSignal.throwIfAborted();
+                const toolTimeoutSignature = toolMode === 'mcp' ? Math.max(600, Math.round(prefs.idleTimeoutMs / 1000)) : '';
+                const configSignature = warmCodexInfo
+                  ? `${warmCodexInfo.upstream?.baseUrl ?? ''}|${[...(warmCodexInfo.mcpServers ?? [])].sort().join(',')}|${toolTimeoutSignature}`
+                  : '';
+                // A relay route changes the spawned CLI argv, so warm clients with and without a
+                // relay must never be pooled under the same key.
+                const useWarmRelay = Boolean(bridge) && shouldRelayUpstream(warmCodexInfo, useBiliRelay, prefs.speedMode, prefs.transport);
+                warmKey = buildWarmKey(currentKey(), prefs.outputVerbosity, needExperimentalApi, toolMode, useWarmRelay, biliOrigin, configSignature, prefs.transport);
+                acquiredClient = takeWarm(warmKey);
+                if (acquiredClient) {
+                  warmHit = true;
+                } else {
+                  // Pass the acquisition signal so launch.js can terminate a CLI stuck in
+                  // initialize/config-read immediately on cancel or a failed parallel prepare; its
+                  // startup listener is removed once open() returns, and the persistent transport
+                  // still binds to launch.js's lifetime, so pooling stays safe.
+                  acquiredClient = await raceOpen(openClientWithBridge(acquireSignal, { persistent: true, experimentalApi: needExperimentalApi }, warmCodexInfo), acquireSignal);
+                }
+              } else {
+                acquiredClient = needExperimentalApi || sessionId || useBiliRelay
+                  ? await openClientWithBridge(acquireSignal, { experimentalApi: needExperimentalApi, persistent: Boolean(sessionId) })
+                  : await openClientWithBridge(acquireSignal);
+              }
+              return { client: acquiredClient, warmKey, warmHit };
+            })();
+            // A branch can fail while the other is still opening; keep track of the acquired client
+            // so a late or already-resolved one is closed (and its bridge route removed) exactly once.
+            acquirePromise.then(acquired => {
+              if (acquisition.abandoned) {
+                void closeAcquired(acquired);
+                return;
+              }
+              acquisition.result = acquired;
+            }, () => {});
+            resolveAcquisitionStarted(acquirePromise);
+            return acquirePromise;
+          };
+          // Preparation's cheap validation and microtask-only serialization must still reject before
+          // a CLI is spawned. Launch the independent client acquisition as soon as preparation
+          // actually waits on an attachment image, or once preparation has completed.
+          let prepareAttachments = attachments;
+          if (typeof attachments?.readImageRequest === 'function') {
+            prepareAttachments = Object.create(attachments);
+            prepareAttachments.readImageRequest = (...args) => {
+              const pending = attachments.readImageRequest(...args);
+              launchAcquisition();
+              return pending;
+            };
+            if (typeof attachments.imageHostPath === 'function') {
+              prepareAttachments.imageHostPath = (...args) => attachments.imageHostPath(...args);
+            }
+          }
+          const preparePromise = (async () => {
+            if (options.messages.length > 1 && injectItemsSupported !== false) {
+              // Structure and current-turn payloads are validated before the CLI spawns, so a bad
+              // request fails cheaply. Only the tail is inspected: historical images are replayed as
+              // placeholders, so a full-history serialize would reject long threads on turns that no
+              // longer matter (or read attachments that are already gone).
+              assertReplayableConversation(options.messages);
+              const prepared = await prepareFreshTail(options.messages, {
+                attachments: prepareAttachments,
+                imageDetail: prefs.imageDetail,
+                hasTools,
+                useMcpTools: useMcpBridge,
+                signal,
+              });
+              return { replayTail: { tail: prepared.tail, trailingImages: prepared.trailingImages } };
+            }
+            return {
+              serialized: await serialize(options, {
+                attachments: prepareAttachments,
+                imageDetail: prefs.imageDetail,
+                hasTools,
+                useMcpTools: useMcpBridge,
+                plainSingleUser: true,
+                signal,
+              }),
+            };
+          })();
+          preparePromise.then(() => { launchAcquisition(); }, () => {});
+          let prepared;
+          let acquired;
+          try {
+            [prepared, acquired] = await Promise.all([preparePromise, acquisitionStarted]);
+          } catch (error) {
+            acquisition.abandoned = true;
+            openAbort.abort(error);
+            if (acquisition.result) {
+              const abandoned = acquisition.result;
+              acquisition.result = null;
+              await closeAcquired(abandoned);
+            }
+            throw error;
+          }
+          acquisition.result = null;
+          client = acquired.client;
+          if (prepared.replayTail) {
+            preparedTail = prepared.replayTail.tail;
+            preparedTrailingImages = prepared.replayTail.trailingImages;
           } else {
-            ({ developerInstructions, input } = await serialize(options, {
-              attachments,
-              imageDetail: prefs.imageDetail,
-              hasTools,
-              useMcpTools: useMcpBridge,
-              plainSingleUser: true,
-              signal,
-            }));
+            ({ developerInstructions, input } = prepared.serialized);
           }
           signal.throwIfAborted();
-          const needExperimentalApi = allowDynamicTools || useMcpBridge;
-          let warmHit = false;
-          let warmCodexInfo;
           if (warmPath) {
-            // outputVerbosity, bridge flags, and Codex's config.toml (upstream + MCP servers)
-            // are baked into the CLI argv at spawn, so they belong in the pool key; otherwise
-            // editing config.toml could keep hitting a warm CLI with stale argv for 90 s.
-            warmCodexInfo = typeof open.inspectCodexHome === 'function' ? await open.inspectCodexHome() : undefined;
-            signal.throwIfAborted();
-            const toolTimeoutSignature = toolMode === 'mcp' ? Math.max(600, Math.round(prefs.idleTimeoutMs / 1000)) : '';
-            const configSignature = warmCodexInfo
-              ? `${warmCodexInfo.upstream?.baseUrl ?? ''}|${[...(warmCodexInfo.mcpServers ?? [])].sort().join(',')}|${toolTimeoutSignature}`
-              : '';
-            // A relay route changes the spawned CLI argv, so warm clients with and without a
-            // relay must never be pooled under the same key.
-            const useWarmRelay = Boolean(bridge) && shouldRelayUpstream(warmCodexInfo, useBiliRelay, prefs.speedMode, prefs.transport);
-            const key = buildWarmKey(currentKey(), prefs.outputVerbosity, needExperimentalApi, toolMode, useWarmRelay, biliOrigin, configSignature, prefs.transport);
-            client = takeWarm(key);
-            if (client) {
-              warmHit = true;
-            } else {
-              // Pass the turn signal so launch.js can terminate a CLI stuck in initialize/config-read
-              // immediately on cancel; its startup listener is removed once open() returns, and the
-              // persistent transport still binds to launch.js's lifetime, so pooling stays safe.
-              client = await raceOpen(openClientWithBridge(signal, { persistent: true, experimentalApi: needExperimentalApi }, warmCodexInfo), signal);
-            }
             warmClient = client;
-            warmClientKey = key;
+            warmClientKey = acquired.warmKey;
             onWarmAbort = () => {
               warmClientClosed = true;
               const c = warmClient;
@@ -2841,25 +2930,29 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             };
             signal.addEventListener('abort', onWarmAbort, { once: true });
             signal.throwIfAborted();
-          } else {
-            client = needExperimentalApi || sessionId || useBiliRelay
-              ? await openClientWithBridge(signal, { experimentalApi: needExperimentalApi, persistent: Boolean(sessionId) })
-              : await openClientWithBridge(signal);
           }
-          if (warmHit) bindClientRoute(client, null);
-          const account = await readAccount(client);
-          if (!isAccountReady(account, client.config)) { cache = undefined; throw codedError(loginMessage, 'AUTH'); }
+          if (acquired.warmHit) bindClientRoute(client, null);
           // Verify the exact model and optional effort on the authenticated generation client.
           const key = currentKey();
           let models;
           if (cache && cache.key === key && cache.until > Date.now() && cache.models.has(model)
             && sameCatalogProvider(client.config, cache.config)) {
+            const account = await readAccount(client);
+            if (!isAccountReady(account, client.config)) { cache = undefined; throw codedError(loginMessage, 'AUTH'); }
             models = cache.models;
           } else {
             const priorModels = lastGood && lastGood.key === key ? lastGood.models : undefined;
             const priorConfig = lastGood && lastGood.key === key ? lastGood.config : null;
             const epoch = catalogEpoch;
-            const result = await readModels(client, client.config, priorModels, open.codexHome?.() ?? '', priorConfig);
+            // Both probes are independent requests multiplexed by id on the same connection, so
+            // start the catalog read alongside the auth probe. The auth verdict still takes
+            // precedence, and a cache miss no longer pays their latencies serially.
+            const accountPromise = readAccount(client);
+            const modelsPromise = readModels(client, client.config, priorModels, open.codexHome?.() ?? '', priorConfig);
+            modelsPromise.catch(() => {});
+            const account = await accountPromise;
+            if (!isAccountReady(account, client.config)) { cache = undefined; throw codedError(loginMessage, 'AUTH'); }
+            const result = await modelsPromise;
             ({ models } = result);
             // Backfill the catalog from this cold-start read so the next stream()/resolveModel()
             // reuses it instead of spawning another CLI and re-reading models_cache.json.

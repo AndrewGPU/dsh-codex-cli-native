@@ -298,7 +298,7 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back
     assert.match(resp.raw, /response\.output_text\.delta/);
     assert.equal(receivedByBili.length, 1);
     assert.equal(receivedByBili[0].url, `/bili/http://127.0.0.1:${directPort}/v1/responses`);
-    assert.equal(receivedByBili[0].headers['x-bili-plugin'], 'codex_exec');
+    assert.equal(receivedByBili[0].headers['x-bili-plugin'], 'Codex Desktop');
     assert.equal(receivedByBili[0].headers['x-bili-plugin-conversation'], 'dsh-sess-99');
     assert.equal(receivedByBili[0].headers['x-bili-plugin-model'], 'gpt-6-astra');
     assert.equal(receivedByBili[0].headers['x-bili-plugin-context-window'], '272000');
@@ -356,7 +356,7 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back
     assert.equal(recovered.status, 200);
     assert.equal(recovered.headers['x-dsh-codex-bili-routed'], '1');
     assert.equal(receivedByBili.length, 2);
-    assert.equal(receivedByBili[1].headers['x-bili-plugin'], 'codex_exec');
+    assert.equal(receivedByBili[1].headers['x-bili-plugin'], 'Codex Desktop');
     assert.equal(receivedByBili[1].headers['x-bili-plugin-conversation'], 'dsh-sess-99');
     assert.equal(receivedByBili[1].headers['x-bili-plugin-compression'], 'proxy');
     // The recovery packet must not forward the stale DSH wire definitions to Bili: only the
@@ -2165,6 +2165,98 @@ test('bridge bili-relay keeps Fast service_tier injection through direct upstrea
     assert.equal(stats.directRequests, directReceived.length);
   } finally {
     await bridge.close();
+    directServer.closeAllConnections?.();
+    await new Promise(r => directServer.close(r));
+  }
+});
+
+test('bridge bili-relay combines service_tier injection with Bili tool stripping and keeps full tools on direct fallback', async () => {
+  const biliReceived = [];
+  const directReceived = [];
+  const readBody = req => new Promise(resolve => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+  });
+  const biliServer = http.createServer((req, res) => {
+    readBody(req).then(body => {
+      biliReceived.push({ headers: req.headers, body });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  const directServer = http.createServer((req, res) => {
+    readBody(req).then(body => {
+      directReceived.push({ headers: req.headers, body });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  await new Promise(r => biliServer.listen(0, '127.0.0.1', r));
+  await new Promise(r => directServer.listen(0, '127.0.0.1', r));
+  const biliOrigin = `http://127.0.0.1:${biliServer.address().port}`;
+  let biliClosed = false;
+  const closeBili = async () => {
+    if (biliClosed) return;
+    biliClosed = true;
+    biliServer.closeAllConnections?.();
+    await new Promise(r => biliServer.close(r));
+  };
+  const bridge = createBridge({ discoverBiliOrigin: () => biliOrigin });
+  try {
+    const route = await bridge.createRoute({
+      upstreamBaseUrl: `http://127.0.0.1:${directServer.address().port}/v1`,
+      useBili: true,
+    });
+    const schemas = [
+      { name: 'compress', description: 'Compress', parameters: { type: 'object', properties: {} } },
+      { name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } },
+    ];
+    // Register the route-lifetime alias first (as a prior direct turn would), then enable the
+    // Bili lane for the combined injection + stripping request.
+    bridge.bindRoute(route.token, { useBili: false, schemas });
+    bridge.bindRoute(route.token, { useBili: true, sessionId: 'sess-one-pass', serviceTier: 'priority', schemas });
+    const fullTools = [
+      { type: 'function', name: 'mcp__host_tools__compress', description: 'cached', parameters: { type: 'object', properties: {} } },
+      { type: 'function', name: 'mcp__host_tools__read', description: 'keep', parameters: { type: 'object', properties: {} } },
+    ];
+    const requestBody = {
+      model: 'gpt-6-astra',
+      input: [],
+      tools: fullTools,
+      tool_choice: { type: 'function', name: 'mcp__host_tools__compress' },
+    };
+    const sendWithStaleDigest = () => httpSend(`${route.relayBaseUrl}/responses`, {
+      body: JSON.stringify(requestBody),
+      headers: { 'Content-Type': 'application/json', 'Content-MD5': 'stale-md5', Digest: 'sha-256=stale' },
+    });
+
+    const proxied = await sendWithStaleDigest();
+    assert.equal(proxied.status, 200);
+    assert.equal(proxied.headers['x-dsh-codex-bili-routed'], '1');
+    const proxiedBody = JSON.parse(biliReceived[0].body);
+    assert.equal(proxiedBody.service_tier, 'priority');
+    assert.deepEqual(proxiedBody.tools.map(tool => tool.name), ['mcp__host_tools__read']);
+    assert.equal(proxiedBody.tool_choice, undefined);
+    assert.equal(biliReceived[0].headers['content-md5'], undefined, 'rewritten Bili body must drop stale digests');
+    assert.equal(biliReceived[0].headers.digest, undefined);
+    assert.equal(Number(biliReceived[0].headers['content-length']), Buffer.byteLength(biliReceived[0].body));
+
+    await closeBili();
+    const fallback = await sendWithStaleDigest();
+    assert.equal(fallback.status, 200);
+    assert.deepEqual(fallback.json, {});
+    assert.equal(directReceived.length, 1);
+    const directBody = JSON.parse(directReceived[0].body);
+    assert.equal(directBody.service_tier, 'priority', 'direct fallback must keep the injected tier');
+    assert.deepEqual(directBody.tools, fullTools, 'direct fallback must keep every cached tool definition');
+    assert.deepEqual(directBody.tool_choice, requestBody.tool_choice);
+    assert.equal(directReceived[0].headers['content-md5'], undefined, 'rewritten direct body must drop stale digests');
+    assert.equal(directReceived[0].headers.digest, undefined);
+    assert.equal(Number(directReceived[0].headers['content-length']), Buffer.byteLength(directReceived[0].body));
+  } finally {
+    await bridge.close();
+    await closeBili();
     directServer.closeAllConnections?.();
     await new Promise(r => directServer.close(r));
   }

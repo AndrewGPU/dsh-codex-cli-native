@@ -238,7 +238,7 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
     }
 
     function speedValue(value) {
-      return value === 'fast' ? 'fast' : 'standard';
+      return value === 'standard' ? 'standard' : 'fast';
     }
 
     function verbosityValue(value) {
@@ -254,7 +254,7 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
     }
 
     function transportValue(value) {
-      return choiceValue(value, TRANSPORT_OPTIONS, 'sse');
+      return choiceValue(value, TRANSPORT_OPTIONS, 'auto');
     }
 
     function followUpValue(value) {
@@ -375,11 +375,11 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       const isWritable = isReady && Boolean(snap.writable);
       const savedExecutable = isReady ? stringValue(snap.value?.executable) : '';
       const savedCodexHome = isReady ? stringValue(snap.value?.codexHome) : '';
-      const savedSpeedMode = isReady ? speedValue(snap.value?.speedMode) : 'standard';
+      const savedSpeedMode = isReady ? speedValue(snap.value?.speedMode) : 'fast';
       const savedOutputVerbosity = isReady ? verbosityValue(snap.value?.outputVerbosity) : 'default';
       const savedReasoningSummary = isReady ? reasoningSummaryValue(snap.value?.reasoningSummary) : 'auto';
       const savedImageDetail = isReady ? imageDetailValue(snap.value?.imageDetail) : 'auto';
-      const savedTransport = isReady ? transportValue(snap.value?.transport) : 'sse';
+      const savedTransport = isReady ? transportValue(snap.value?.transport) : 'auto';
       const savedFollowUpMode = isReady ? followUpValue(snap.value?.followUpMode) : 'queue';
       const savedIdleTimeoutSec = isReady ? idleTimeoutValue(snap.value?.idleTimeoutSec) : DEFAULT_IDLE_TIMEOUT;
       const savedToolUsageWaitMs = isReady ? toolUsageWaitValue(snap.value?.toolUsageWaitMs) : DEFAULT_TOOL_USAGE_WAIT;
@@ -477,16 +477,16 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         && nextCodexHome === ''
         && savedExecutable === ''
         && savedCodexHome === ''
-        && speedMode === 'standard'
-        && savedSpeedMode === 'standard'
+        && speedMode === 'fast'
+        && savedSpeedMode === 'fast'
         && outputVerbosity === 'default'
         && savedOutputVerbosity === 'default'
         && reasoningSummary === 'auto'
         && savedReasoningSummary === 'auto'
         && imageDetail === 'auto'
         && savedImageDetail === 'auto'
-        && transport === 'sse'
-        && savedTransport === 'sse'
+        && transport === 'auto'
+        && savedTransport === 'auto'
         && followUpMode === 'queue'
         && savedFollowUpMode === 'queue'
         && nextIdleTimeoutStr === String(DEFAULT_IDLE_TIMEOUT)
@@ -620,11 +620,11 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
           {
             executable: '',
             codexHome: '',
-            speedMode: 'standard',
+            speedMode: 'fast',
             outputVerbosity: 'default',
             reasoningSummary: 'auto',
             imageDetail: 'auto',
-            transport: 'sse',
+            transport: 'auto',
             followUpMode: 'queue',
             idleTimeoutSec: String(DEFAULT_IDLE_TIMEOUT),
             toolUsageWaitMs: String(DEFAULT_TOOL_USAGE_WAIT),

@@ -223,6 +223,7 @@ test('ConfigPage validates, saves all 13 fields, and resets to defaults', async 
       outputVerbosity: 'default',
       reasoningSummary: 'auto',
       imageDetail: 'auto',
+      transport: 'auto',
       idleTimeoutSec: 600,
       toolUsageWaitMs: 1500,
       mcpBridge: true,
@@ -278,16 +279,16 @@ test('ConfigPage validates, saves all 13 fields, and resets to defaults', async 
   getInputs()[0].props.onChange({ target: { value: '/usr/local/bin/codex' } });
   assert.equal(getSaveBtn().props.disabled, true);
 
-  // New choice fields default to sse/queue; changing one marks the form dirty and reverting clears it.
-  assert.equal(getBtn('transportSse').props['aria-pressed'], true);
+  // Choice fields default to auto/queue; changing one marks the form dirty and reverting clears it.
+  assert.equal(getBtn('transportAuto').props['aria-pressed'], true);
   assert.equal(getBtn('followUpQueue').props['aria-pressed'], true);
   getBtn('transportWebsocket').props.onClick();
   assert.equal(getSaveBtn().props.disabled, false);
-  getBtn('transportSse').props.onClick();
-  assert.equal(getSaveBtn().props.disabled, true);
   getBtn('transportAuto').props.onClick();
-  assert.equal(getSaveBtn().props.disabled, false);
+  assert.equal(getSaveBtn().props.disabled, true);
   getBtn('transportSse').props.onClick();
+  assert.equal(getSaveBtn().props.disabled, false);
+  getBtn('transportAuto').props.onClick();
   assert.equal(getSaveBtn().props.disabled, true);
   getBtn('followUpSteer').props.onClick();
   assert.equal(getSaveBtn().props.disabled, false);
@@ -404,11 +405,11 @@ test('ConfigPage validates, saves all 13 fields, and resets to defaults', async 
   assert.equal(getInputs()[2].props.value, '600');
   assert.equal(getInputs()[3].props.value, '1500');
   assert.equal(getInputs()[4].props.value, '');
-  assert.equal(getBtn('speedStandard').props['aria-pressed'], true);
+  assert.equal(getBtn('speedFast').props['aria-pressed'], true);
   assert.equal(getBtn('verbosityDefault').props['aria-pressed'], true);
   assert.equal(getBtn('reasoningSummaryAuto').props['aria-pressed'], true);
   assert.equal(getBtn('imageDetailAuto').props['aria-pressed'], true);
-  assert.equal(getBtn('transportSse').props['aria-pressed'], true);
+  assert.equal(getBtn('transportAuto').props['aria-pressed'], true);
   assert.equal(getBtn('followUpQueue').props['aria-pressed'], true);
   assert.equal(getToggle('toggleOn')[0].props['aria-pressed'], true);
   assert.equal(getToggle('toggleOn')[1].props['aria-pressed'], true);
@@ -416,6 +417,25 @@ test('ConfigPage validates, saves all 13 fields, and resets to defaults', async 
   assert.equal(getResetBtn().props.disabled, true);
   assert.equal(getStatuses().at(-1).props.children[0], 'resetSuccess');
 
+  harness.unmount();
+});
+
+test('ConfigPage falls back to fast speed and auto transport when snapshot omits them', () => {
+  const harness = createReactHarness();
+  const snapshot = { status: 'ready', value: {}, revision: 1, writable: true };
+  const form = {
+    getSnapshot: () => snapshot,
+    subscribe: () => () => {},
+    mutate: async () => true,
+  };
+  const { slotRegistrations } = setupPlugin(harness.React, form);
+  harness.mount(slotRegistrations[0].renderer({ view: 'page', t: k => k }));
+  const buttons = harness.findAll(n => n.type === 'button');
+  const pressed = key => buttons.find(b => b.props.children[0] === key).props['aria-pressed'];
+  assert.equal(pressed('speedFast'), true);
+  assert.equal(pressed('speedStandard'), false);
+  assert.equal(pressed('transportAuto'), true);
+  assert.equal(pressed('transportSse'), false);
   harness.unmount();
 });
 

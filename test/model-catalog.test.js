@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -111,6 +111,32 @@ test('ensureDirectToolCatalog is idempotent and skips writing identical content'
     assert.equal(await readFile(second.path, 'utf8'), firstContent);
     const secondStat = await stat(second.path);
     assert.equal(secondStat.mtimeMs, firstStat.mtimeMs);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('ensureDirectToolCatalog reuses the successful catalog by stat and invalidates on change', async () => {
+  const home = await homeWithCache([{ slug: 'a', tool_mode: 'code_mode_only' }]);
+  try {
+    const first = await ensureDirectToolCatalog({ codexHome: home });
+    const cachePath = join(home, 'models_cache.json');
+    // A stat-only hit must not need to read the (possibly large) cache file again.
+    await chmod(cachePath, 0o000);
+    let probes = 0;
+    const second = await ensureDirectToolCatalog({ codexHome: home, probe: async () => { probes += 1; } });
+    assert.equal(probes, 0);
+    assert.deepEqual(second, first);
+    assert.notEqual(second, first);
+    await chmod(cachePath, 0o600);
+    await writeFile(join(home, 'models_cache.json'), JSON.stringify({
+      ...cache([{ slug: 'b', tool_mode: 'code_mode_only' }]), etag: 'etag-2',
+    }));
+    const next = new Date(Date.now() + 2000);
+    await utimes(cachePath, next, next);
+    const third = await ensureDirectToolCatalog({ codexHome: home });
+    const written = JSON.parse(await readFile(third.path, 'utf8'));
+    assert.deepEqual(written.models.map(model => model.slug), ['b']);
   } finally {
     await rm(home, { recursive: true, force: true });
   }

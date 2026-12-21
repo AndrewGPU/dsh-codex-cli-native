@@ -775,28 +775,25 @@ function copyForwardHeaders(incomingHeaders, extraHeaders = {}) {
 // Codex CLI sometimes omits the Fast service tier on outgoing JSON requests. When a relay route is
 // bound with the Fast tier, inject `service_tier: "priority"` into a request body that did not pin
 // a non-default tier itself; every other request is forwarded byte-for-byte unchanged.
-function applyRelayServiceTier(buffer, req, suffix, serviceTier) {
-  if (!text(serviceTier)) return buffer;
-  if (req.method !== 'POST') return buffer;
-  if (!buffer || buffer.length === 0) return buffer;
+function canInjectRelayServiceTier(buffer, req, suffix, serviceTier) {
+  if (!text(serviceTier)) return false;
+  if (req.method !== 'POST') return false;
+  if (!buffer || buffer.length === 0) return false;
   const contentEncoding = req.headers['content-encoding'];
-  if (contentEncoding !== undefined && String(contentEncoding).trim().toLowerCase() !== 'identity') return buffer;
+  if (contentEncoding !== undefined && String(contentEncoding).trim().toLowerCase() !== 'identity') return false;
   const contentType = req.headers['content-type'];
-  if (contentType !== undefined && !String(contentType).toLowerCase().includes('json')) return buffer;
+  if (contentType !== undefined && !String(contentType).toLowerCase().includes('json')) return false;
   const reqPath = suffix.split('?')[0];
-  if (!/(?:^|\/)(?:responses|chat\/completions)$/.test(reqPath)) return buffer;
-  let parsed;
-  try {
-    parsed = JSON.parse(buffer.toString('utf8'));
-  } catch {
-    return buffer;
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return buffer;
+  return /(?:^|\/)(?:responses|chat\/completions)$/.test(reqPath);
+}
+
+function injectRelayServiceTier(parsed, serviceTier) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
   if (parsed.service_tier === undefined || parsed.service_tier === null || parsed.service_tier === 'default') {
     parsed.service_tier = serviceTier;
-    return Buffer.from(JSON.stringify(parsed), 'utf8');
+    return true;
   }
-  return buffer;
+  return false;
 }
 
 // Codex can keep the pre-failure DSH ACP tool definitions cached across a Bili outage: while the
@@ -807,19 +804,19 @@ function applyRelayServiceTier(buffer, req, suffix, serviceTier) {
 // Bili's own compression tools, and the model could pick a name that no longer executes. This drops
 // only this bridge's own registered ACP wire definitions from the body sent to Bili; every other
 // tool, every other request shape, and the direct-fallback body stay byte-identical.
-function stripCachedBiliOwnedToolDefs(buffer, req, suffix, route) {
-  if (req.method !== 'POST' || !buffer || buffer.length === 0) return buffer;
+function biliOwnedWireNames(buffer, req, suffix, route) {
+  if (req.method !== 'POST' || !buffer || buffer.length === 0) return null;
   // Only requests that will actually carry the proxy-lane header are rewritten: without a
   // conversation session there is no lane, so the DSH surface must stay exactly as Codex sent it.
-  if (!asciiHeader(route?.sessionId)) return buffer;
+  if (!asciiHeader(route?.sessionId)) return null;
   const contentEncoding = req.headers['content-encoding'];
-  if (contentEncoding !== undefined && String(contentEncoding).trim().toLowerCase() !== 'identity') return buffer;
+  if (contentEncoding !== undefined && String(contentEncoding).trim().toLowerCase() !== 'identity') return null;
   const contentType = req.headers['content-type'];
-  if (contentType !== undefined && !String(contentType).toLowerCase().includes('json')) return buffer;
+  if (contentType !== undefined && !String(contentType).toLowerCase().includes('json')) return null;
   const reqPath = suffix.split('?')[0];
-  if (!/(?:^|\/)responses$/.test(reqPath)) return buffer;
+  if (!/(?:^|\/)responses$/.test(reqPath)) return null;
   const byName = route?.toolAliasState?.byName;
-  if (!(byName instanceof Map)) return buffer;
+  if (!(byName instanceof Map)) return null;
   const ownedWireNames = new Set();
   for (const dshName of BILI_PROXY_OWNED_TOOL_NAMES) {
     const alias = byName.get(dshName);
@@ -830,14 +827,11 @@ function stripCachedBiliOwnedToolDefs(buffer, req, suffix, route) {
       ownedWireNames.add(`${LEGACY_CODEX_DSH_TOOL_WIRE_PREFIX}${alias}`);
     }
   }
-  if (!ownedWireNames.size) return buffer;
-  let parsed;
-  try {
-    parsed = JSON.parse(buffer.toString('utf8'));
-  } catch {
-    return buffer;
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.tools)) return buffer;
+  return ownedWireNames.size ? ownedWireNames : null;
+}
+
+function stripCachedBiliOwnedToolDefs(parsed, ownedWireNames) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.tools)) return false;
   const keptTools = parsed.tools.filter(tool => !(
     tool && typeof tool.name === 'string' && ownedWireNames.has(tool.name)
   ));
@@ -855,7 +849,11 @@ function stripCachedBiliOwnedToolDefs(buffer, req, suffix, route) {
     delete parsed.tool_choice;
     changed = true;
   }
-  return changed ? Buffer.from(JSON.stringify(parsed), 'utf8') : buffer;
+  return changed;
+}
+
+function withoutBodyDigestHeaders(headers) {
+  return Object.fromEntries(Object.entries(headers).filter(([k]) => !BODY_DIGEST_HEADERS.has(k.toLowerCase())));
 }
 
 function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
@@ -879,6 +877,7 @@ function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
       headers: reqHeaders,
       agent: isHttps ? relayHttpsAgent : relayHttpAgent,
     });
+    req.on('socket', socket => { socket.setNoDelay?.(true); });
     const onAbort = () => req.destroy(new Error('Client aborted relay request'));
     if (signal) {
       if (signal.aborted) {
@@ -1417,11 +1416,44 @@ export function createBridge({
     const suffix = subPathWithSearch.startsWith('/') ? subPathWithSearch : `/${subPathWithSearch}`;
     const directUrl = `${base}${suffix}`;
     const biliOrigin = route.useBili ? resolveBiliOrigin(route.biliOriginOverride) : null;
-    const relayBody = applyRelayServiceTier(buffer, req, suffix, route.serviceTier);
+    // Both rewrites share a single parse/stringify pass. Skip JSON entirely when neither can apply
+    // so large request bodies pass straight through as the original buffer.
+    const tierEligible = canInjectRelayServiceTier(buffer, req, suffix, route.serviceTier);
+    const ownedWireNames = biliOrigin ? biliOwnedWireNames(buffer, req, suffix, route) : null;
+    let tierChanged = false;
+    let stripChanged = false;
+    let relayBody = buffer;
+    let biliBody = buffer;
+    let parsed;
+    let preStripEntries = null;
+    if (tierEligible || ownedWireNames) {
+      try {
+        parsed = JSON.parse(buffer.toString('utf8'));
+      } catch {
+        parsed = null;
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (tierEligible) tierChanged = injectRelayServiceTier(parsed, route.serviceTier);
+        if (ownedWireNames) {
+          // The direct fallback must keep the pre-strip tool surface and key order; remember the
+          // top-level entries so it can be re-serialized only if Bili actually fails.
+          preStripEntries = Object.entries(parsed);
+          stripChanged = stripCachedBiliOwnedToolDefs(parsed, ownedWireNames);
+        }
+        if (tierChanged || stripChanged) {
+          biliBody = Buffer.from(JSON.stringify(parsed), 'utf8');
+        }
+        if (tierChanged && stripChanged) relayBody = null;
+        else if (tierChanged) relayBody = biliBody;
+      }
+    }
+    const directBodyForFallback = () => {
+      if (relayBody !== null) return relayBody;
+      relayBody = Buffer.from(JSON.stringify(Object.fromEntries(preStripEntries)), 'utf8');
+      return relayBody;
+    };
     // A rewritten body invalidates any forwarded digest/MD5 of the original bytes.
-    const relayHeaders = relayBody === buffer
-      ? req.headers
-      : Object.fromEntries(Object.entries(req.headers).filter(([k]) => !BODY_DIGEST_HEADERS.has(k.toLowerCase())));
+    const relayHeaders = tierChanged ? withoutBodyDigestHeaders(req.headers) : req.headers;
 
     const abortController = new AbortController();
     const onClose = () => { if (!res.writableEnded) abortController.abort(); };
@@ -1462,13 +1494,11 @@ export function createBridge({
       let usedBili = false;
       if (biliOrigin) {
         const biliUrl = `${biliOrigin.replace(/\/+$/, '')}/bili/${directUrl}`;
-        // Strip cached proxy-owned definitions on the Bili hop only; the direct fallback below
-        // keeps relayBody untouched so a degraded proxy never rewrites what upstream receives.
-        const biliBody = stripCachedBiliOwnedToolDefs(relayBody, req, suffix, route);
-        // A body rewrite invalidates any forwarded digest/MD5 of the original bytes.
-        const biliForwardHeaders = biliBody === relayBody
-          ? relayHeaders
-          : Object.fromEntries(Object.entries(relayHeaders).filter(([k]) => !BODY_DIGEST_HEADERS.has(k.toLowerCase())));
+        // The Bili hop gets the stripped body; the direct fallback below reconstructs the
+        // unstripped (but tier-injected) body only when the proxy actually fails.
+        const biliForwardHeaders = stripChanged
+          ? withoutBodyDigestHeaders(relayHeaders)
+          : relayHeaders;
         const headers = copyForwardHeaders(biliForwardHeaders, buildBiliExtraHeaders());
         try {
           upstreamRes = await forwardHttpRequest({
@@ -1509,7 +1539,7 @@ export function createBridge({
           targetUrl: directUrl,
           method: req.method || 'POST',
           headers,
-          body: relayBody,
+          body: directBodyForFallback(),
           signal: abortController.signal,
         });
         stats.directRequests++;
@@ -1596,6 +1626,10 @@ export function createBridge({
             if (!res.headersSent && !res.writableEnded) writeJson(res, 500, { error: 'internal bridge error' });
             else if (!res.writableEnded) res.end();
           });
+        });
+        // Keep SSE deltas and notifications off Nagle's delayed-ACK path on the loopback link.
+        srv.on('connection', socket => {
+          socket.setNoDelay?.(true);
         });
         srv.once('error', err => {
           // Clear the cached promise so a failed listen can be retried instead of wedging forever.

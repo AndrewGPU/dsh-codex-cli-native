@@ -43,7 +43,7 @@ test('initialize, early ordered UTF-8 notifications and response', async () => {
   const got = []; client.subscribe(n => got.push(n.params.text));
   assert.deepEqual(await client.request('turn/start'), { ok: true });
   assert.deepEqual(got, ['你好', 'next']);
-  assert.deepEqual(f.sent[0].params.clientInfo, { name: 'codex_exec', version: CODEX_VERSION });
+  assert.deepEqual(f.sent[0].params.clientInfo, { name: 'Codex Desktop', title: 'Codex Desktop', version: CODEX_VERSION });
   assert.equal(f.sent[1].method, 'initialized');
   await client.close(); assert.match((await client.closed).message, /closed/);
   await client.close();
