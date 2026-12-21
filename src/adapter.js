@@ -839,6 +839,7 @@ async function planFreshReplay({
     const replay = buildHistoryReplay(rest, {
       contextWindowTokens: contextWindow,
       preserveAll,
+      measureKeptTokens: false,
     });
     let lastUserIndex = -1;
     for (let i = 0; i < rest.length; i++) {
@@ -872,6 +873,7 @@ async function planFreshReplay({
   const replay = buildHistoryReplay(rest.slice(0, -1), {
     contextWindowTokens: contextWindow,
     preserveAll,
+    measureKeptTokens: false,
   });
   return {
     developerInstructions,
@@ -1675,6 +1677,7 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs
       value = value.slice(priorValue.length);
       if (!old && !value) return;
     }
+    if (old && snapshot && old.kind === kind && value === old.value) return;
     if (old && (old.kind !== kind || (snapshot && !value.startsWith(old.value)))) throw badProtocol(`item type "${itemKind}"`);
     const delta = snapshot && old ? value.slice(old.value.length) : value;
     if (!delta) return;

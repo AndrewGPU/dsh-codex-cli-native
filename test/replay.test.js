@@ -149,6 +149,10 @@ test('preserveAll keeps the full structured history so the wire proxy can fold i
   const messages = [user('a'.repeat(600_000)), assistantText('b'.repeat(600_000)), user('a'.repeat(600_000))];
   const replay = buildHistoryReplay(messages, { contextWindowTokens: 200_000, preserveAll: true });
   assert.equal(replay.preservedAll, true);
+  assert.equal(replay.keptTokens, 529_413);
+  const unmeasured = buildHistoryReplay(messages, { contextWindowTokens: 200_000, preserveAll: true, measureKeptTokens: false });
+  assert.equal(unmeasured.keptTokens, undefined);
+  assert.deepEqual({ ...unmeasured, keptTokens: replay.keptTokens }, replay);
   assert.equal(replay.compacted, false);
   assert.equal(replay.droppedUnits, 0);
   assert.equal(replay.items.length, 3);

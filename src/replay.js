@@ -526,6 +526,7 @@ export function buildHistoryReplay(messages, {
   contextWindowTokens,
   preserveAll = false,
   maxChars = MAX_REPLAY_CHARS,
+  measureKeptTokens = true,
 } = {}) {
   const windowTokens = positiveInteger(contextWindowTokens) ?? 200_000;
   const units = buildHistoryUnits(messages);
@@ -542,7 +543,9 @@ export function buildHistoryReplay(messages, {
       compacted: false,
       droppedUnits: 0,
       droppedChars: 0,
-      keptTokens: units.reduce((total, unit) => total + unitTokens(unit), 0),
+      keptTokens: measureKeptTokens
+        ? units.reduce((total, unit) => total + unitTokens(unit), 0)
+        : undefined,
       anyElided: false,
       preservedAll: true,
       budgetTokens: null,

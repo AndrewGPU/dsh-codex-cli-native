@@ -43,6 +43,7 @@ test('npm installation documentation and the exact shipped allowlist match the p
     'docs/release-notes-0.2.13.md', 'docs/release-notes-0.2.14.md',
     'docs/release-notes-0.2.15.md',
     'docs/release-notes-0.2.16.md',
-    'docs/release-notes-0.2.17.md', notesPath,
+    'docs/release-notes-0.2.17.md',
+    'docs/release-notes-0.2.18.md', notesPath,
   ]);
 });
