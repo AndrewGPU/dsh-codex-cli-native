@@ -6,6 +6,9 @@ import { CODEX_CLIENT_NAME, codedError, connectCodex } from './rpc.js';
 import { ensureDirectToolCatalog } from './model-catalog.js';
 
 const APP_CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
+const APP_CODEX_BINARY = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
+const APP_INFO_PLIST = '/Applications/ChatGPT.app/Contents/Info.plist';
+const APP_CODEX_PATHS = new Set([APP_CODEX, APP_CODEX_BINARY]);
 // `code_mode_host` is enabled by default and registers a built-in MCP server named
 // "codex" (tool `exec`), which DSH must never accept; code execution goes through the
 // host_tools bridge instead.
@@ -122,6 +125,27 @@ async function readCodexVersion(subprocess, path, codexHome, signal) {
     while (versionProbeCache.size > VERSION_CACHE_MAX) versionProbeCache.delete(versionProbeCache.keys().next().value);
   }
   return match[1];
+}
+
+// The desktop app's bundle version, unlike the bundled CLI's --version, is its handshake version.
+async function readDesktopVersion(path, signal) {
+  if (!APP_CODEX_PATHS.has(path)) return null; // Independent CLI: no extra I/O.
+  signal?.throwIfAborted?.();
+  try {
+    const xml = await readFile(APP_INFO_PLIST, { encoding: 'utf8', signal });
+    signal?.throwIfAborted?.();
+    if (!/^\uFEFF?<\?xml\b/.test(xml) || !xml.trimEnd().endsWith('</plist>')) return null;
+    const scalar = key => {
+      const parts = xml.split(`<key>${key}</key>`);
+      return parts.length === 2 ? /^\s*<string>([^<]+)<\/string>\s*(?=<key>|<\/dict>)/.exec(parts[1])?.[1] ?? null : null;
+    };
+    const id = scalar('CFBundleIdentifier');
+    const version = scalar('CFBundleShortVersionString');
+    return id === 'com.openai.codex' && version && version.length <= 64 && /^\d+\.\d+\.\d+$/.test(version) ? version : null;
+  } catch {
+    signal?.throwIfAborted?.();
+    return null;
+  }
 }
 
 function readRawSetting(value) {
@@ -632,6 +656,7 @@ export function createOpen(subprocess, config, lifetime) {
     try {
       const pathPromise = resolveCodex(subprocess, executable, signal);
       const versionPromise = pathPromise.then(resolved => readCodexVersion(subprocess, resolved, codexHome, signal));
+      const desktopVersionPromise = pathPromise.then(resolved => readDesktopVersion(resolved, signal));
       const inspectionPromise = wantsInspection ? inspectCodexHome(codexHome) : Promise.resolve(null);
       const runDebugModels = (resolvedPath, probeSignal, extraArgs) => new Promise((resolve, reject) => {
         try {
@@ -703,18 +728,20 @@ export function createOpen(subprocess, config, lifetime) {
         : Promise.resolve(null);
       // Independent preflight work runs together; the version probe only waits for the
       // resolved executable. readCodexVersion validates the file's (mtimeMs, size).
-      const [path, home, , inspected, codexVersion, catalogPath] = await Promise.all([
+      const [path, home, , inspected, codexVersion, catalogPath, desktopVersion] = await Promise.all([
         pathPromise,
         stat(codexHome).catch(() => null),
         cwdReady,
         inspectionPromise,
         versionPromise,
         catalogPromise,
+        desktopVersionPromise,
       ]);
       signal.throwIfAborted();
       if (!home?.isDirectory()) {
         throw codedError('Codex 登录/配置目录不存在或不可用。请检查 codexHome 路径后再试。', 'CODEX_CONFIG_INVALID');
       }
+      const handshakeVersion = desktopVersion ?? codexVersion;
       const { outputVerbosity, idleTimeoutMs } = readPreferences();
       // MCP tool calls must be able to run as long as the turn heartbeat allows, otherwise a
       // legitimately long tool is killed at 600 s even when idleTimeoutSec is larger. The
@@ -843,7 +870,7 @@ export function createOpen(subprocess, config, lifetime) {
           env: childEnv,
           signal: persistent ? lifetime : signal,
           capabilities,
-          codexVersion,
+          codexVersion: handshakeVersion,
         });
         if (persistent && requestSignal?.aborted) {
           await client.close();

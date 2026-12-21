@@ -588,6 +588,7 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
   return {
     developerInstructions,
     input: turnInput,
+    turnInputWireBytes,
     overflowed,
   };
 }
@@ -1211,6 +1212,9 @@ function checkAction(method, p, allowDynamicTools = false, allowMcpTools = false
 }
 
 const MAX_COALESCED_DELTA_BYTES = 1024;
+// Envelope reserved per agent-message delta by eventByteSize. Coalescing charges only
+// params.delta, deriving it from the already-computed size instead of rescanning the text.
+const DELTA_EVENT_OVERHEAD_BYTES = 96;
 const BILI_MARKER_ID = /^msg-proxy-\d{13}-\d+$/;
 
 function sameDeltaStream(a, b) {
@@ -1226,7 +1230,7 @@ function sameDeltaStream(a, b) {
 
 function eventByteSize(event) {
   if (event.method === 'item/agentMessage/delta' && typeof event.params?.delta === 'string') {
-    return Buffer.byteLength(event.params.delta) + 96;
+    return Buffer.byteLength(event.params.delta) + DELTA_EVENT_OVERHEAD_BYTES;
   }
   if (event.method === '__dsh/toolCall') {
     return Buffer.byteLength(JSON.stringify({ method: event.method, params: { ...event.params, reply: undefined } }));
@@ -1421,12 +1425,12 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
             // after removing the first from the mailbox. Never merge receipt ids, never
             // mix pre-ack and post-ack events, and never change the enqueue or per-event
             // size checks (the raw 2048-event / 16 MB limits stay enforced on every frame).
-            let parts, mergedBytes = size;
+            let parts, mergedBytes = size - DELTA_EVENT_OVERHEAD_BYTES;
             if (timeoutMs === undefined && boundAtEnqueue) {
               while (pending.length && pending[0][2] === boundAtEnqueue && sameDeltaStream(event, pending[0][0])
-                && mergedBytes + pending[0][1] <= MAX_COALESCED_DELTA_BYTES) {
+                && mergedBytes + pending[0][1] - DELTA_EVENT_OVERHEAD_BYTES <= MAX_COALESCED_DELTA_BYTES) {
                 const [nextEvent, nextSize] = pending.shift(); bytes -= nextSize;
-                mergedBytes += nextSize;
+                mergedBytes += nextSize - DELTA_EVENT_OVERHEAD_BYTES;
                 (parts ??= [event.params.delta]).push(nextEvent.params.delta);
               }
             }
@@ -2818,7 +2822,14 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 acquireSignal.throwIfAborted();
                 const toolTimeoutSignature = toolMode === 'mcp' ? Math.max(600, Math.round(prefs.idleTimeoutMs / 1000)) : '';
                 const configSignature = warmCodexInfo
-                  ? `${warmCodexInfo.upstream?.baseUrl ?? ''}|${[...(warmCodexInfo.mcpServers ?? [])].sort().join(',')}|${toolTimeoutSignature}`
+                  ? JSON.stringify([
+                    warmCodexInfo.modelProvider ?? '',
+                    warmCodexInfo.upstream?.kind ?? '',
+                    warmCodexInfo.upstream?.provider ?? '',
+                    warmCodexInfo.upstream?.baseUrl ?? '',
+                    [...(warmCodexInfo.mcpServers ?? [])].sort(),
+                    toolTimeoutSignature,
+                  ])
                   : '';
                 // A relay route changes the spawned CLI argv, so warm clients with and without a
                 // relay must never be pooled under the same key.
@@ -3003,7 +3014,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 // huge preserved history plus a big latest user message still degrades.
                 const turnBytes = historyBytes
                   + jsonWireBytes(plan.developerInstructions ?? '')
-                  + jsonWireBytes(plan.turnInput ?? []);
+                  + (plan.tail?.turnInputWireBytes ?? jsonWireBytes(plan.turnInput ?? []));
                 if (historyBytes > MAX_INJECT_AGGREGATE_BYTES || turnBytes > MAX_RELAY_TURN_BYTES) {
                   plan = await planFreshReplay({ ...planOptions, preserveAll: false });
                 } else replayMeasurement = measured;

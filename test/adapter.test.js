@@ -652,7 +652,7 @@ test('stream happy path emits reasoning, deltas, block-end, disjoint usage, and 
 });
 
 test('queued adjacent deltas coalesce in bounded batches only when a backpressured consumer drains them', async () => {
-  const deltas = Array.from({ length: 12 }, () => 'x');
+  const deltas = [...Array(10).fill('x'.repeat(100)), 'x'.repeat(21), '汉', 'b'];
   let mock;
   mock = mockClient({
     onRequest(method) {
@@ -673,9 +673,7 @@ test('queued adjacent deltas coalesce in bounded batches only when a backpressur
   assert.equal(second.value.type, 'text-delta');
   const chunks = await collect(stream);
   const batches = [second.value, ...chunks].filter(c => c?.type === 'text-delta');
-  assert.ok(batches.length > 1);
-  assert.equal(batches.map(c => c.text).join(''), deltas.join(''));
-  assert.ok(batches.some(c => c.text.length > 1));
+  assert.deepEqual(batches.map(c => c.text), ['x'.repeat(1021) + '汉', 'b']);
   assert.equal(chunks.find(c => c.type === 'block-end')?.block.text, deltas.join(''));
 });
 
@@ -4310,13 +4308,14 @@ test('warm pool keys keep relayed Fast clients separate from non-relay clients',
     deleteRoute() {},
   };
   let speed = 'fast';
+  let provider = 'sub2api';
   let turnCount = 0;
   const mocks = [];
   const open = async (_signal, opts) => {
     openOptsSeen.push(opts ?? {});
     const mock = mockClient({
       account: null,
-      config: { modelProvider: 'sub2api', model: 'gpt-5.4', modelContextWindow: 272000 },
+      config: { modelProvider: provider, model: 'gpt-5.4', modelContextWindow: 272000 },
       onRequest(method) {
         if (method === 'model/list') return { data: [{ model: 'gpt-5.4', displayName: 'GPT-5.4', inputModalities: ['text'] }], nextCursor: null };
         if (method !== 'turn/start') return;
@@ -4336,7 +4335,7 @@ test('warm pool keys keep relayed Fast clients separate from non-relay clients',
   open.bridgePreferences = () => ({ mcpBridge: false, billionContext: false, billionContextOrigin: '' });
   open.preferences = () => ({ speedMode: speed, transport, outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
   open.inspectCodexHome = async () => ({
-    upstream: { kind: 'provider', provider: 'sub2api', baseUrl: 'https://up.example/v1' },
+    upstream: { kind: 'provider', provider, baseUrl: 'https://up.example/v1' },
     mcpServers: [],
   });
   const adapter = createAdapter(FakeLlmAdapter, { open, bridge: fakeBridge });
@@ -4374,6 +4373,10 @@ test('warm pool keys keep relayed Fast clients separate from non-relay clients',
   const fast3 = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
   assert.equal(fast3.find(chunk => chunk.type === 'text-delta').text, 'warm answer 5');
   assert.equal(mocks.length, 3, 'the SSE warm client must be reused after switching back');
+  provider = 'provider-b';
+  const switched = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+  assert.equal(switched.find(chunk => chunk.type === 'text-delta').text, 'warm answer 6');
+  assert.equal(mocks.length, 4, 'the same address and mode with a new provider must open a new client');
   await adapter.dispose();
 });
 
