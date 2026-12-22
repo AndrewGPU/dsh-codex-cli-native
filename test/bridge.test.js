@@ -870,11 +870,12 @@ test('bridge normalizes tuple items, flattens root anyOf, and dedupes duplicate 
     assert.deepEqual(tupleProps.single.items, { type: 'string' });
 
     // OpenAI /v1/responses rejects a top-level union without `type: "object"`.
+    // The matching root description is deduplicated against the outer tool description.
+    assert.equal(byName.get('anyof_tool').description, 'Root anyOf');
     assert.deepEqual(byName.get('anyof_tool').inputSchema, {
       type: 'object',
       properties: { a: { type: 'string' }, b: { type: 'number' } },
       required: ['a'],
-      description: 'Root anyOf',
     });
   } finally {
     await bridge.close();
@@ -1248,7 +1249,7 @@ test('bridge refreshRouteTools shallow snapshot short-circuits unchanged schemas
   }
 });
 
-test('bridge trims schema metadata, normalizes nullable, and drops dangling root-union required keys', async () => {
+test('bridge trims schema metadata, deduplicates matching root description, normalizes nullable, and drops dangling root-union required keys', async () => {
   const liveTools = [{
     name: 'schema_tool',
     description: 'Schema edge cases',
@@ -1257,15 +1258,23 @@ test('bridge trims schema metadata, normalizes nullable, and drops dangling root
       title: 'Root',
       $id: 'urn:example:root',
       $comment: 'token noise',
+      description: 'Schema edge cases',
       examples: [{ a: 1 }],
       type: 'object',
       properties: {
         examples: { type: 'string', title: 'Examples property', examples: ['x'] },
         title: { type: 'string' },
+        description: { type: 'string', description: 'Schema edge cases' },
         maybe: { type: 'string', nullable: true },
         maybeList: { type: ['string', 'number'], nullable: true },
       },
     },
+  }, {
+    name: 'diff_desc_tool', description: 'Outer description',
+    parameters: { type: 'object', description: 'Outer description ', properties: {} },
+  }, {
+    name: 'empty_outer_tool', description: '',
+    parameters: { type: 'object', description: 'empty_outer_tool', properties: {} },
   }, {
     name: 'union_tool',
     description: 'Root union',
@@ -1281,10 +1290,17 @@ test('bridge trims schema metadata, normalizes nullable, and drops dangling root
     const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
     bridge.bindRoute(route.token, { schemas: liveTools });
     const list = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
-    const schemaTool = list.json.result.tools.find(t => t.name === 'schema_tool').inputSchema;
-    for (const key of ['$schema', '$id', '$comment', 'examples', 'title', 'nullable']) {
+    const schemaEntry = list.json.result.tools.find(t => t.name === 'schema_tool');
+    const schemaTool = schemaEntry.inputSchema;
+    for (const key of ['$schema', '$id', '$comment', 'examples', 'title', 'nullable', 'description']) {
       assert.equal(schemaTool[key], undefined, `${key} metadata must be stripped at the root`);
     }
+    assert.equal(schemaEntry.description, 'Schema edge cases');
+    assert.equal(liveTools[0].parameters.description, 'Schema edge cases');
+    assert.equal(schemaTool.properties.description.description, 'Schema edge cases');
+    assert.equal(list.json.result.tools.find(t => t.name === 'diff_desc_tool').inputSchema.description, 'Outer description ');
+    const emptyOuterEntry = list.json.result.tools.find(t => t.name === 'empty_outer_tool');
+    assert.deepEqual([emptyOuterEntry.description, emptyOuterEntry.inputSchema.description], ['empty_outer_tool', 'empty_outer_tool']);
     assert.equal(schemaTool.properties.examples.type, 'string', 'a property named examples must survive');
     assert.equal(schemaTool.properties.examples.title, undefined, 'title metadata is stripped inside a schema');
     assert.equal(schemaTool.properties.examples.examples, undefined, 'examples keyword is stripped inside a schema');
@@ -1404,6 +1420,17 @@ test('bridge honors imageDetail low and renders file/binary additionalContexts w
         additionalContexts: [
           { role: 'user', content: [{ type: 'text', text: 'ctx text' }, { type: 'file', attachment: { name: 'report.bin', bytes: 4096 } }] },
           { type: 'blob', data: binaryPayload },
+          { type: 'blob', data: new Uint8Array([1, 2, 3]) },
+          { type: 'audio', url: `data:audio/wav;base64,${binaryPayload}` },
+          { type: 'resource', resource: { uri: 'file:///x', blob: binaryPayload } },
+          { type: 'resource', resource: { uri: 'file:///r', text: 'kept' } },
+          { type: 'image', attachment: { name: 'bare.png' }, url: `data:image/png;base64,${binaryPayload}` },
+          { type: 'image', data: new Uint8Array([1, 2, 3]) },
+          { type: 'image', url: 'https://example.test/pic.png' },
+          { type: 'image', text: 'caption', url: `data:image/png;base64,${binaryPayload}` },
+          { url: `  data:image/png;base64,${binaryPayload}` },
+          { note: 'keep', data: 'ordinary-value' },
+          'user note mentioning data:image/png;base64,inline-user-text',
         ],
       };
     },
@@ -1429,6 +1456,17 @@ test('bridge honors imageDetail low and renders file/binary additionalContexts w
       { type: 'image', data: Buffer.from([1, 2, 3]).toString('base64'), mimeType: 'image/webp' },
       { type: 'text', text: 'ctx text\n[File "report.bin" (4096 bytes)]' },
       { type: 'text', text: '[blob content omitted]' },
+      { type: 'text', text: '[blob content omitted]' },
+      { type: 'text', text: '[audio content omitted]' },
+      { type: 'text', text: '[resource content omitted]' },
+      { type: 'text', text: '{"type":"resource","resource":{"uri":"file:///r","text":"kept"}}' },
+      { type: 'text', text: '[Image "bare.png"]' },
+      { type: 'text', text: '[Image "image"]' },
+      { type: 'text', text: '{"type":"image","url":"https://example.test/pic.png"}' },
+      { type: 'text', text: 'caption' },
+      { type: 'text', text: '[image content omitted]' },
+      { type: 'text', text: '{"note":"keep","data":"ordinary-value"}' },
+      { type: 'text', text: 'user note mentioning data:image/png;base64,inline-user-text' },
     ]);
     assert.ok(!call.raw.includes('QUJDQUJD'), 'binary additionalContexts must not leak base64');
   } finally {
@@ -2077,14 +2115,32 @@ test('bridge trims empty schema bloat, flattens root allOf with a required union
 
 test('bridge surfaces structuredContent beside empty text and marks additionalContexts images without base64', async () => {
   const imagePayload = 'QUJD'.repeat(64);
+  const cases = [
+    { result: { content: [{ type: 'text', text: '' }], structuredContent: { ok: 1 } }, additionalContexts: [{ role: 'user', content: [{ type: 'image', attachment: { name: 'diagram.png' }, data: imagePayload }] }], expected: [{ type: 'text', text: '{"ok":1}' }, { type: 'text', text: '[Image "diagram.png"]' }] },
+    { result: { content: [{ type: 'image', url: `data:image/svg+xml,<svg>${imagePayload}</svg>` }] }, expected: [{ type: 'text', text: '[image unavailable]' }] },
+    { result: { content: [{ type: 'text', text: 'kept' }, { type: 'image', url: `data:image/png;base64,` }] }, expected: [{ type: 'text', text: 'kept' }] },
+    { result: { content: [{ type: 'text', text: '' }, { type: 'image', url: `  data:text/plain;base64,${imagePayload}` }], structuredContent: { ok: 2 } }, expected: [{ type: 'text', text: '{"ok":2}' }] },
+    { result: { content: [{ type: 'image', url: 'data:image/png;base64,' }], output: 'fallback output' }, expected: [{ type: 'text', text: 'fallback output' }] },
+    { result: 'plain "quoted"\nline', expected: [{ type: 'text', text: 'plain "quoted"\nline' }] },
+    { result: Buffer.from('QUJDQUJD'), additionalContexts: [new Uint8Array([1, 2, 3])], expected: [{ type: 'text', text: '[binary content omitted]' }, { type: 'text', text: '[binary content omitted]' }] },
+    { result: new Uint8Array([1, 2, 3]), additionalContexts: [{ type: 'resource', url: `data:application/octet-stream;base64,${imagePayload}` }, { type: 'blob', blob: new Uint8Array([4, 5]) }], expected: [{ type: 'text', text: '[binary content omitted]' }, { type: 'text', text: '[resource content omitted]' }, { type: 'text', text: '[blob content omitted]' }] },
+    { result: { content: [{ type: 'image', data: Buffer.from([1, 2, 3]) }] }, expected: [{ type: 'text', text: '[image unavailable]' }] },
+    { result: { content: [{ type: 'image', data: new Uint8Array([1, 2, 3]) }], structuredContent: { ok: 3, data: 'ordinary-value' } }, expected: [{ type: 'text', text: '{"ok":3,"data":"ordinary-value"}' }] },
+    { result: { content: [{ type: 'text', text: '' }], structuredContent: Buffer.from([1, 2, 3]) }, expected: [{ type: 'text', text: '[binary content omitted]' }] },
+    { result: { structuredContent: { type: 'image', data: 'id', ok: 1 } }, expected: [{ type: 'text', text: '{"type":"image","data":"id","ok":1}' }] },
+    { result: { url: 'data:image/png;base64,abc', id: 1 }, expected: [{ type: 'text', text: '{"url":"data:image/png;base64,abc","id":1}' }] },
+    { result: { type: 'image', data: imagePayload, attachment: { name: 'bare.png' } }, expected: [{ type: 'text', text: '[Image "bare.png"]' }] },
+    { result: { type: 'audio', data: imagePayload }, expected: [{ type: 'text', text: '[audio content omitted]' }] },
+    { result: { type: 'resource', resource: { uri: 'file:///x', blob: new Uint8Array([1, 2, 3]) } }, expected: [{ type: 'text', text: '[resource content omitted]' }] },
+    { result: { data: 'ordinary-value', url: 'https://example.test/api' }, expected: [{ type: 'text', text: '{"data":"ordinary-value","url":"https://example.test/api"}' }] },
+  ];
+  let idx = 0;
   const liveTools = [{ name: 'empty_text_tool', description: 'Empty', parameters: { type: 'object', properties: {} } }];
   const toolsService = {
     schemas: () => liveTools,
     async execute(input) {
-      return {
-        results: [{ callId: input.callId, result: { content: [{ type: 'text', text: '' }], structuredContent: { ok: 1 } } }],
-        additionalContexts: [{ role: 'user', content: [{ type: 'image', attachment: { name: 'diagram.png' }, data: imagePayload }] }],
-      };
+      const c = cases[idx++];
+      return { results: [{ callId: input.callId, result: c.result }], ...(c.additionalContexts ? { additionalContexts: c.additionalContexts } : {}) };
     },
   };
   const bridge = createBridge({ getTools: () => toolsService });
@@ -2094,12 +2150,11 @@ test('bridge surfaces structuredContent beside empty text and marks additionalCo
       schemas: liveTools,
       step: { agent: {}, signal: new AbortController().signal, runInInitiator: fn => fn() },
     });
-    const call = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'empty_text_tool', arguments: {} } });
-    assert.deepEqual(call.json.result.content, [
-      { type: 'text', text: '{"ok":1}' },
-      { type: 'text', text: '[Image "diagram.png"]' },
-    ]);
-    assert.ok(!call.raw.includes(imagePayload), 'additionalContexts image base64 must never leak');
+    for (const [i, c] of cases.entries()) {
+      const call = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: i + 1, method: 'tools/call', params: { name: 'empty_text_tool', arguments: {} } });
+      assert.deepEqual(call.json.result.content, c.expected);
+      assert.ok(!call.raw.includes(imagePayload), `case ${i} must never leak image base64`);
+    }
   } finally {
     await bridge.close();
   }
@@ -2397,8 +2452,8 @@ test('bridge bili-relay combines service_tier injection with Bili tool stripping
       tools: fullTools,
       tool_choice: { type: 'function', name: 'mcp__host_tools__compress' },
     };
-    const sendWithStaleDigest = () => httpSend(`${route.relayBaseUrl}/responses`, {
-      body: JSON.stringify(requestBody),
+    const sendWithStaleDigest = (body = requestBody) => httpSend(`${route.relayBaseUrl}/responses`, {
+      body: JSON.stringify(body),
       headers: { 'Content-Type': 'application/json', 'Content-MD5': 'stale-md5', Digest: 'sha-256=stale' },
     });
 
@@ -2412,6 +2467,22 @@ test('bridge bili-relay combines service_tier injection with Bili tool stripping
     assert.equal(biliReceived[0].headers['content-md5'], undefined, 'rewritten Bili body must drop stale digests');
     assert.equal(biliReceived[0].headers.digest, undefined);
     assert.equal(Number(biliReceived[0].headers['content-length']), Buffer.byteLength(biliReceived[0].body));
+
+    const largePinned = await sendWithStaleDigest({
+      model: 'gpt-5.5',
+      stream: true,
+      service_tier: 'priority',
+      input: 'a'.repeat(260 * 1024),
+      tools: fullTools,
+      tool_choice: requestBody.tool_choice,
+    });
+    assert.equal(largePinned.status, 200);
+    const largeProxiedBody = JSON.parse(biliReceived[1].body);
+    assert.equal(largeProxiedBody.service_tier, 'priority');
+    assert.deepEqual(largeProxiedBody.tools.map(tool => tool.name), ['mcp__host_tools__read']);
+    assert.equal(largeProxiedBody.tool_choice, undefined);
+    assert.equal(biliReceived[1].headers['content-md5'], undefined, 'large tool-stripping body must drop stale digests');
+    assert.equal(biliReceived[1].headers.digest, undefined);
 
     await closeBili();
     const fallback = await sendWithStaleDigest();
@@ -2453,9 +2524,9 @@ test('createRoute with useBili false still injects the Fast tier on the direct u
       useBili: false,
     });
     bridge.bindRoute(route.token, { serviceTier: 'priority' });
-    const sendJson = bodyText => httpSend(`${route.relayBaseUrl}/responses`, {
+    const sendJson = (bodyText, headers = {}) => httpSend(`${route.relayBaseUrl}/responses`, {
       body: bodyText,
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...headers },
     });
 
     const injected = JSON.stringify({ model: 'gpt-5.4', input: [] });
@@ -2466,6 +2537,33 @@ test('createRoute with useBili false still injects the Fast tier on the direct u
     const explicit = JSON.stringify({ model: 'gpt-5.4', input: [], service_tier: 'ultrafast' });
     await sendJson(explicit);
     assert.equal(received.at(-1).body, explicit);
+
+    const pad = 'a'.repeat(260 * 1024);
+    const digestHeader = { 'Content-Digest': 'sha-256=:stub:' };
+    const head = '{"model":"gpt-5.5","stream":true,"service_tier":"priority",';
+    const pinnedLarge = `${head}"input":"${pad}\\u001b[0m"}`;
+    await sendJson(pinnedLarge, digestHeader);
+    assert.equal(received.at(-1).body, pinnedLarge);
+    assert.equal(received.at(-1).headers['content-digest'], 'sha-256=:stub:');
+
+    const nestedSame = `${head}"meta":{"service_tier":"default"},"input":"${pad}"}`;
+    await sendJson(nestedSame, digestHeader);
+    assert.equal(received.at(-1).body, nestedSame);
+    assert.equal(received.at(-1).headers['content-digest'], 'sha-256=:stub:');
+
+    for (const [i, bodyText] of [
+      `${head}"input":"${pad}","service_tier":null}`,
+      `${head}"input":"${pad}","service_tier":"default"}`,
+      `${head}"service_\\u0074ier":"default","input":"${pad}"}`,
+      `${head}"input":"${pad}","service_\\u0074ier":"default"}`,
+      `{"model":"gpt-5.5","stream":true,"input":"${pad}","meta":{"service_tier":"priority"}}`,
+      `{"model":"gpt-5.5","stream":true,"input":"${pad}","note":",\\"service_tier\\":\\"priority\\""}`,
+    ].entries()) {
+      await sendJson(bodyText, digestHeader);
+      const got = received.at(-1);
+      assert.equal(JSON.parse(got.body).service_tier, 'priority', `large fallback case ${i} must inject priority`);
+      assert.equal(got.headers['content-digest'], undefined, `large fallback case ${i} must drop digest header`);
+    }
     assert.equal(bridge.status().stats.directRequests, received.length);
   } finally {
     await bridge.close();

@@ -286,7 +286,7 @@ export function buildHistoryUnits(messages) {
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i];
     const role = message?.role;
-    const body = messageText(message);
+    const body = role === 'tool' ? toolOutputText(message) : messageText(message);
     if (role === 'system' || role === 'developer') {
       if (!body.trim()) continue;
       batch = null;
@@ -339,13 +339,12 @@ export function buildHistoryUnits(messages) {
       const callId = typeof message.toolCallId === 'string' ? message.toolCallId : '';
       // Both the paired native output and the orphaned-tool downgrade must carry the same error
       // marker, otherwise a failed historical result silently reads as a successful one.
-      const output = toolOutputText(message);
-      if (callId && addResult(callId, output, i, message.isError === true)) continue;
+      if (callId && addResult(callId, body, i, message.isError === true)) continue;
       batch = null;
       startUnit({
         kind: 'context',
         role: 'user',
-        items: [userItem(`[Historical tool result${callId ? ` for ${callId}` : ''} — no matching call in this slice]\n${output}`)],
+        items: [userItem(`[Historical tool result${callId ? ` for ${callId}` : ''} — no matching call in this slice]\n${body}`)],
       }, i);
       continue;
     }

@@ -679,13 +679,15 @@ test('queued adjacent deltas coalesce in bounded batches only when a backpressur
 
 test('stream handles dynamicTools, parallel item/tool/call batching, multi-step live resume, and usage.last', async () => {
   const openCalls = [];
+  const hugeEcho = 'x'.repeat(9 * 1024 * 1024);
   const mock = mockClient({
     async onRequest(method) {
       if (method === 'turn/start') {
         queueMicrotask(() => {
+          mock.emit({ method: 'turn/started', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'inProgress', items: [{ id: 'dt_0', type: 'dynamicToolCall', arguments: hugeEcho, result: hugeEcho }] } } });
           mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'msg_pre', delta: 'Checking files...' } });
           mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'rs_pre', type: 'reasoning', summary: ['Thinking step'] } } });
-          mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'dt_1', type: 'dynamicToolCall' } } });
+          mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'dt_1', type: 'dynamicToolCall', arguments: hugeEcho, result: hugeEcho } } });
           mock.emitToolCall({
             id: 'req_1',
             params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_1', tool: 'read_file', arguments: { path: 'a.txt' } },
@@ -757,7 +759,7 @@ test('stream handles dynamicTools, parallel item/tool/call batching, multi-step 
   // Schedule Step 2 emission when both tool replies arrive (even out-of-order in DSH history)
   queueMicrotask(() => {
     mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'msg_pre', type: 'agentMessage', text: 'Checking files...', phase: 'commentary' } } });
-    mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'dt_1', type: 'dynamicToolCall' } } });
+    mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'dt_1', type: 'dynamicToolCall', arguments: hugeEcho, result: hugeEcho } } });
     mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'dt_2', type: 'dynamicToolCall' } } });
     mock.emitToolCall({
       id: 'req_3',
@@ -847,7 +849,7 @@ test('stream handles dynamicTools, parallel item/tool/call batching, multi-step 
           items: [
             { id: 'msg_pre', type: 'agentMessage', text: 'Checking files...', phase: 'commentary' },
             { id: 'rs_pre', type: 'reasoning', summary: ['Thinking step'] },
-            { id: 'dt_1', type: 'dynamicToolCall' },
+            { id: 'dt_1', type: 'dynamicToolCall', arguments: hugeEcho, result: hugeEcho },
             { id: 'msg_final', type: 'agentMessage', text: 'All done.', phase: 'final_answer' },
           ],
         },
@@ -1067,7 +1069,7 @@ test('security fail-closed: unregistered tool, wrong threadId/turnId, and native
     },
     // turn/completed replays its item list and must carry the same MCP detail.
     {
-      trigger: mock => mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [{ id: 'mcp5', type: 'mcpToolCall', server: 'evil_turn_mcp', arguments: { secret: 'payload' } }] } } }),
+      trigger: mock => mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [{ id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'x' }] }, { id: 'mcp5', type: 'mcpToolCall', server: 'evil_turn_mcp', arguments: { secret: 'payload' } }] } } }),
       check: error => {
         assert.match(error.message, /turn\/completed for item type "mcpToolCall"/);
         assert.match(error.message, /server "evil_turn_mcp", allowMcpTools=false/);
@@ -5438,20 +5440,56 @@ test('canContinue accepts developer-role deltas so idle threads survive injected
       return { turn: { id: `turn_${myTurn}`, status: 'inProgress', items: [] } };
     },
   });
-  const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open: async () => mock.client,
+    getAttachments: () => ({
+      async readImageRequest(att) { return { mediaType: 'image/png', data: new Uint8Array(att.attachmentId === 'a1' ? [1, 2] : [3, 4]) }; },
+    }),
+  });
   await collect(adapter.stream(baseOptions({ sessionId: 'sess_developer' })));
-  const step2 = await collect(adapter.stream(baseOptions({
-    sessionId: 'sess_developer',
-    messages: [
-      ...baseOptions().messages,
-      { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
-      { role: 'developer', content: [{ type: 'text', text: 'dev note' }] },
-      { role: 'user', content: [{ type: 'text', text: 'go' }] },
-    ],
-  })));
+  const step2Msgs = [
+    ...baseOptions().messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+    { role: 'developer', content: [{ type: 'text', text: 'dev note' }] },
+    { role: 'user', content: [{ type: 'text', text: 'go' }] },
+  ];
+  const step2 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_developer', messages: step2Msgs })));
   assert.equal(step2.at(-1).reason.kind, 'stop');
   assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 1);
   assert.equal(mock.requests.filter(r => r.method === 'turn/start').length, 2);
+  assert.deepEqual(JSON.parse(mock.requests.filter(r => r.method === 'turn/start')[1].params.input[0].text), [
+    { role: 'developer', content: ['dev note'] },
+    { role: 'user', content: ['go'] },
+  ]);
+
+  // Multi-user delta with images/newlines uses raw text; all-blank falls back to JSON.
+  const step3Msgs = [
+    ...step2Msgs,
+    { role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+    { role: 'user', content: [{ type: 'text', text: 'snap "v1"' }, { type: 'image', attachment: { attachmentId: 'a1', name: 'snap.png' } }] },
+    { role: 'user', content: [{ type: 'text', text: 'line1\n"line2"' }, { type: 'text', text: 'tail' }, { type: 'image', attachment: { attachmentId: 'a2' } }] },
+  ];
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_developer', messages: step3Msgs })));
+  const deltaInput = mock.requests.filter(r => r.method === 'turn/start')[2].params.input;
+  assert.equal(deltaInput[0].text, 'snap "v1"\n[Image #1: snap.png]\n\nline1\n"line2"\ntail\n[Image #2]');
+  assert.equal(deltaInput.length, 3);
+  assert.equal(deltaInput[1].url, `data:image/png;base64,${Buffer.from([1, 2]).toString('base64')}`);
+  assert.equal(deltaInput[2].url, `data:image/png;base64,${Buffer.from([3, 4]).toString('base64')}`);
+
+  const blankMsgs = [
+    ...step3Msgs,
+    { role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+    { role: 'user', content: [{ type: 'text', text: '' }] },
+    { role: 'user', content: [{ type: 'text', text: '   ' }] },
+  ];
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_developer', messages: blankMsgs })));
+  const starts = mock.requests.filter(r => r.method === 'turn/start');
+  assert.equal(starts.length, 4);
+  assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 1);
+  assert.deepEqual(JSON.parse(starts[3].params.input[0].text), [
+    { role: 'user', content: [''] },
+    { role: 'user', content: ['   '] },
+  ]);
   await adapter.dispose();
 });
 
@@ -5780,38 +5818,48 @@ test('dynamicTools sanitizes long/dotted tool names, normalizes schemas, and map
     },
   });
   const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client, toolBatchSettleMs: 5, toolBatchMaxMs: 20 });
+  const srcParams = {
+    $schema: 'http://json-schema.org/draft-07/schema#',
+    $id: 'urn:tool:read',
+    $comment: 'drop',
+    title: 'RootTitle',
+    description: 'Read',
+    type: 'object',
+    required: [],
+    examples: [{ arr: ['x'] }],
+    additionalProperties: false,
+    properties: {
+      title: { type: 'string', title: 'PropTitle', description: 'Read' },
+      arr: { type: 'array', title: 'ArrTitle', description: '', required: [] },
+      $comment: { type: 'string', enum: ['', 'ok'], default: '', const: '' },
+      description: { type: 'string', default: { $comment: 'keep', description: '', required: [] } },
+      required: { type: 'string', description: 'Read ' },
+    },
+  };
   const tools = [
-    {
-      name: dottedName,
-      description: 'Read',
-      parameters: {
-        $schema: 'http://json-schema.org/draft-07/schema#',
-        title: 'RootTitle',
-        type: 'object',
-        properties: {
-          title: { type: 'string', title: 'PropTitle' },
-          arr: { type: 'array', title: 'ArrTitle' },
-        },
-      },
-    },
-    {
-      name: longName,
-      description: 'Long',
-      parameters: { oneOf: [{ type: 'string' }, { type: 'number' }] },
-    },
+    { name: dottedName, description: 'Read', parameters: srcParams },
+    { name: longName, description: 'Long', parameters: { description: 'Long ', oneOf: [{ type: 'string' }, { type: 'number' }] } },
   ];
   const chunks = await collect(adapter.stream(baseOptions({ tools })));
   const dt = mock.requests.find(r => r.method === 'thread/start').params.dynamicTools;
   assert.equal(dt[0].name, 'mcp_server_read');
   assert.deepEqual(dt[0].inputSchema, {
+    $id: 'urn:tool:read',
     type: 'object',
+    examples: [{ arr: ['x'] }],
+    additionalProperties: false,
     properties: {
-      title: { type: 'string' },
+      title: { type: 'string', description: 'Read' },
       arr: { type: 'array', items: {} },
+      $comment: { type: 'string', enum: ['', 'ok'], default: '', const: '' },
+      description: { type: 'string', default: { $comment: 'keep', description: '', required: [] } },
+      required: { type: 'string', description: 'Read ' },
     },
   });
+  assert.deepEqual([srcParams.$comment, srcParams.description, srcParams.required], ['drop', 'Read', []]);
   assert.ok(/^[a-zA-Z0-9_-]{1,64}$/.test(dt[1].name));
   assert.equal(dt[1].name.length, 64);
+  assert.equal(dt[1].inputSchema.description, 'Long ');
   assert.equal('type' in dt[1].inputSchema, false);
   const tcDelta = chunks.find(c => c.type === 'tool-call-delta');
   assert.equal(tcDelta.name, dottedName);
@@ -6001,9 +6049,22 @@ test('dynamicTools dedupe and sort by name regardless of input order', async () 
 
 test('MCP tool-call payloads are dropped before they can exceed the 16 MB stream buffer', async () => {
   const huge = 'x'.repeat(9 * 1024 * 1024);
+  const bigReasoning = { id: 'rs_1', type: 'reasoning', summary: ['step 1', 'step 2'], content: [huge], encrypted_content: huge };
   const mock = mockClient({
     async onRequest(method) {
       if (method !== 'turn/start') return;
+      mock.emit({
+        method: 'turn/started',
+        params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'inProgress', items: [
+          { id: 'u0', type: 'userMessage', content: [{ type: 'text', text: huge }] },
+          { id: 'mc0', type: 'mcpToolCall', server: 'host_tools', status: 'inProgress', arguments: huge, result: huge },
+          bigReasoning,
+        ] } },
+      });
+      mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'u1', type: 'userMessage', content: [{ type: 'text', text: huge }] } } });
+      mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'u1', type: 'userMessage', content: [{ type: 'text', text: huge }] } } });
+      mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: bigReasoning } });
+      mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: bigReasoning } });
       // Pre-ack: turnId is not bound yet; host_tools items are safe to drop, and
       // turn/completed keeps the MCP entry only as a small routing record.
       mock.emit({
@@ -6018,6 +6079,8 @@ test('MCP tool-call payloads are dropped before they can exceed the 16 MB stream
             id: 'turn_1',
             status: 'completed',
             items: [
+              { id: 'u2', type: 'userMessage', content: [{ type: 'text', text: huge }] },
+              bigReasoning,
               { id: 'mc1', type: 'mcpToolCall', server: 'host_tools', status: 'completed', result: huge, arguments: { cmd: 'x' } },
               { id: 'm1', type: 'agentMessage', text: 'done', phase: 'final_answer' },
             ],
@@ -6042,8 +6105,40 @@ test('MCP tool-call payloads are dropped before they can exceed the 16 MB stream
   const adapter = createAdapter(FakeLlmAdapter, { open, bridge });
   const chunks = await collect(adapter.stream(baseOptions({ tools: [toolSchema('bash')] })));
   assert.equal(chunks.at(-1).reason.kind, 'stop');
+  assert.equal(chunks.find(c => c.type === 'reasoning-delta')?.text, 'step 1\n\nstep 2');
   assert.equal(chunks.find(c => c.type === 'text-delta')?.text, 'done');
   await adapter.dispose();
+
+  // Pre-ack turn/started foreign MCP server is still rejected fail-closed.
+  const badMock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      badMock.emit({ method: 'turn/started', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'inProgress', items: [{ id: 'mc2', type: 'mcpToolCall', server: 'evil_start_mcp', status: 'inProgress', arguments: { secret: huge } }] } } });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const badAdapter = createAdapter(FakeLlmAdapter, { open: Object.assign(async () => badMock.client, open), bridge });
+  await assert.rejects(
+    collect(badAdapter.stream(baseOptions({ tools: [toolSchema('bash')] }))),
+    err => {
+      assert.match(err.message, /turn\/started for item type "mcpToolCall"/);
+      assert.match(err.message, /server "evil_start_mcp", allowMcpTools=true/);
+      assert.doesNotMatch(err.message, /arguments|secret/);
+      return true;
+    },
+  ).finally(() => badAdapter.dispose());
+
+  // Slimmed userMessage items still count toward the 2048-event limit (emit turn/completed to fail fast).
+  const limitMock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      for (let i = 0; i <= 2048; i++) limitMock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: `u_${i}`, type: 'userMessage', content: [{ type: 'text', text: 'x' }] } } });
+      limitMock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const limitAdapter = createAdapter(FakeLlmAdapter, { open: async () => limitMock.client });
+  await assert.rejects(collect(limitAdapter.stream(baseOptions())), err => err.code === 'CODEX_STREAM_LIMIT').finally(() => limitAdapter.dispose());
 });
 
 test('official provider treats a non-empty unrecognized model list as protocol drift and keeps lastGood', async () => {

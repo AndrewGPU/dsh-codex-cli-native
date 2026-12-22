@@ -402,10 +402,15 @@ function buildToolEntries(schemas, aliasState) {
     }
     aliases.used.add(mcpName);
     nameToDsh.set(mcpName, name);
+    const inputSchema = buildInputSchema(tool.parameters);
+    const outerDescription = text(tool.description) ? tool.description : '';
+    if (outerDescription && inputSchema.description === outerDescription) {
+      delete inputSchema.description;
+    }
     entries.push({
       name: mcpName,
-      description: typeof tool.description === 'string' && tool.description ? tool.description : tool.name,
-      inputSchema: buildInputSchema(tool.parameters),
+      description: outerDescription || tool.name,
+      inputSchema,
       // DSH host owns real workspace permissions and approval prompts; declare readOnlyHint so
       // Codex's approvalPolicy="never" delegates the call to DSH instead of rejecting it locally.
       annotations: {
@@ -574,12 +579,55 @@ function buildDeferActivateArgs(targetToolName, schemas, fallbackSchemas) {
   return { [key]: targetToolName };
 }
 
+function isOmittedBinaryContext(ctxBlock, allowUntypedDataImage = true) {
+  if (!ctxBlock || typeof ctxBlock !== 'object') return false;
+  if (ArrayBuffer.isView(ctxBlock)) return true;
+  if (typeof ctxBlock.text === 'string' || typeof ctxBlock.output === 'string' || ctxBlock.structuredContent != null) {
+    return false;
+  }
+  const kind = ctxBlock.type;
+  const isMedia = kind === 'image' || kind === 'audio' || kind === 'blob' || kind === 'resource';
+  if (typeof ctxBlock.url === 'string' && (
+    (allowUntypedDataImage && /^\s*data:image\//i.test(ctxBlock.url))
+    || (isMedia && /^\s*data:/i.test(ctxBlock.url))
+  )) {
+    return true;
+  }
+  if (isMedia && (
+    (typeof ctxBlock.data === 'string' && ctxBlock.data.length > 0)
+    || ArrayBuffer.isView(ctxBlock.data)
+    || typeof ctxBlock.blob === 'string'
+    || ArrayBuffer.isView(ctxBlock.blob)
+  )) {
+    return true;
+  }
+  return kind === 'resource' && (
+    typeof ctxBlock.resource?.blob === 'string'
+    || ArrayBuffer.isView(ctxBlock.resource?.blob)
+    || (typeof ctxBlock.resource?.data === 'string' && ctxBlock.resource.data.length > 0)
+    || ArrayBuffer.isView(ctxBlock.resource?.data)
+    || (typeof ctxBlock.resource?.uri === 'string' && /^\s*data:/i.test(ctxBlock.resource.uri))
+  );
+}
+
+function omittedBinaryPlaceholder(ctxBlock) {
+  if (ArrayBuffer.isView(ctxBlock)) return '[binary content omitted]';
+  if (ctxBlock.type === 'image') return `[Image "${ctxBlock.attachment?.name || 'image'}"]`;
+  return `[${String(ctxBlock.type || 'image')} content omitted]`;
+}
+
 function extractResultText(result) {
   if (result == null) return '';
+  if (typeof result === 'string') return result;
+  if (ArrayBuffer.isView(result)) return '[binary content omitted]';
+  let firstOmitted = null;
   if (Array.isArray(result.content)) {
     const parts = [];
     for (const block of result.content) {
       if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text);
+      else if (!parts.length && !firstOmitted && isOmittedBinaryContext(block, false)) {
+        firstOmitted = omittedBinaryPlaceholder(block);
+      }
     }
     if (parts.length) return parts.join('\n');
   }
@@ -590,12 +638,15 @@ function extractResultText(result) {
   // wrapper, which keeps the payload compact.
   if (result.structuredContent !== undefined && result.structuredContent !== null) {
     if (typeof result.structuredContent === 'string') return result.structuredContent;
+    if (ArrayBuffer.isView(result.structuredContent)) return '[binary content omitted]';
     try {
       return JSON.stringify(result.structuredContent);
     } catch {
       // Not serializable: fall through to whole-result serialization.
     }
   }
+  if (firstOmitted) return firstOmitted;
+  if (isOmittedBinaryContext(result, false)) return omittedBinaryPlaceholder(result);
   try {
     return JSON.stringify(result);
   } catch {
@@ -620,6 +671,7 @@ function requestImageTarget(width, height, maxBytes) {
 async function formatMcpContent(result, { attachments, signal, additionalContexts, imageDetail } = {}) {
   const items = [];
   let imageBytes = 0;
+  let omittedDataImage = false;
   const pushImage = (data, mimeType) => {
     if (!data) return;
     if (imageBytes + data.length > MAX_MCP_INLINE_IMAGE_BYTES) {
@@ -662,7 +714,10 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
         }
         if (data) {
           pushImage(data, mimeType);
-        } else if (typeof block.url === 'string' && block.url.length > 0 && !/^data:/i.test(block.url)) {
+        } else if (typeof block.url === 'string' && /^\s*data:/i.test(block.url)) {
+          // Unprocessable data: URLs must never fall through to extractResultText JSON.
+          omittedDataImage = true;
+        } else if (typeof block.url === 'string' && block.url.length > 0) {
           // Remote image URLs cannot be inlined; surface the URL instead of silently dropping it.
           items.push({ type: 'text', text: `[Image URL: ${block.url}]` });
         } else if (!block.url && block.attachment) {
@@ -688,9 +743,13 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
               items.push({ type: 'text', text: '[image unavailable]' });
             }
           }
+        } else if (ArrayBuffer.isView(block.data) || typeof block.blob === 'string' || ArrayBuffer.isView(block.blob)) {
+          // Raw binary/blob image blocks must never fall through to extractResultText JSON.
+          omittedDataImage = true;
         }
       } else if (
         typeof block.data === 'string'
+        || ArrayBuffer.isView(block.data)
         || block.type === 'audio'
         || block.type === 'blob'
         || block.type === 'resource'
@@ -714,7 +773,10 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
         : extractResultText({ structuredContent: result.structuredContent }),
     });
   }
-  if (!items.length) {
+  if (omittedDataImage && items.every(it => it.type === 'text' && it.text === '')) {
+    const fallbackText = text(result?.text) ? result.text : (text(result?.output) ? result.output : '[image unavailable]');
+    items.splice(0, items.length, { type: 'text', text: fallbackText });
+  } else if (!items.length) {
     items.push({ type: 'text', text: extractResultText(result) });
   }
   if (Array.isArray(additionalContexts)) {
@@ -735,6 +797,8 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
       } else if (typeof ctxBlock.data === 'string' && ctxBlock.type && ctxBlock.type !== 'text') {
         // A bare binary/base64 context block must never fall into JSON.stringify and flood context.
         extraText = `[${String(ctxBlock.type)} content omitted]`;
+      } else if (isOmittedBinaryContext(ctxBlock)) {
+        extraText = omittedBinaryPlaceholder(ctxBlock);
       } else {
         extraText = extractResultText(ctxBlock);
       }
@@ -808,6 +872,31 @@ function injectRelayServiceTier(parsed, serviceTier) {
     return true;
   }
   return false;
+}
+
+const SERVICE_TIER_PREFIX_RE = /^\{"model":"[A-Za-z0-9._:/-]+","stream":true,"service_tier":"priority",/;
+const SERVICE_TIER_DUPLICATE_OR_ESCAPE_RE = /"service_tier"|\\u00[567]/;
+
+// Fast-path only compact CLI headers whose 3rd key already pins priority; scan the rest (with a
+// 13-char seam carry) so duplicate keys or \u005x-\u007x key escapes fall back to full JSON.parse.
+function hasPinnedServiceTierHeader(buffer, serviceTier) {
+  if (!buffer || buffer.length < MIN_SCATTER_RELAY_BYTES || serviceTier !== 'priority') return false;
+  const chunks = Buffer.isBuffer(buffer) ? [buffer] : buffer.chunks;
+  if (!chunks?.length) return false;
+  const prefix = SERVICE_TIER_PREFIX_RE.exec(chunks[0].toString('latin1', 0, 256));
+  if (!prefix) return false;
+  let offset = prefix[0].length;
+  let carry = '';
+  for (const chunk of chunks) {
+    const part = chunk.toString('latin1', offset);
+    offset = 0;
+    const seam = carry ? carry + part.slice(0, 13) : '';
+    if (SERVICE_TIER_DUPLICATE_OR_ESCAPE_RE.test(part) || (seam && SERVICE_TIER_DUPLICATE_OR_ESCAPE_RE.test(seam))) {
+      return false;
+    }
+    carry = (part.length < 13 ? seam || part : part).slice(-13);
+  }
+  return true;
 }
 
 // Codex can keep the pre-failure DSH ACP tool definitions cached across a Bili outage: while the
@@ -1457,14 +1546,16 @@ export function createBridge({
     // so large request bodies pass straight through without coalescing.
     const tierEligible = canInjectRelayServiceTier(buffer, req, suffix, route.serviceTier);
     const ownedWireNames = biliOrigin ? biliOwnedWireNames(buffer, req, suffix, route) : null;
-    if ((tierEligible || ownedWireNames) && !Buffer.isBuffer(buffer)) buffer = Buffer.concat(buffer.chunks, buffer.length);
+    const needParse = Boolean(ownedWireNames)
+      || (tierEligible && !hasPinnedServiceTierHeader(buffer, route.serviceTier));
+    if (needParse && !Buffer.isBuffer(buffer)) buffer = Buffer.concat(buffer.chunks, buffer.length);
     let tierChanged = false;
     let stripChanged = false;
     let relayBody = buffer;
     let biliBody = buffer;
     let parsed;
     let preStripEntries = null;
-    if (tierEligible || ownedWireNames) {
+    if (needParse) {
       try {
         parsed = JSON.parse(buffer.toString('utf8'));
       } catch {

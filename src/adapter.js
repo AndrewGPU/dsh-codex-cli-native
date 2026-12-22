@@ -476,7 +476,7 @@ function splitOversizedHistory(history, itemStrings) {
   };
 }
 
-async function serialize({ messages, system }, { attachments, imageDetail, hasTools, useMcpTools = false, plainSingleUser = false, signal } = {}) {
+async function serialize({ messages, system }, { attachments, imageDetail, hasTools, useMcpTools = false, plainSingleUser = false, plainMultiUser = false, signal } = {}) {
   if (!Array.isArray(messages)) throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
   const maxBytes = perImageMaxBytes(countNonOffloadedImages(messages));
   const systemText = system ? [system] : [], history = [], imageInputs = [];
@@ -535,29 +535,32 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
     throw codedError('Inline image data exceeds the 16 MB per-turn limit.', 'CODEX_REQUEST_REJECTED');
   }
   const baseInstructions = useMcpTools ? instructionsWithMcpTools : (hasTools ? instructionsWithTools : instructionsTextOnly);
-  // Image placeholders are plain `[Image #n: name]` markers, so a single user message plus
-  // images can still travel as plain text instead of being JSON-escaped twice.
-  const plainSingleText = plainSingleUser
-    && history.length === 1
-    && history[0].role === 'user'
-    ? history[0].content
-      .map(part => typeof part === 'string'
-        ? part
-        : (Number.isSafeInteger(part?.imageIndex)
-          ? (part.name ? `[Image #${part.imageIndex}: ${part.name}]` : `[Image #${part.imageIndex}]`)
-          : ''))
-      .filter(Boolean)
-      .join('\n')
-    : null;
+  // Image placeholders are plain `[Image #n: name]` markers, so user-only text plus
+  // images can travel as plain text instead of being JSON-escaped twice.
+  const formatPlainUser = item => item.content
+    .map(part => typeof part === 'string'
+      ? part
+      : (Number.isSafeInteger(part?.imageIndex)
+        ? (part.name ? `[Image #${part.imageIndex}: ${part.name}]` : `[Image #${part.imageIndex}]`)
+        : ''))
+    .filter(Boolean)
+    .join('\n');
+  let plainUserText = null;
+  if (plainSingleUser && history.length === 1 && history[0].role === 'user') {
+    plainUserText = formatPlainUser(history[0]);
+  } else if (plainMultiUser && history.length > 1 && history.every(item => item.role === 'user')) {
+    const joined = history.map(formatPlainUser).filter(Boolean).join('\n\n');
+    if (joined.trim()) plainUserText = joined;
+  }
   let developerInstructions;
   let turnText;
   // True when part of the discussion had to move into developerInstructions. A fresh thread can
   // deliver that overflow, but parked-thread reuse (turn/start or turn/steer) only sends `input`,
   // so those callers must fail instead of silently dropping the overflowed body.
   let overflowed = false;
-  if (plainSingleText !== null && Buffer.byteLength(plainSingleText) <= MAX_HISTORY_BYTES && plainSingleText.length <= MAX_TURN_INPUT_CHARS) {
+  if (plainUserText !== null && Buffer.byteLength(plainUserText) <= MAX_HISTORY_BYTES && plainUserText.length <= MAX_TURN_INPUT_CHARS) {
     developerInstructions = [...systemText, baseInstructions].join('\n\n');
-    turnText = plainSingleText;
+    turnText = plainUserText;
   } else {
     const itemStrings = history.map(item => JSON.stringify(item));
     const historyBytes = itemStrings.reduce((total, item) => total + Buffer.byteLength(item) + 1, 0);
@@ -1060,7 +1063,9 @@ function normalizeToolSchema(schema, isRoot = true, seen = new Set(), depth = 0)
   try {
     const out = {};
     for (const [key, val] of Object.entries(schema)) {
-      if (key === '$schema' || key === 'title') continue;
+      if (key === '$schema' || key === 'title' || key === '$comment') continue;
+      if (key === 'description' && val === '') continue;
+      if (key === 'required' && Array.isArray(val) && !val.length) continue;
       if ((key === 'properties' || key === '$defs' || key === 'definitions' || key === 'patternProperties' || key === 'dependentSchemas') && val && typeof val === 'object' && !Array.isArray(val)) {
         const mapped = {};
         for (const [subKey, subVal] of Object.entries(val)) mapped[subKey] = normalizeToolSchema(subVal, false, seen, depth + 1);
@@ -1147,11 +1152,14 @@ function buildDynamicTools(tools) {
     const wireName = sanitizeToolName(t.name, usedWire);
     usedWire.add(wireName);
     wireToDsh.set(wireName, t.name);
+    const description = typeof t.description === 'string' ? t.description : '';
+    const inputSchema = normalizeToolSchema(t.parameters, true);
+    if (description && inputSchema.description === description) delete inputSchema.description;
     result.push({
       type: 'function',
       name: wireName,
-      description: typeof t.description === 'string' ? t.description : '',
-      inputSchema: normalizeToolSchema(t.parameters, true),
+      description,
+      inputSchema,
       ...(t.deferLoading === true ? { deferLoading: true } : {}),
     });
   }
@@ -1297,6 +1305,15 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     onActivity?.();
     notify();
   }
+  const slimItem = (it, slimMcp) => {
+    if (!it || typeof it !== 'object') return it;
+    if (it.type === 'userMessage' || (allowDynamicTools && it.type === 'dynamicToolCall')) {
+      return { type: it.type, id: it.id };
+    }
+    if (it.type === 'reasoning') return { type: it.type, id: it.id, summary: it.summary };
+    if (slimMcp && it.type === 'mcpToolCall') return { type: it.type, server: it.server, id: it.id, status: it.status };
+    return it;
+  };
   const unsubscribe = client.subscribe(event => {
     if (disposed || failure || stepSignal?.aborted || !event || typeof event.method !== 'string') return;
     const { method, params } = event;
@@ -1308,24 +1325,34 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     if (turnId && hasTurn(event) !== turnId) return;
     if (turnId) guard(event);
     if (failure) return;
-    onActivity?.();
     // Native hidden reasoning and MCP progress updates are neither retained nor sent to DSH.
-    if (method.startsWith('item/reasoning/') || method.startsWith('rawResponse') || method === 'item/mcpToolCall/progress') return;
+    if (method.startsWith('item/reasoning/') || method.startsWith('rawResponse') || method === 'item/mcpToolCall/progress') { onActivity?.(); return; }
     // MCP tool-call items were validated by guard() (post-ack) or will be validated by
     // bind() fail-closed (pre-ack, foreign server); their payload is never consumed
     // downstream, so do not buffer multi-MB base64 results.
     if (allowMcpTools && (method === 'item/started' || method === 'item/completed') && params?.item?.type === 'mcpToolCall') {
-      if (turnId || params.item.server === 'host_tools') return;
+      if (turnId || params.item.server === 'host_tools') { onActivity?.(); return; }
     }
-    // `turn/completed` replays its item list after the per-item events already arrived;
-    // keep MCP entries (with server, so bind()'s checkAction stays strict) but drop the
-    // huge result/arguments payloads that would otherwise blow the 16 MB stream cap.
-    if (allowMcpTools && method === 'turn/completed' && Array.isArray(params?.turn?.items) && params.turn.items.some(it => it?.type === 'mcpToolCall')) {
-      const items = params.turn.items.map(it => it?.type === 'mcpToolCall'
-        ? { type: it.type, server: it.server, id: it.id, status: it.status }
-        : it);
-      enqueue({ ...event, params: { ...params, turn: { ...params.turn, items } } });
+    // Slim replayed echo payloads before eventByteSize accounting while keeping event
+    // count, order, pre/post-ack fail-closed validation, and reasoning summaries intact.
+    if (method === 'item/started' || method === 'item/completed') {
+      const slim = slimItem(params?.item, false);
+      enqueue(slim !== params?.item ? { ...event, params: { ...params, item: slim } } : event);
       return;
+    }
+    // `turn/started` / `turn/completed` replay their item list; slim echo entries while
+    // preserving MCP server so bind()'s checkAction stays strict without blowing the 16 MB stream cap.
+    if ((method === 'turn/started' || method === 'turn/completed') && Array.isArray(params?.turn?.items)) {
+      const items = params.turn.items;
+      let slimmed;
+      for (let i = 0; i < items.length; i++) {
+        const slim = slimItem(items[i], allowMcpTools);
+        if (slim !== items[i]) (slimmed ??= items.slice())[i] = slim;
+      }
+      if (slimmed) {
+        enqueue({ ...event, params: { ...params, turn: { ...params.turn, items: slimmed } } });
+        return;
+      }
     }
     enqueue(event);
   });
@@ -2824,6 +2851,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                   hasTools,
                   useMcpTools: useMcpBridge,
                   plainSingleUser: true,
+                  plainMultiUser: true,
                   signal,
                 };
                 // A short delta is wire-identical either way, so never pre-emptively elide normal
