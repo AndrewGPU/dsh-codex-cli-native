@@ -7,6 +7,7 @@ import { join } from 'node:path';
 // Optional host helpers differ across DSH 0.2.x / 0.3.x peers: import the namespace and probe
 // each export at call time instead of relying on a top-level named import that may not exist.
 import * as dshLlm from '@deepseek-ai/dsh-llm';
+import { redactDiagnostic } from './diagnostics.js';
 import {
   buildHistoryReplay,
   elideText,
@@ -1443,11 +1444,11 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
         }
         if (closed) {
           const closedCode = typeof closedError?.code === 'string' && closedError.code ? closedError.code : 'STREAM_CLOSED';
-          const detail = typeof closedError?.stderrTail === 'string' && closedError.stderrTail ? ` (${closedError.stderrTail})` : '';
+          const detail = typeof closedError?.stderrTail === 'string' && closedError.stderrTail ? ` (${redactDiagnostic(closedError.stderrTail)})` : '';
           const body = closedCode !== 'STREAM_CLOSED' && typeof closedError?.message === 'string' && closedError.message
             ? closedError.message
             : 'Codex exited before completing the turn. Check your CLI sign-in and quota.';
-          throw isInteractiveDenial(closedError) ? badAction('unsupported interactive action request') : codedError(`${body}${detail}`, closedCode);
+          throw isInteractiveDenial(closedError) ? badAction('unsupported interactive action request') : codedError(`${redactDiagnostic(body)}${detail}`, closedCode);
         }
         if (deadline !== undefined) {
           const remaining = deadline - Date.now();
@@ -1576,7 +1577,7 @@ function turnError(error, transport = 'sse') {
     case 'activeTurnNotSteerable': return codedError('Codex could not steer the current turn. Start a new turn.', 'CODEX_TURN_NOT_STEERABLE');
     default: {
       const parts = [sanitizeTurnErrorDetail(error?.message), sanitizeTurnErrorDetail(error?.additionalDetails)].filter(Boolean);
-      const detail = parts.join(' ').slice(0, 200);
+      const detail = redactDiagnostic(parts.join(' ')).slice(0, 200);
       const cause = transport === 'websocket'
         ? ' This turn used an explicit WebSocket connection, which connects directly and does not fall back to SSE.'
         : '';

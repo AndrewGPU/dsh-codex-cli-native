@@ -348,15 +348,20 @@ test('JSON-RPC error responses reject with CODEX_REQUEST_REJECTED and keep rpcCo
 });
 
 test('JSON-RPC error message is sanitized and appended; missing message keeps original format', async () => {
+  const token = 'ab'.repeat(24);
+  const detail = 'pre \u001b[31mred\u001b[0m ' + 'x'.repeat(2000)
+    + ` CLEAN-TAIL \u001b[31m/mcp/${token}\u001b[0m Authorization: Bearer fixture-short; Bearer alphabeticalfixture; Authorization: Basic ZmFrZQ==`;
   const f = fixture((message, stdout) => {
     init(message, stdout);
-    if (message.method === 'detailed') stdout.write(JSON.stringify({ id: message.id, error: { code: -32000, message: 'pre \u001b[31mred\u001b[0m ' + 'x'.repeat(2000) + ' CLEAN-TAIL' } }) + '\n');
+    if (message.method === 'detailed') stdout.write(JSON.stringify({ id: message.id, error: { code: -32000, message: detail } }) + '\n');
     if (message.method === 'nomsg') stdout.write(JSON.stringify({ id: message.id, error: { code: -32603 } }) + '\n');
   });
   const client = await connect(f);
   await assert.rejects(client.request('detailed'), err => {
     assert.match(err.message, /Codex RPC failed \(-32000\): /);
-    assert.match(err.message, /CLEAN-TAIL/);
+    assert.equal(err.rpcCode, -32000);
+    assert.equal(err.failure.message, err.message);
+    assert.ok(err.message.endsWith('CLEAN-TAIL /mcp/[redacted] Authorization: Bearer [redacted]; Bearer [redacted]; Authorization: Basic [redacted]'));
     assert.doesNotMatch(err.message, /\u001b/);
     assert.doesNotMatch(err.message, /[\u0000-\u001f\u007f]/);
     assert.ok(err.message.length <= 227);
@@ -369,6 +374,104 @@ test('JSON-RPC error message is sanitized and appended; missing message keeps or
   await client.close();
 });
 
+test('JSON-RPC errors mask nested URL credentials and WebSocket query data before clipping', async () => {
+  const detail = 'upstream https://outer.invalid/proxy/https://example\\fixture:synthetic-password@inner.invalid/path '
+    + `wss://socket.invalid/live?ticket=${'dummy'.repeat(200)} ws://retry.invalid/#fixture rejected`;
+  const f = fixture((message, stdout) => {
+    init(message, stdout);
+    if (message.method === 'fail') stdout.write(JSON.stringify({ id: message.id, error: { code: -32000, message: detail } }) + '\n');
+  });
+  const client = await connect(f);
+  await assert.rejects(client.request('fail'), {
+    message: 'Codex RPC failed (-32000): upstream https://outer.invalid/proxy/https://[redacted]@inner.invalid/path '
+      + 'wss://socket.invalid/live?[redacted] ws://retry.invalid/#[redacted] rejected',
+  });
+  await client.close();
+});
+
+test('child exit masks named API keys before clipping the stderr tail', async () => {
+  const f = fixture(init); const client = await connect(f);
+  f.stderr.write('retry export OPENAI_API_KEY=' + 'dummy'.repeat(90));
+  f.stderr.write(' "api-key": "other-fixture"; key source failed');
+  f.handle.terminate();
+  assert.equal((await client.closed).stderrTail,
+    'retry export OPENAI_API_KEY=[redacted] "api-key": "[redacted]"; key source failed');
+});
+
+test('stderr retains the last 200 characters of ordinary text', async () => {
+  const f = fixture(init); const client = await connect(f);
+  const text = 'ordinary diagnostic: https://example.invalid/' + 'logs/entry-123/'.repeat(1024) + '；进程退出';
+  const bytes = Buffer.from(text);
+  const split = bytes.indexOf(Buffer.from('；')) + 1;
+  f.stderr.write(bytes.subarray(0, split));
+  f.stderr.end(bytes.subarray(split));
+  f.handle.terminate();
+  assert.equal((await client.closed).stderrTail, text.slice(-200));
+});
+
+test('stderr masks synthetic credentials across the former 800-character cap', async t => {
+  const prefix = 'access_token=';
+  const suffix = '; retry from local sign-in';
+  const fixtureValue = 'Z';
+  for (const length of [799, 800, 801]) {
+    await t.test(`${length} characters`, async () => {
+      const f = fixture(init); const client = await connect(f);
+      f.stderr.write(prefix + fixtureValue.repeat(length - prefix.length - suffix.length) + suffix);
+      f.handle.terminate();
+      const { stderrTail } = await client.closed;
+      assert.equal(stderrTail?.includes(fixtureValue), false, 'no synthetic credential fragment');
+      assert.ok(stderrTail.endsWith(suffix), 'safe suffix is retained');
+      assert.ok(stderrTail.length <= 200);
+    });
+  }
+});
+
+test('late chunked stderr masks long synthetic credentials and recovers at safe text', async t => {
+  const fixtureValue = 'Z';
+  const longValue = Array(32).fill(fixtureValue.repeat(2048));
+  const atBoundary = text => 'x'.repeat(1600 - text.length) + text;
+  // 599 JSON bytes encode to 799 characters; the first JWT chunk ends at 801 with `.e`.
+  const jwtHeader = Buffer.from(JSON.stringify({ alg: 'HS256', kid: fixtureValue.repeat(575) })).toString('base64url');
+  for (const [name, chunks, suffix = 'retry from local sign-in', separator = '\n'] of [
+    ['authorization', ['Authoriz', 'ation: Bear', 'er ', ...longValue]],
+    ['token value ending in Bearer', [atBoundary(' access_token=abc/Bearer'), ' ', ...longValue]],
+    ['key value ending in Authorization', [atBoundary(' api_key=Authorization'), ': Basic ', ...longValue]],
+    ['URL query', ['retry wss:', '//service.invalid/socket?', 'ticket=', ...longValue, '&x=', fixtureValue.repeat(32)]],
+    ['URL with embedded key', ['https://api_key=', ...longValue, '/']],
+    ['API key with whitespace', ['OPENAI_API_KEY=', ' '.repeat(64 * 1024), ...longValue], ';retry-ok last line', ''],
+    ['JWT segments', [jwtHeader + '.e', 'yJzdWIiOiJmaXh0dXJlIn0.' + fixtureValue.repeat(64)]],
+    ['OSC inside DCS', ['\x1bP' + 'v'.repeat(740) + '"x-api-key" = "\x1b]2;fixture-title\x07' + ('qGamma' + fixtureValue).repeat(4) + '"\x1b\\'], 'safe-finish', ''],
+  ]) {
+    await t.test(name, async () => {
+      const f = fixture(init); const client = await connect(f);
+      f.handle.terminate();
+      const error = await client.closed;
+      for (const chunk of chunks) f.stderr.write(chunk);
+      assert.ok(!(error.stderrTail ?? '').includes(fixtureValue), 'no synthetic fragment before a separator');
+      f.stderr.end(separator + suffix);
+      assert.equal(error.stderrTail?.includes(fixtureValue), false, 'no synthetic fragment after a separator');
+      assert.ok(error.stderrTail.endsWith(suffix), 'safe suffix is retained');
+      assert.ok(error.stderrTail.length <= 200);
+    });
+  }
+});
+
+test('stderr masks precise credential fields while keeping ordinary authentication diagnostics', async () => {
+  const f = fixture(init); const client = await connect(f);
+  f.stderr.write('access_token=accessfixture refresh_token=refreshfixture id_token=idfixture x_api_key=keyfixture. '
+    + 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIn0.syntheticFixtureSignature000 '
+    + 'socks5://fixture:passfixture@proxy.invalid/path Proxy-Authorization: Basic Zml4dHVyZQ==');
+  f.handle.terminate();
+  assert.equal((await client.closed).stderrTail, 'access_token=[redacted] refresh_token=[redacted] id_token=[redacted] '
+    + 'x_api_key=[redacted] [redacted] socks5://[redacted]@proxy.invalid/path Proxy-Authorization: Basic [redacted]');
+
+  const g = fixture(init); const plain = await connect(g);
+  const message = 'Basic auth failed; invalid token count (token=count); see https://example.invalid/auth/invalid-token';
+  g.stderr.write(message);
+  g.handle.terminate();
+  assert.equal((await plain.closed).stderrTail, message);
+});
+
 test('child exit closes with STREAM_CLOSED and a bounded sanitized stderr tail', async () => {
   const f = fixture(init); const client = await connect(f);
   const pending = client.request('wait');
@@ -379,10 +482,12 @@ test('child exit closes with STREAM_CLOSED and a bounded sanitized stderr tail',
 
   const g = fixture(init); const noisy = await connect(g);
   g.stderr.write('\u001b[31mboom\u001b[0m\n' + 'x'.repeat(2000) + '\u0007\n');
+  g.stderr.write(' retry https://fixture:dummy@example.invalid/path?param=fixture#secret https://example.invalid/#fragment-fixture');
   g.handle.terminate();
   const { stderrTail } = await noisy.closed;
   assert.ok(stderrTail.length > 0 && stderrTail.length <= 200);
   assert.doesNotMatch(stderrTail, /\u001b|\n/);
+  assert.ok(stderrTail.endsWith('retry https://[redacted]@example.invalid/path?[redacted] https://example.invalid/#[redacted]'));
 });
 
 test('a chunk with several complete lines plus a trailing partial line is dispatched correctly', async () => {

@@ -1,4 +1,5 @@
 // Minimal JSONL transport for the stable Codex app-server protocol.
+import { createStderrTail, redactDiagnostic } from './diagnostics.js';
 
 // Present as the Codex Desktop client; the version is read dynamically from the selected CLI's `--version`.
 export const CODEX_CLIENT_NAME = 'Codex Desktop';
@@ -16,14 +17,14 @@ export function codedError(message, code) {
 
 // Diagnostics only: bounded, control-stripped stderr tail stashed on the error.
 function sanitizeStderr(text) {
-  return String(text ?? '')
+  const cleaned = String(text ?? '')
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?/g, ' ')
     .replace(/\u001b[PX^_][^\u001b]*(?:\u001b\\)?/g, ' ')
     .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, ' ')
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .replace(/\s+/g, ' ')
-    .trim()
-    .slice(-STDERR_TAIL_CHARS);
+    .trim();
+  return redactDiagnostic(cleaned).slice(-STDERR_TAIL_CHARS);
 }
 
 export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, signal, capabilities = null, onToolCall = null }) {
@@ -52,12 +53,12 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
   let toolCallHandler = typeof onToolCall === 'function' ? onToolCall : null;
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const stderrDecoder = new TextDecoder('utf-8', { fatal: false });
-  let stderrTail = '';
+  const stderrTail = createStderrTail(STDERR_TAIL_CHARS);
   let closedError;
 
   function refreshStderrTail() {
     if (!stopped || !closedError) return;
-    const detail = sanitizeStderr(stderrTail);
+    const detail = stderrTail.read();
     if (detail) closedError.stderrTail = detail;
   }
 
@@ -67,7 +68,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
     toolCallHandler = null;
     buffer = '';
     bufferBytes = 0;
-    const detail = sanitizeStderr(stderrTail);
+    const detail = stderrTail.read();
     const error = codedError(message, code ?? 'TRANSPORT');
     if (detail) error.stderrTail = detail;
     closedError = error;
@@ -261,11 +262,13 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
   child.stdout.on('error', onStdoutError);
   child.stderr.on('error', onStderrError);
   child.stderr.on('data', chunk => {
-    stderrTail = (stderrTail + stderrDecoder.decode(chunk, { stream: true })).slice(-STDERR_TAIL_CHARS * 4);
+    for (let start = 0; start < chunk.length; start += 16384) {
+      stderrTail.push(stderrDecoder.decode(chunk.subarray(start, start + 16384), { stream: true }));
+    }
     refreshStderrTail();
   });
   child.stderr.on('end', () => {
-    stderrTail = (stderrTail + stderrDecoder.decode()).slice(-STDERR_TAIL_CHARS * 4);
+    stderrTail.push(stderrDecoder.decode());
     refreshStderrTail();
   });
   child.stdout.on('data', onData);

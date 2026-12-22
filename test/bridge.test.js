@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { channel } from 'node:diagnostics_channel';
+import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
@@ -311,7 +313,11 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back
       'X-Request-Id': 'upstream-test',
       'X-Bili-Pluginish': 'not-reserved',
     };
-    const resp = await httpPostJson(`${route.relayBaseUrl}/responses`, { model: 'gpt-6-astra', input: [] }, relayHeaders);
+    const rawTurn = `{ "model":"gpt-6-astra", "input":"${'汉🚀'.repeat(100_000)}" }\n`;
+    const resp = await httpSend(`${route.relayBaseUrl}/responses`, {
+      body: rawTurn,
+      headers: { ...relayHeaders, 'Content-Type': 'application/json', 'Content-Digest': 'fixture' },
+    });
     assert.equal(resp.status, 200);
     assert.equal(resp.headers['x-dsh-codex-bili-routed'], '1');
     assert.match(resp.raw, /response\.output_text\.delta/);
@@ -325,6 +331,10 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back
     assert.equal(receivedByBili[0].headers.cookie, 'test_cookie=synthetic');
     assert.equal(receivedByBili[0].headers['x-request-id'], 'upstream-test');
     assert.equal(receivedByBili[0].headers['x-bili-pluginish'], 'not-reserved');
+    assert.equal(receivedByBili[0].headers['content-length'], String(Buffer.byteLength(rawTurn)));
+    assert.equal(receivedByBili[0].headers['transfer-encoding'], undefined);
+    assert.equal(receivedByBili[0].headers['content-digest'], 'fixture');
+    assert.equal(receivedByBili[0].body === rawTurn, true, 'large unmodified body must be byte-identical');
 
     // Open the SSE control channel first so the restored surface can be observed as a push.
     sseReq = http.get(route.mcpUrl);
@@ -411,6 +421,42 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back
     await bridge.close();
     await closeBili();
     await closeDirect();
+  }
+});
+
+test('bridge relays to IPv6 loopback with the correct Host and path', async t => {
+  const received = [];
+  const upstream = http.createServer((req, res) => {
+    received.push({ host: req.headers.host, path: req.url });
+    res.end('ipv6');
+  });
+  try {
+    upstream.listen(0, '::1');
+    await once(upstream, 'listening');
+  } catch (err) {
+    if (!['EAFNOSUPPORT', 'EPROTONOSUPPORT', 'EADDRNOTAVAIL'].includes(err.code)) throw err;
+    t.skip(`IPv6 loopback unavailable (${err.code})`);
+    return;
+  }
+  const host = `[::1]:${upstream.address().port}`;
+  const origin = `http://${host}`;
+  const bridge = createBridge({ discoverBiliOrigin: () => origin });
+  try {
+    const suffix = '/responses?stream=true';
+    for (const useBili of [true, false]) {
+      const route = await bridge.createRoute({ upstreamBaseUrl: `${origin}/v1`, useBili });
+      const res = await httpSend(`${route.relayBaseUrl}${suffix}`);
+      assert.equal(res.status, 200, res.raw);
+      assert.equal(res.raw, 'ipv6');
+      assert.equal(res.headers['x-dsh-codex-bili-routed'], useBili ? '1' : undefined);
+    }
+    assert.deepEqual(received, [
+      { host, path: `/bili/${origin}/v1${suffix}` },
+      { host, path: `/v1${suffix}` },
+    ]);
+  } finally {
+    await bridge.close();
+    await new Promise(resolve => upstream.close(resolve));
   }
 });
 
@@ -516,6 +562,78 @@ test('bridge bili-relay destroys the upstream response when the client cancels m
     await bridge.close();
     biliServer.closeAllConnections?.();
     await new Promise(r => biliServer.close(r));
+  }
+});
+
+test('bridge does not forward a relay revoked during Bili discovery', { timeout: 5000 }, async t => {
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.once('end', () => res.end('upstream'));
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening', { signal: t.signal });
+  t.after(async () => {
+    upstream.closeAllConnections?.();
+    await new Promise(resolve => upstream.close(resolve));
+  });
+  const host = `127.0.0.1:${upstream.address().port}`;
+  const origin = `http://${host}`;
+  let route;
+  const bridge = createBridge({ discoverBiliOrigin: key => {
+    if (key === 'withdraw') bridge.deleteRoute(route.token);
+    return origin;
+  } });
+  t.after(() => bridge.close());
+  const warm = await bridge.createRoute({ upstreamBaseUrl: origin });
+  route = await bridge.createRoute({ upstreamBaseUrl: origin, biliOriginOverride: 'withdraw' });
+
+  // Observe HTTP request starts without replacing the transport or racing server receipt.
+  const channelStart = channel('http.client.request.start');
+  const paths = [];
+  const observe = ({ request }) => {
+    if (request.getHeader('host') === host) paths.push(request.path);
+  };
+  channelStart.subscribe(observe);
+  t.after(() => { channelStart.unsubscribe(observe); });
+  assert.equal((await httpSend(`${warm.relayBaseUrl}/warm`)).raw, 'upstream');
+  assert.deepEqual(paths, [`/bili/${origin}/warm`]);
+
+  const url = `${route.relayBaseUrl}/responses`;
+  await assert.rejects(httpPostJson(url, { input: ['synthetic'] }), { code: 'ECONNRESET' });
+  assert.equal((await httpSend(url)).status, 404);
+  assert.deepEqual(paths, [`/bili/${origin}/warm`]);
+});
+
+test('bridge deleteRoute interrupts an active relay stream on both sides', { timeout: 5000 }, async ({ signal }) => {
+  let upstreamClosed;
+  const upstream = http.createServer((_req, res) => {
+    upstreamClosed = once(res, 'close', { signal });
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: started\n\n');
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening', { signal });
+  const bridge = createBridge();
+  try {
+    const origin = `http://127.0.0.1:${upstream.address().port}`;
+    const route = await bridge.createRoute({ upstreamBaseUrl: origin, useBili: false });
+    const url = `${route.relayBaseUrl}/responses`;
+    const response = await new Promise((resolve, reject) => {
+      http.get(url, { signal, agent: false }, resolve).on('error', reject);
+    });
+    assert.equal(response.statusCode, 200);
+    assert.equal((await once(response, 'data', { signal }))[0].toString(), 'data: started\n\n');
+    // The interrupted HTTP message emits an error and closes instead of ending successfully.
+    const interrupted = once(response, 'error', { signal });
+    bridge.deleteRoute(route.token);
+    const [[err]] = await Promise.all([interrupted, upstreamClosed]);
+    assert.equal(err.code, 'ECONNRESET');
+    assert.equal(response.complete, false);
+    assert.equal((await httpSend(url)).status, 404);
+  } finally {
+    await bridge.close();
+    upstream.closeAllConnections?.();
+    await new Promise(resolve => upstream.close(resolve));
   }
 });
 
@@ -910,6 +1028,27 @@ test('bridge aborts an in-flight tool call on notifications/cancelled', async ()
     assert.equal(res.json.result.isError, true);
     assert.equal(res.json.result.content[0].text, 'aborted');
     assert.equal(capturedSignal.aborted, true, 'cancelled call must abort the request-scoped signal');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge stops MCP batch dispatch when onToolStart deletes the route', async () => {
+  let calls = 0;
+  const bridge = createBridge({ getTools: () => ({ execute: () => { calls++; } }) });
+  try {
+    const route = await bridge.createRoute({ useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: [{ name: 'batch_tool', parameters: { type: 'object', properties: {} } }],
+      step: { onToolStart: () => bridge.deleteRoute(route.token) },
+    });
+    const res = await httpPostJson(route.mcpUrl, [1, 2].map(id => ({
+      jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'batch_tool' },
+    })));
+    assert.equal(calls, 0);
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json.map(reply => reply.id), [1]);
+    assert.equal(res.json[0].result.isError, true);
   } finally {
     await bridge.close();
   }

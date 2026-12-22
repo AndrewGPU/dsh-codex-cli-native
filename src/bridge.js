@@ -15,6 +15,8 @@ import { CODEX_CLIENT_NAME } from './rpc.js';
 const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_MCP_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_RELAY_BODY_BYTES = 32 * 1024 * 1024;
+const MIN_SCATTER_RELAY_BYTES = 256 * 1024;
+const MAX_SCATTER_RELAY_CHUNKS = 1024;
 const BILI_DISCOVERY_TTL_MS = 5_000;
 const BILI_UNREACHABLE_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOENT']);
 const MCP_PROTOCOL_FALLBACK = '2025-03-26';
@@ -424,7 +426,7 @@ function digestToolEntries(entries) {
     .digest('hex');
 }
 
-function readRequestBody(req, maxBytes) {
+function readRequestBody(req, maxBytes, retainChunks = false) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -461,7 +463,17 @@ function readRequestBody(req, maxBytes) {
     };
     const onEnd = () => {
       ended = true;
-      settle(() => resolve({ tooLarge, buffer: tooLarge ? Buffer.alloc(0) : Buffer.concat(chunks) }));
+      settle(() => {
+        let buffer;
+        if (tooLarge) buffer = Buffer.alloc(0);
+        else if (chunks.length === 1) buffer = chunks[0];
+        else if (retainChunks && total >= MIN_SCATTER_RELAY_BYTES && chunks.length <= MAX_SCATTER_RELAY_CHUNKS) {
+          // A small slice may pin a large read buffer; conservatively count shared backing twice.
+          let backingBudget = total + Math.min(total / 4, 512 * 1024);
+          if (chunks.every(chunk => (backingBudget -= chunk.buffer.byteLength) >= 0)) buffer = { chunks, length: total };
+        }
+        resolve({ tooLarge, buffer: buffer ?? Buffer.concat(chunks, total) });
+      });
     };
     const onError = err => settle(() => reject(err));
     const disconnected = () => settle(() => reject(new Error('Client disconnected while sending request body')));
@@ -872,7 +884,7 @@ function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
     else delete reqHeaders['content-length'];
     const req = mod.request({
       protocol: url.protocol,
-      hostname: url.hostname,
+      hostname: url.hostname.replace(/^\[|\]$/g, ''),
       port: url.port || (isHttps ? 443 : 80),
       method,
       path: `${url.pathname}${url.search}`,
@@ -881,10 +893,15 @@ function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
     });
     req.on('socket', socket => { socket.setNoDelay?.(true); });
     const onAbort = () => req.destroy(new Error('Client aborted relay request'));
+    req.once('error', err => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(err);
+    });
     if (signal) {
       if (signal.aborted) {
-        req.destroy(new Error('Client aborted relay request'));
-        reject(new Error('Client aborted relay request'));
+        const err = new Error('Client aborted relay request');
+        req.destroy(err);
+        reject(err);
         return;
       }
       signal.addEventListener('abort', onAbort, { once: true });
@@ -893,12 +910,14 @@ function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
       signal?.removeEventListener('abort', onAbort);
       resolve(upstreamRes);
     });
-    req.once('error', err => {
-      signal?.removeEventListener('abort', onAbort);
-      reject(err);
-    });
-    if (body && body.length > 0) req.end(body);
-    else req.end();
+    if (!body || !body.length) req.end();
+    else if (Buffer.isBuffer(body)) req.end(body);
+    else {
+      // The bounded body is already buffered and its exact Content-Length is set; batch writes.
+      req.cork();
+      for (const chunk of body.chunks) req.write(chunk);
+      req.end(); // uncorks and flushes
+    }
   });
 }
 
@@ -1174,7 +1193,12 @@ export function createBridge({
     const invokeOnce = async (toolName, toolArgs) => {
       const callId = `codex-mcp-${randomUUID()}`;
       const execInput = buildToolExecutionInput({ callId, name: toolName, args: toolArgs, signal, step, agent });
-      const run = () => toolsSvc.execute(execInput);
+      const run = () => {
+        // Activity hooks and the initiator wrapper may revoke a call before execute runs.
+        if (signal.aborted) throw new Error('MCP tool call was cancelled.');
+        if (routes.get(route.token) !== route) throw new Error('MCP route is no longer active.');
+        return toolsSvc.execute(execInput);
+      };
       try {
         const raw = await (typeof step?.runInInitiator === 'function' ? step.runInInitiator(run) : run());
         return {
@@ -1359,8 +1383,13 @@ export function createBridge({
       return;
     }
     const { tooLarge, buffer } = await readRequestBody(req, MAX_MCP_BODY_BYTES);
+    if (req.aborted || res.destroyed) return;
     if (tooLarge) {
       writeJson(res, 413, { error: 'request body too large' }, { Connection: 'close' });
+      return;
+    }
+    if (routes.get(route.token) !== route) {
+      writeJson(res, 404, { error: 'unknown mcp route' });
       return;
     }
     let parsed;
@@ -1378,6 +1407,9 @@ export function createBridge({
       if (Array.isArray(parsed)) {
         const responses = [];
         for (const msg of parsed) {
+          if (abortController.signal.aborted || res.writableEnded || res.destroyed) return;
+          // Route deletion stops new dispatches, but the connected client still gets completed replies.
+          if (routes.get(route.token) !== route) break;
           const reply = await handleMcpRpcMessage(route, msg, abortController.signal);
           if (reply) responses.push(reply);
         }
@@ -1409,7 +1441,8 @@ export function createBridge({
       writeJson(res, 502, { error: 'Missing upstream base URL for relay route' });
       return;
     }
-    const { tooLarge, buffer } = await readRequestBody(req, MAX_RELAY_BODY_BYTES);
+    let { tooLarge, buffer } = await readRequestBody(req, MAX_RELAY_BODY_BYTES, true);
+    if (res.destroyed) return;
     if (tooLarge) {
       writeJson(res, 413, { error: 'request body too large' }, { Connection: 'close' });
       return;
@@ -1418,10 +1451,13 @@ export function createBridge({
     const suffix = subPathWithSearch.startsWith('/') ? subPathWithSearch : `/${subPathWithSearch}`;
     const directUrl = `${base}${suffix}`;
     const biliOrigin = route.useBili ? resolveBiliOrigin(route.biliOriginOverride) : null;
+    // Discovery hooks can revoke the route before the response emits `close`.
+    if (res.destroyed) return;
     // Both rewrites share a single parse/stringify pass. Skip JSON entirely when neither can apply
-    // so large request bodies pass straight through as the original buffer.
+    // so large request bodies pass straight through without coalescing.
     const tierEligible = canInjectRelayServiceTier(buffer, req, suffix, route.serviceTier);
     const ownedWireNames = biliOrigin ? biliOwnedWireNames(buffer, req, suffix, route) : null;
+    if ((tierEligible || ownedWireNames) && !Buffer.isBuffer(buffer)) buffer = Buffer.concat(buffer.chunks, buffer.length);
     let tierChanged = false;
     let stripChanged = false;
     let relayBody = buffer;
@@ -1458,6 +1494,7 @@ export function createBridge({
     const relayHeaders = tierChanged ? withoutBodyDigestHeaders(req.headers) : req.headers;
 
     const abortController = new AbortController();
+    route.relayResponses.set(res, abortController);
     const onClose = () => { if (!res.writableEnded) abortController.abort(); };
     req.once('aborted', onClose);
     res.once('close', onClose);
@@ -1522,7 +1559,7 @@ export function createBridge({
           }
         } catch (err) {
           const code = err?.code;
-          if (abortController.signal.aborted || !BILI_UNREACHABLE_CODES.has(code)) throw err;
+          if (res.destroyed || abortController.signal.aborted || !BILI_UNREACHABLE_CODES.has(code)) throw err;
           // bili-proxy unreachable (restarting or stopped): degrade cleanly to direct upstream.
           invalidateBiliCache();
           stats.biliFallbacks++;
@@ -1537,6 +1574,8 @@ export function createBridge({
         }
       }
       if (!upstreamRes) {
+        // Fallback callbacks may synchronously revoke the route before `close` is emitted.
+        if (res.destroyed) return;
         const headers = copyForwardHeaders(relayHeaders);
         upstreamRes = await forwardHttpRequest({
           targetUrl: directUrl,
@@ -1548,8 +1587,8 @@ export function createBridge({
         stats.directRequests++;
       }
 
-      if (abortController.signal.aborted) {
-        // Client vanished while the upstream request was in flight: stop generating (and billing).
+      if (res.destroyed || abortController.signal.aborted) {
+        // Client disconnected or the route was revoked while upstream was in flight.
         upstreamRes.destroy();
         return;
       }
@@ -1575,6 +1614,9 @@ export function createBridge({
         res.once('close', resolve);
       });
     } catch (err) {
+      // Recovery callbacks can fail after the upstream has responded but before piping starts.
+      upstreamRes?.destroy();
+      if (res.destroyed) return;
       if (!res.headersSent && !res.writableEnded) {
         const code = err?.code;
         // Keep known failure classes useful without returning raw URL/socket error details.
@@ -1624,7 +1666,15 @@ export function createBridge({
               const subPath = slash === -1 ? '/' : rest.slice(slash);
               const route = routes.get(token);
               if (!route) { writeJson(res, 404, { error: 'unknown relay route' }); return; }
-              await handleBiliRelay(route, `${subPath}${url.search}`, req, res);
+              route.relayResponses.set(res, null);
+              try {
+                await handleBiliRelay(route, `${subPath}${url.search}`, req, res);
+              } catch (err) {
+                // Closing the connection during upload rejects readRequestBody normally.
+                if (!res.destroyed) throw err;
+              } finally {
+                route.relayResponses.delete(res);
+              }
               return;
             }
             writeJson(res, 404, { error: 'not found' });
@@ -1692,6 +1742,7 @@ export function createBridge({
       biliUnreachableOrigin: null,
       step: null,
       sseClients: new Set(),
+      relayResponses: new Map(),
       inFlightCalls: new Map(),
     };
     routes.set(token, route);
@@ -1764,6 +1815,13 @@ export function createBridge({
       try { sseRes.end(); } catch { /* ignore */ }
     }
     route.sseClients.clear();
+    for (const [res, controller] of route.relayResponses) {
+      if (res.writableEnded) continue;
+      // Cancel the upstream now rather than waiting for the downstream `close` event.
+      controller?.abort();
+      res.destroy();
+    }
+    route.relayResponses.clear();
   }
 
   function notifyToolsChanged(token) {

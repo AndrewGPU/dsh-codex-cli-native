@@ -2950,6 +2950,7 @@ test('default turnError appends sanitized CLI message and additionalDetails', as
   const cases = [
     { message: '\x1B[31mError:\x1B[0m Something went wrong\twith control\n chars', additionalDetails: 'more info', expected: /Error: Something went wrong with control chars more info/ },
     { message: 'x'.repeat(300), expected: /^x{200}$/ },
+    { message: `retry http://127.0.0.1:1/mcp/${'ab'.repeat(24)}`, additionalDetails: 'x-api-key: fixture-a "api_key": "fixture-b"', expected: /^retry http:\/\/127\.0\.0\.1:1\/mcp\/\[redacted\] x-api-key: \[redacted\] "api_key": "\[redacted\]"$/ },
   ];
   for (const { message, additionalDetails, expected } of cases) {
     const mock = mockClient({
@@ -2968,7 +2969,7 @@ test('default turnError appends sanitized CLI message and additionalDetails', as
       assert.match(err.message, /did not complete the turn/);
       assert.equal(err.message.includes('\x1B'), false);
       assert.equal(err.message.length <= 300, true);
-      if (additionalDetails) assert.match(err.message, /more info/);
+      assert.equal(err.failure.message, err.message);
       const detail = err.message.slice(err.message.indexOf(': ') + 2);
       assert.match(detail, expected);
       return true;
@@ -3030,14 +3031,16 @@ test('stream close and empty completion carry STREAM_CLOSED and EMPTY_RESPONSE c
   const tailMock = mockClient({
     async onRequest(method) {
       if (method !== 'turn/start') return;
-      queueMicrotask(() => tailMock.closeWith(Object.assign(new Error('Codex subprocess exited'), { stderrTail: 'error: not signed in' })));
+      queueMicrotask(() => tailMock.closeWith(Object.assign(new Error('Codex subprocess exited'), { stderrTail: `error: not signed in /bili-relay/${'ab'.repeat(24)}/responses` })));
       return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
     },
   });
   const tailAdapter = createAdapter(FakeLlmAdapter, { async open() { return tailMock.client; } });
-  await assert.rejects(collect(tailAdapter.stream(baseOptions())), {
-    code: 'STREAM_CLOSED',
-    message: 'Codex exited before completing the turn. Check your CLI sign-in and quota. (error: not signed in)',
+  await assert.rejects(collect(tailAdapter.stream(baseOptions())), err => {
+    assert.equal(err.code, 'STREAM_CLOSED');
+    assert.equal(err.message, 'Codex exited before completing the turn. Check your CLI sign-in and quota. (error: not signed in /bili-relay/[redacted]/responses)');
+    assert.equal(err.failure.message, err.message);
+    return true;
   });
 
   const emptyMock = mockClient({
