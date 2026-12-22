@@ -782,6 +782,11 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
   if (Array.isArray(additionalContexts)) {
     for (const ctxBlock of additionalContexts) {
       if (ctxBlock == null) continue;
+      const structured = ctxBlock.structuredContent;
+      const structuredMedia = isOmittedBinaryContext(structured, false) && (
+        ArrayBuffer.isView(structured)
+        || Reflect.ownKeys(structured).every(key => ['type', 'data', 'url', 'blob', 'resource', 'attachment', 'mimeType', 'mediaType'].includes(key))
+      );
       let extraText = '';
       if (typeof ctxBlock === 'string') {
         extraText = ctxBlock;
@@ -799,12 +804,21 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
         extraText = `[${String(ctxBlock.type)} content omitted]`;
       } else if (isOmittedBinaryContext(ctxBlock)) {
         extraText = omittedBinaryPlaceholder(ctxBlock);
-      } else {
+      } else if (!structuredMedia) {
         extraText = extractResultText(ctxBlock);
       }
-      if (typeof extraText === 'string' && extraText.trim().length > 0) {
-        items.push({ type: 'text', text: extraText });
+      let hasExtraText = typeof extraText === 'string' && extraText.trim().length > 0;
+      if (!hasExtraText && typeof ctxBlock === 'object') {
+        if (typeof ctxBlock.text === 'string' && ctxBlock.text.trim()) extraText = ctxBlock.text;
+        else if (typeof ctxBlock.output === 'string' && ctxBlock.output.trim()) extraText = ctxBlock.output;
+        else if (structured != null) {
+          extraText = structuredMedia
+            ? omittedBinaryPlaceholder(structured)
+            : extractResultText({ structuredContent: structured });
+        }
+        hasExtraText = typeof extraText === 'string' && extraText.trim().length > 0;
       }
+      if (hasExtraText) items.push({ type: 'text', text: extraText });
     }
   }
   return items;
@@ -815,6 +829,21 @@ function extractSettledResult(batchOrSingle, callId) {
     const found = batchOrSingle.results.find(item => item?.callId === callId)?.result;
     if (found == null) throw new Error('The host returned no settled result for this tool call.');
     return found;
+  }
+  if (
+    batchOrSingle && typeof batchOrSingle === 'object'
+    && Array.isArray(batchOrSingle.additionalContexts) && batchOrSingle.additionalContexts.length > 0
+    && !Array.isArray(batchOrSingle) && !ArrayBuffer.isView(batchOrSingle)
+    && (Object.getPrototypeOf(batchOrSingle) === Object.prototype || Object.getPrototypeOf(batchOrSingle) === null)
+    && typeof batchOrSingle.toJSON !== 'function'
+    && Reflect.ownKeys(batchOrSingle).every(key => {
+      const descriptor = Object.getOwnPropertyDescriptor(batchOrSingle, key);
+      return typeof key === 'string' && descriptor?.enumerable && Object.hasOwn(descriptor, 'value');
+    })
+  ) {
+    // Direct results include bridge-published contexts; keep their business fields as the settled payload.
+    const { additionalContexts, ...settled } = batchOrSingle;
+    return settled;
   }
   return batchOrSingle;
 }
@@ -888,13 +917,15 @@ function hasPinnedServiceTierHeader(buffer, serviceTier) {
   let offset = prefix[0].length;
   let carry = '';
   for (const chunk of chunks) {
-    const part = chunk.toString('latin1', offset);
+    const part = offset ? chunk.subarray(offset) : chunk;
     offset = 0;
-    const seam = carry ? carry + part.slice(0, 13) : '';
-    if (SERVICE_TIER_DUPLICATE_OR_ESCAPE_RE.test(part) || (seam && SERVICE_TIER_DUPLICATE_OR_ESCAPE_RE.test(seam))) {
-      return false;
-    }
-    carry = (part.length < 13 ? seam || part : part).slice(-13);
+    // 92 is backslash (key escape); 95 is underscore (literal service_tier key).
+    if ((part.includes(92) || part.includes(95)) &&
+        SERVICE_TIER_DUPLICATE_OR_ESCAPE_RE.test(part.toString('latin1'))) return false;
+    const seam = carry ? carry + part.toString('latin1', 0, 13) : '';
+    if (seam && SERVICE_TIER_DUPLICATE_OR_ESCAPE_RE.test(seam)) return false;
+    carry = part.length < 13 ? (carry + part.toString('latin1')).slice(-13)
+      : part.toString('latin1', part.length - 13);
   }
   return true;
 }

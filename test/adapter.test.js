@@ -5120,6 +5120,7 @@ test('canResume tolerates host-injected trailing user messages via turn/steer wi
     { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'read_file', arguments: '{"path":"a.txt"}' }] },
     { role: 'tool', toolCallId: 'call_1', toolName: 'read_file', content: [{ type: 'text', text: 'file body' }] },
     { role: 'user', content: [{ type: 'text', text: '[host notice: subagent finished]' }] },
+    { role: 'user', content: [{ type: 'text', text: 'const s = "中文\\nquote";\nconsole.log(s);' }] },
   ];
   const step2 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_steer', tools, messages: step2Messages })));
   assert.equal(step2.at(-1).reason.kind, 'stop');
@@ -5127,7 +5128,7 @@ test('canResume tolerates host-injected trailing user messages via turn/steer wi
   assert.equal(mocks[0].toolReplies.length, 1);
   assert.equal(steers.length, 1);
   assert.equal(steers[0].expectedTurnId, 'turn_1');
-  assert.match(steers[0].input[0].text, /subagent finished/);
+  assert.equal(steers[0].input[0].text, '[host notice: subagent finished]\n\nconst s = "中文\\nquote";\nconsole.log(s);');
   await adapter.dispose();
 });
 

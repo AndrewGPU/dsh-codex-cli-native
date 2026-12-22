@@ -2115,8 +2115,20 @@ test('bridge trims empty schema bloat, flattens root allOf with a required union
 
 test('bridge surfaces structuredContent beside empty text and marks additionalContexts images without base64', async () => {
   const imagePayload = 'QUJD'.repeat(64);
+  const binaryResult = Buffer.from([1, 2, 3]);
+  binaryResult.additionalContexts = ['binary context'];
+  const hiddenSerializerResult = { additionalContexts: ['hidden context'] };
+  Object.defineProperty(hiddenSerializerResult, 'toJSON', { value: () => ({ ok: 'hidden serializer' }) });
   const cases = [
     { result: { content: [{ type: 'text', text: '' }], structuredContent: { ok: 1 } }, additionalContexts: [{ role: 'user', content: [{ type: 'image', attachment: { name: 'diagram.png' }, data: imagePayload }] }], expected: [{ type: 'text', text: '{"ok":1}' }, { type: 'text', text: '[Image "diagram.png"]' }] },
+    { direct: true, result: { ok: true, note: 'kept', additionalContexts: [{ content: [{ type: 'text', text: 'extra' }] }] }, expected: [{ type: 'text', text: '{"ok":true,"note":"kept"}' }, { type: 'text', text: 'extra' }] },
+    { direct: true, result: Object.assign(Object.create(null), { ok: true, additionalContexts: [{ content: [{ type: 'image', attachment: { name: 'direct.png' }, data: imagePayload }] }] }), expected: [{ type: 'text', text: '{"ok":true}' }, { type: 'text', text: '[Image "direct.png"]' }] },
+    { result: { ok: true, additionalContexts: [{ content: [{ type: 'text', text: 'business' }] }] }, expected: [{ type: 'text', text: '{"ok":true,"additionalContexts":[{"content":[{"type":"text","text":"business"}]}]}' }] },
+    { direct: true, result: { ok: true, additionalContexts: [{ content: [{ type: 'text', text: '' }], text: 'context text' }, { content: [{ type: 'text', text: ' ' }], text: '   ', output: 'context output' }, { content: [], text: '   ', output: '\t', structuredContent: { context: 'structured' } }, { text: '  ', output: 'kept' }, { text: '', structuredContent: { n: 1 } }, { content: [], structuredContent: { type: 'image', data: imagePayload, attachment: { name: 'structured.png' } } }, { structuredContent: { type: 'image', data: imagePayload, attachment: { name: 'bare-structured.png' } } }] }, expected: [{ type: 'text', text: '{"ok":true}' }, { type: 'text', text: 'context text' }, { type: 'text', text: 'context output' }, { type: 'text', text: '{"context":"structured"}' }, { type: 'text', text: 'kept' }, { type: 'text', text: '{"n":1}' }, { type: 'text', text: '[Image "structured.png"]' }, { type: 'text', text: '[Image "bare-structured.png"]' }] },
+    { direct: true, result: { ok: true, additionalContexts: [{ content: [], structuredContent: { type: 'image', data: 'id', ok: 1 } }, { structuredContent: { type: 'image', data: 'id', ok: 2 } }] }, expected: [{ type: 'text', text: '{"ok":true}' }, { type: 'text', text: '{"type":"image","data":"id","ok":1}' }, { type: 'text', text: '{"type":"image","data":"id","ok":2}' }] },
+    { direct: true, result: { ok: true, additionalContexts: [{ toJSON: () => undefined }] }, expected: [{ type: 'text', text: '{"ok":true}' }] },
+    { direct: true, result: binaryResult, expected: [{ type: 'text', text: '[binary content omitted]' }, { type: 'text', text: 'binary context' }] },
+    { direct: true, result: hiddenSerializerResult, expected: [{ type: 'text', text: '{"ok":"hidden serializer"}' }, { type: 'text', text: 'hidden context' }] },
     { result: { content: [{ type: 'image', url: `data:image/svg+xml,<svg>${imagePayload}</svg>` }] }, expected: [{ type: 'text', text: '[image unavailable]' }] },
     { result: { content: [{ type: 'text', text: 'kept' }, { type: 'image', url: `data:image/png;base64,` }] }, expected: [{ type: 'text', text: 'kept' }] },
     { result: { content: [{ type: 'text', text: '' }, { type: 'image', url: `  data:text/plain;base64,${imagePayload}` }], structuredContent: { ok: 2 } }, expected: [{ type: 'text', text: '{"ok":2}' }] },
@@ -2140,6 +2152,7 @@ test('bridge surfaces structuredContent beside empty text and marks additionalCo
     schemas: () => liveTools,
     async execute(input) {
       const c = cases[idx++];
+      if (c.direct) return c.result;
       return { results: [{ callId: input.callId, result: c.result }], ...(c.additionalContexts ? { additionalContexts: c.additionalContexts } : {}) };
     },
   };

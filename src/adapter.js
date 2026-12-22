@@ -548,7 +548,7 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
   let plainUserText = null;
   if (plainSingleUser && history.length === 1 && history[0].role === 'user') {
     plainUserText = formatPlainUser(history[0]);
-  } else if (plainMultiUser && history.length > 1 && history.every(item => item.role === 'user')) {
+  } else if (plainMultiUser && history.every(item => item.role === 'user')) {
     const joined = history.map(formatPlainUser).filter(Boolean).join('\n\n');
     if (joined.trim()) plainUserText = joined;
   }
@@ -2938,11 +2938,12 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               bindClientRoute(client, null);
               const responses = await buildToolResponses(candidate.pendingCalls, resumed.toolByCallId, { attachments, signal });
               const extraSerialized = resumed.extraMessages.length > 0
-                ? await serialize({ messages: capDeltaMessages(resumed.extraMessages, { preserve: candidateRelayActive }), system: '' }, {
+                ? await serialize({ messages: resumed.extraMessages, system: '' }, {
                     attachments,
                     imageDetail: prefs.imageDetail,
                     hasTools,
                     useMcpTools: useMcpBridge,
+                    plainMultiUser: true,
                     signal,
                   })
                 : null;
