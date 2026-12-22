@@ -1,6 +1,7 @@
 // Stable Codex app-server v2 (plus opt-in experimentalApi for DSH dynamicTools).
 // The host owns launching and isolating the CLI.
-import { createHash } from 'node:crypto';
+import crypto, { createHash } from 'node:crypto';
+import { types } from 'node:util';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 // Optional host helpers differ across DSH 0.2.x / 0.3.x peers: import the namespace and probe
@@ -1845,21 +1846,31 @@ function readPreferences(open) {
   return { speedMode, transport, followUpMode, outputVerbosity, reasoningSummary, imageDetail, idleTimeoutMs, toolUsageWaitMs };
 }
 
+const hash = crypto.hash;
 function sha256(value) {
-  return createHash('sha256').update(value).digest('hex');
+  return hash ? hash('sha256', value) : createHash('sha256').update(value).digest('hex');
+}
+
+// Short printable ASCII strings without JSON escapes need no native encoding.
+const JSON_ESCAPE = /["\\\x00-\x1f\x7f-\uffff]/;
+function quoteJsonString(value) {
+  return value.length <= 64 && !JSON_ESCAPE.test(value) ? `"${value}"` : JSON.stringify(value);
 }
 
 function stableJson(value) {
   if (value && typeof value.toJSON === 'function') value = value.toJSON();
+  if (typeof value === 'string') return quoteJsonString(value);
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(item => (item === undefined ? 'null' : stableJson(item))).join(',')}]`;
-  const keys = Object.keys(value).sort();
-  const entries = [];
+  const keys = Object.keys(value);
+  if (keys.length > 1) keys.sort();
+  let body = '';
   for (const key of keys) {
     if (value[key] === undefined) continue;
-    entries.push(`${JSON.stringify(key)}:${stableJson(value[key])}`);
+    if (body) body += ',';
+    body += `${quoteJsonString(key)}:${stableJson(value[key])}`;
   }
-  return `{${entries.join(',')}}`;
+  return `{${body}}`;
 }
 
 function digestJson(value) {
@@ -1875,53 +1886,204 @@ function digestJson(value) {
 // and force a full history replay (re-reading files and paying for the whole transcript again).
 const IGNORED_BLOCK_TYPES = new Set(['tool-addition', 'tool-removal', 'reasoning']);
 const messageDigestCache = new WeakMap();
+const NO_DATA = Symbol('missing own data property');
+function ownData(obj, key) {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc && Object.hasOwn(desc, 'value') ? desc.value : NO_DATA;
+}
+function frozenRecord(value) {
+  return value !== null && typeof value === 'object' && !types.isProxy(value)
+    && Object.isFrozen(value) && Object.getPrototypeOf(value) === Object.prototype;
+}
 function isFrozenMessage(msg) {
-  if (!Object.isFrozen(msg)) return false;
-  if (!Array.isArray(msg.content)) return true;
-  return Object.isFrozen(msg.content) && msg.content.every(b => !b || typeof b !== 'object' || Object.isFrozen(b));
+  if (!frozenRecord(msg)) return false;
+  const role = ownData(msg, 'role');
+  if (typeof role !== 'string') return false;
+  if (role === 'tool') {
+    const isError = ownData(msg, 'isError');
+    // A missing property may acquire an inherited value after parking.
+    if ((isError === NO_DATA ? 'isError' in msg : isError !== undefined && typeof isError !== 'boolean')
+      || typeof ownData(msg, 'toolCallId') !== 'string') return false;
+  }
+  const content = ownData(msg, 'content');
+  if (types.isProxy(content) || !Array.isArray(content) || !Object.isFrozen(content)
+    || Object.getPrototypeOf(content) !== Array.prototype
+    || Object.hasOwn(content, 'constructor') || Object.hasOwn(content, 'filter')) return false;
+  for (let i = 0; i < content.length; i++) {
+    const block = ownData(content, i);
+    if (!frozenRecord(block)) return false;
+    const type = ownData(block, 'type');
+    if (type === 'text' && typeof ownData(block, 'text') === 'string') continue;
+    if (type === 'tool-call' && typeof ownData(block, 'name') === 'string'
+      && typeof ownData(block, 'id') === 'string' && typeof ownData(block, 'arguments') === 'string') continue;
+    return false;
+  }
+  return true;
 }
 function digestBlock(block) {
   if (!block || typeof block !== 'object') return block;
   switch (block.type) {
-    case 'text': return { type: 'text', text: block.text };
+    case 'text': return { text: block.text, type: 'text' };
     case 'file': return { type: 'file', name: block.attachment?.name, bytes: block.attachment?.bytes };
     case 'image': return { type: 'image', offloaded: block.offloaded === true, url: block.url, attachment: block.attachment };
-    case 'tool-call': return { type: 'tool-call', name: block.name, id: block.id, arguments: block.arguments };
+    case 'tool-call': {
+      const { name, id, arguments: args } = block;
+      return { arguments: args, id, name, type: 'tool-call' };
+    }
     default: return block;
   }
 }
-function digestMessage(message) {
-  if (!message || typeof message !== 'object') return sha256(stableJson(message));
-  const cacheable = isFrozenMessage(message);
-  if (cacheable) {
-    const h = messageDigestCache.get(message);
-    if (h !== undefined) return h;
+const stringOrAbsent = value => typeof value === 'string' || value === undefined;
+function samePlainProjection(a, b) {
+  if (a.role !== b.role || a.toolCallId !== b.toolCallId || a.isError !== b.isError || a.content.length !== b.content.length) return false;
+  for (let i = 0; i < a.content.length; i++) {
+    const x = a.content[i], y = b.content[i];
+    if (x.type !== y.type || (x.type === 'text' ? x.text !== y.text
+      : x.arguments !== y.arguments || x.id !== y.id || x.name !== y.name)) return false;
   }
+  return true;
+}
+// Optional plain projections survive up to 30 seconds of parked idle time, renewed on re-park.
+// At most 512 KiB of text per entry (less after accounting for record/slot weights).
+const SNAPSHOT_TTL_MS = 30_000;
+const SNAPSHOT_SLOTS = 768;
+const SNAPSHOT_UNITS = 256 * 1024;
+// UTF-16 preserves all code units (including unpaired surrogates) and never pins a slice's source.
+const ownSnapshotText = value => value ? Buffer.from(value, 'utf16le').toString('utf16le') : value;
+function ownSnapshotRole(role) {
+  switch (role) {
+    case 'user': return 'user';
+    case 'assistant': return 'assistant';
+    case 'tool': return 'tool';
+    case 'developer': return 'developer';
+    case 'system': return 'system';
+    default: return ownSnapshotText(role);
+  }
+}
+// Lookups of sparse or out-of-range internal slots must not see Array.prototype.
+function snapshotSlots() { return Object.setPrototypeOf([], null); }
+function ownPrefixSnapshots(slots) {
+  try { return copyPrefixSnapshots(slots); }
+  catch { return undefined; } // The original digest alone remains sufficient for continuation.
+}
+function copyPrefixSnapshots(slots) {
+  let remaining = SNAPSHOT_UNITS;
+  for (let i = 0; i < slots.length; i++) {
+    const entry = slots[i];
+    if (!entry) continue;
+    const p = entry.projected;
+    const owned = Object.hasOwn(entry, 'weight');
+    let weight = owned ? entry.weight : undefined;
+    if (weight === undefined) {
+      weight = 128 + p.role.length + (p.toolCallId?.length ?? 0);
+      for (const b of p.content) {
+        weight += 64 + (b.type === 'text' ? (b.text?.length ?? 0)
+          : (b.arguments?.length ?? 0) + (b.name?.length ?? 0) + (b.id?.length ?? 0));
+        if (weight > remaining) break;
+      }
+    }
+    if (weight > remaining) { delete slots[i]; continue; }
+    remaining -= weight;
+    if (!owned) slots[i] = {
+      hash: entry.hash,
+      weight,
+      projected: {
+        content: p.content.map(b => b.type === 'text' ? { text: ownSnapshotText(b.text), type: 'text' }
+          : { arguments: ownSnapshotText(b.arguments), id: ownSnapshotText(b.id), name: ownSnapshotText(b.name), type: 'tool-call' }),
+        isError: p.isError,
+        role: ownSnapshotRole(p.role),
+        toolCallId: ownSnapshotText(p.toolCallId),
+      },
+    };
+  }
+  return remaining < SNAPSHOT_UNITS ? slots : undefined;
+}
+// Probe without invoking a hook getter; the recursive fallback owns all hook calls.
+function plainJsonPrototypes() {
+  return !('toJSON' in Object.prototype || 'toJSON' in Array.prototype
+    || 'toJSON' in String.prototype || 'toJSON' in Boolean.prototype);
+}
+function digestMessage(message, previous, remember, index) {
+  if (!message || typeof message !== 'object') return sha256(stableJson(message));
+  // Only proven immutable projections are inserted; hits need no shape scan.
+  const cached = messageDigestCache.get(message);
+  if (cached !== undefined && !Object.hasOwn(Object.prototype, 'isError') && plainJsonPrototypes()) return cached;
+  // Prove eligibility before field access: an accessor can replace itself and freeze its owner.
+  // A previous projection makes this optional identity-cache admission unnecessary.
+  const cacheable = !previous && isFrozenMessage(message);
   // Project onto the fields `serialize` actually consumes: host metadata such as source,
   // timestamp, or meta would otherwise change the digest without changing the wire text.
-  const projected = { role: message.role };
+  // Insert the keys in the same order stableJson sorts them; absent fields are omitted.
+  const projected = { content: undefined, isError: undefined, role: message.role, toolCallId: undefined };
   if (message.role === 'tool') {
     projected.toolCallId = message.toolCallId;
     if (message.isError === true) projected.isError = true;
   }
   const content = message.content;
-  projected.content = Array.isArray(content)
-    ? content.filter(block => !IGNORED_BLOCK_TYPES.has(block?.type)).map(digestBlock)
-    : content;
-  const h = sha256(stableJson(projected));
-  if (cacheable) messageDigestCache.set(message, h);
+  const isArray = Array.isArray(content);
+  let plain = isArray && !types.isProxy(content) && Object.getPrototypeOf(content) === Array.prototype
+    && !Object.hasOwn(content, 'constructor') && !Object.hasOwn(content, 'filter')
+    && typeof projected.role === 'string' && stringOrAbsent(projected.toolCallId);
+  projected.content = isArray ? content.filter(block => !IGNORED_BLOCK_TYPES.has(block?.type)).map(block => {
+    const value = digestBlock(block);
+    if (plain) {
+      // Unrecognized blocks return by identity and retain the recursive fallback.
+      plain = value !== block && (value.type === 'text' ? stringOrAbsent(value.text)
+        : value.type === 'tool-call' && stringOrAbsent(value.arguments) && stringOrAbsent(value.id) && stringOrAbsent(value.name));
+    }
+    return value;
+  }) : content;
+  plain &&= plainJsonPrototypes();
+  let h;
+  if (plain) {
+    // Match the sorted canonical JSON without walking each primitive leaf in JS.
+    if (previous && samePlainProjection(projected, previous.projected)) {
+      if (remember) remember[index] = previous;
+      return previous.hash;
+    }
+    h = sha256(JSON.stringify(projected));
+    // Store detached primitive values for this step only, not identity-based mutable entries.
+    if (remember) remember[index] = { projected, hash: h };
+  } else {
+    h = sha256(stableJson(projected));
+  }
+  if (plain && cacheable) messageDigestCache.set(message, h);
   return h;
 }
 
-function digestMessages(messages, count = messages?.length ?? 0) {
+function digestMessages(messages, count = messages?.length ?? 0, { remember, reuse, rememberLimit = Infinity, capture, known } = {}) {
   if (!Array.isArray(messages)) return null;
   try {
-    const hasher = createHash('sha256');
-    for (let i = 0; i < count; i++) {
-      if (i > 0) hasher.update('\0');
-      hasher.update(digestMessage(messages[i]));
+    let i = 0, nextHash;
+    // The saved aggregate covers exactly these slots. Re-project every input, but
+    // avoid re-aggregating when its entire sequence of digests is unchanged.
+    if (known && reuse?.length === count && count <= rememberLimit) {
+      for (; i < count; i++) {
+        const previous = reuse[i];
+        nextHash = digestMessage(messages[i], previous, remember, i);
+        if (previous?.hash !== nextHash) break;
+      }
+      if (i === count) return known;
     }
-    return hasher.digest('hex');
+    const hasher = createHash('sha256');
+    let chunk = '';
+    // On a miss, feed the verified slots and the first changed hash without
+    // repeating any observable reads of the incoming messages.
+    const verified = nextHash === undefined ? -1 : i;
+    for (i = 0; i < count; i++) {
+      if (i > 0) chunk += '\0';
+      chunk += i < verified ? reuse[i].hash : i === verified ? nextHash
+        : digestMessage(messages[i], reuse?.[i], i < rememberLimit ? remember : undefined, i);
+      // Keep temporary memory bounded while amortizing each native update across 32 digests.
+      if ((i & 31) === 31) {
+        hasher.update(chunk);
+        chunk = '';
+      }
+    }
+    if (chunk) hasher.update(chunk);
+    const digest = hasher.digest('hex');
+    if (capture) capture.count = count;
+    return digest;
   } catch {
     return null;
   }
@@ -1946,12 +2108,13 @@ function fingerprintMatches(a, b) {
   return a.toolsDigest != null && a.toolsDigest === b.toolsDigest;
 }
 
-function canResume(entry, fingerprint, messages) {
+function canResume(entry, fingerprint, messages, snapshots, reuse) {
   if (!entry || entry.mail.isClosed() || entry.mail.hasFailure()) return null;
   if (!fingerprintMatches(entry.fingerprint, fingerprint)) return null;
   const baseCount = entry.fingerprint.baseMessageCount;
   if (messages.length <= baseCount) return null;
-  const prefixDigest = digestMessages(messages, baseCount);
+  const known = entry.fingerprint.digestCount === baseCount ? entry.fingerprint.prefixDigest : null;
+  const prefixDigest = digestMessages(messages, baseCount, { remember: snapshots, reuse, known });
   if (!prefixDigest || entry.fingerprint.prefixDigest !== prefixDigest) return null;
   const assistantMsg = messages[baseCount];
   if (assistantMsg?.role !== 'assistant' || !Array.isArray(assistantMsg.content)) return null;
@@ -1977,12 +2140,13 @@ function canResume(entry, fingerprint, messages) {
 
 // A parked idle thread already holds the previous turn's answer, so only messages added
 // after that point may be new input; anything else means the thread cannot be continued.
-function canContinue(entry, fingerprint, messages) {
+function canContinue(entry, fingerprint, messages, snapshots, reuse) {
   if (!entry || entry.mail.isClosed() || entry.mail.hasFailure()) return null;
   if (!fingerprintMatches(entry.fingerprint, fingerprint)) return null;
   const baseCount = entry.fingerprint.baseMessageCount;
   if (messages.length <= baseCount) return null;
-  const prefixDigest = digestMessages(messages, baseCount);
+  const known = entry.fingerprint.digestCount === baseCount ? entry.fingerprint.prefixDigest : null;
+  const prefixDigest = digestMessages(messages, baseCount, { remember: snapshots, reuse, known });
   if (!prefixDigest || entry.fingerprint.prefixDigest !== prefixDigest) return null;
   let skip = baseCount;
   while (messages[skip]?.role === 'assistant') skip++;
@@ -2150,19 +2314,28 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
     return closing;
   }
 
+  function clearParkedSnapshots(entry) {
+    clearTimeout(entry.snapshotTimer);
+    entry.snapshotTimer = undefined;
+    entry.fingerprint.parkedSnapshots = undefined;
+  }
+
   async function closeEntry(entry) {
     if (!entry) return;
     clearTimeout(entry.timer);
+    clearParkedSnapshots(entry);
     entry.mail?.setClosedCallback(undefined);
     entry.mail?.dispose();
     await entry.client?.close().catch(() => {});
   }
 
-  function takeParked(sessionId) {
+  function takeParked(sessionId, carry) {
     const entry = parked.get(sessionId);
     if (!entry) return undefined;
     parked.delete(sessionId);
     clearTimeout(entry.timer);
+    if (carry && performance.now() < entry.snapshotDeadline) carry.reuse = entry.fingerprint.parkedSnapshots;
+    clearParkedSnapshots(entry);
     entry.mail.setClosedCallback(undefined);
     return entry;
   }
@@ -2191,6 +2364,11 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       entry.mail.dispose();
       void entry.client.close().catch(() => {});
     });
+    if (entry.fingerprint.parkedSnapshots) {
+      entry.snapshotDeadline = performance.now() + SNAPSHOT_TTL_MS;
+      entry.snapshotTimer = setTimeout(() => clearParkedSnapshots(entry), SNAPSHOT_TTL_MS);
+      entry.snapshotTimer.unref?.();
+    }
     parked.set(sessionId, entry);
     if (toClose.length) await Promise.allSettled(toClose.map(closeEntry));
     return true;
@@ -2397,8 +2575,8 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       const auxiliaryPurpose = text(options.purpose) ? options.purpose : null;
       const warmPath = typeof open.cacheKey === 'function';
       let fingerprint = null;
+      const snapshots = snapshotSlots();
       if (hasTools || sessionId) {
-        let cachedPrefixDigest;
         fingerprint = {
           cacheKey: currentKey(),
           model,
@@ -2411,7 +2589,6 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           useBiliRelay,
           biliOrigin,
           toolsDigest: useMcpBridge ? null : digestJson(dynamicTools),
-          get prefixDigest() { return cachedPrefixDigest ??= digestMessages(options.messages); },
           baseMessageCount: options.messages.length,
         };
       }
@@ -2452,6 +2629,16 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         : null;
       let leaseReleased = false;
       const steered = [];
+      const storedFingerprint = kind => {
+        const messages = steered.length ? [...options.messages, ...steered] : options.messages;
+        // Idle parking includes the final length; unsteered tool parking keeps its initial base count.
+        const slots = snapshotSlots();
+        const capture = { count: 0 };
+        const prefixDigest = digestMessages(messages, undefined, { reuse: snapshots, remember: slots, rememberLimit: SNAPSHOT_SLOTS, capture });
+        const baseMessageCount = steered.length || kind === 'idle' ? messages.length : fingerprint.baseMessageCount;
+        snapshots.length = 0;
+        return { ...fingerprint, prefixDigest, baseMessageCount, digestCount: capture.count, parkedSnapshots: prefixDigest ? ownPrefixSnapshots(slots) : undefined };
+      };
       const releaseStepLease = async toolsPending => {
         if (!stepLease || leaseReleased) return;
         leaseReleased = true;
@@ -2618,10 +2805,12 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         signal.throwIfAborted();
 
         if (sessionId && !auxiliaryPurpose && parked.has(sessionId)) {
-          const candidate = takeParked(sessionId);
+          const carry = { reuse: undefined };
+          const candidate = takeParked(sessionId, carry);
           const candidateRelayActive = Boolean(useBiliRelay && candidate.client?.routeToken && candidate.client.relayUpstream === true);
           if (candidate.kind === 'idle') {
-            const delta = canContinue(candidate, fingerprint, options.messages);
+            const delta = canContinue(candidate, fingerprint, options.messages, snapshots, carry.reuse);
+            carry.reuse = undefined;
             if (delta) {
               // The thread already holds the earlier turns; send only what was added since.
               let serialized, turn, candidateClosed = false;
@@ -2711,7 +2900,8 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               await closeEntry(candidate);
             }
           } else {
-            const resumed = canResume(candidate, fingerprint, options.messages);
+            const resumed = canResume(candidate, fingerprint, options.messages, snapshots, carry.reuse);
+            carry.reuse = undefined;
             if (resumed) {
               client = candidate.client;
               mail = candidate.mail;
@@ -2789,6 +2979,8 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         }
 
         if (!entry) {
+          // The candidate was discarded; nothing from the match attempt is needed.
+          snapshots.length = 0;
           // Structured replay (thread/inject_items) replaces the JSON transcript that used to be
           // pushed into developerInstructions. A single-message turn keeps the legacy serialization
           // verbatim, and older app-servers without thread/inject_items fall back to it below.
@@ -3133,11 +3325,6 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         }
         await releaseStepLease(outcome?.kind === 'tool-calls');
         signal.throwIfAborted();
-        let steeredFingerprint = null;
-        if (steered.length > 0 && fingerprint) {
-          const messages = [...options.messages, ...steered];
-          steeredFingerprint = { ...fingerprint, prefixDigest: digestMessages(messages), baseMessageCount: messages.length };
-        }
 
         if (outcome?.kind === 'stop' && sessionId && !auxiliaryPurpose && !signal.aborted && !disposed && !mail?.isClosed() && !mail?.hasFailure()) {
           // Keep the thread alive (and its client) so the next turn only sends the delta.
@@ -3155,7 +3342,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             priorBlocks: new Map(),
             receiptIds: new Set(),
             threadId,
-            fingerprint: steeredFingerprint ?? { ...fingerprint, prefixDigest: fingerprint.prefixDigest, baseMessageCount: options.messages.length },
+            fingerprint: storedFingerprint('idle'),
           });
           yield { type: 'finish', reason: { kind: 'stop' } };
           return;
@@ -3178,7 +3365,6 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             if (onWarmAbort) { signal.removeEventListener('abort', onWarmAbort); onWarmAbort = null; }
             warmClient = null;
             warmClientClosed = false;
-            const storedFingerprint = steeredFingerprint ?? { ...fingerprint, prefixDigest: fingerprint.prefixDigest };
             // Only after the entry is parked may the finally block skip closing this client.
             shouldKeepAlive = await parkSession(sessionId, {
               kind: 'tool-calls',
@@ -3190,7 +3376,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               turnId: mail.currentTurnId?.(),
               pendingCalls: outcome.pendingCalls,
               usagePending: outcome.usagePending,
-              fingerprint: storedFingerprint,
+              fingerprint: storedFingerprint('tool-calls'),
             });
           }
           yield { type: 'finish', reason: { kind: 'tool-calls' } };
@@ -3205,6 +3391,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         }
         throw error;
       } finally {
+        snapshots.length = 0;
         clearIdle();
         if (bridge && client?.routeToken) bridge.unbindStep(client.routeToken);
         await releaseStepLease(false).catch(() => {});

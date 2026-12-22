@@ -32,6 +32,9 @@ test('npm installation documentation and the exact shipped allowlist match the p
   assert.ok(notes.includes(`npm install ${pkg.name}@${pkg.version}`));
   assert.ok(readme.includes(`https://www.npmjs.com/package/${pkg.name}`));
   assert.ok(readme.includes(notesPath));
+  const assetUrl = `https://github.com/AndrewGPU/${pkg.name}/releases/download/v${pkg.version}/${pkg.name}-${pkg.version}.tgz`;
+  assert.ok((await read('docs/market-entry.yml.example')).includes(`tarball: ${assetUrl}\n`));
+  assert.ok(notes.includes(assetUrl));
   assert.ok(readme.includes('不会自动向正在运行的 DSH 登记插件'));
   assert.ok(readme.includes('64 位 SHA-256'));
   assert.deepEqual(pkg.files, [
@@ -44,6 +47,6 @@ test('npm installation documentation and the exact shipped allowlist match the p
     'docs/release-notes-0.2.15.md',
     'docs/release-notes-0.2.16.md',
     'docs/release-notes-0.2.17.md',
-    'docs/release-notes-0.2.18.md', notesPath,
+    'docs/release-notes-0.2.18.md', 'docs/release-notes-0.2.19.md', notesPath,
   ]);
 });

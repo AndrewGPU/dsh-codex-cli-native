@@ -424,23 +424,32 @@ function capUnitText(unit, ceilingTokens) {
   }
 }
 
+// The current rates give conservative bounds: at least 1/4 token per UTF-16 unit,
+// and at most 2 tokens per unit even after rounding a string's estimate up.
+function textOverTokens(text, ceilingTokens) {
+  if (typeof text !== 'string') return false;
+  const chars = text.length;
+  return chars > 4 * ceilingTokens
+    || (chars * 2 > ceilingTokens && estimateTokens(text) > ceilingTokens);
+}
+
 function trimOversizedUnit(unit, ceilingTokens) {
   let changed = false;
   for (const item of unit.items) {
     if (item.type === 'function_call') {
-      if (estimateTokens(item.arguments) > ceilingTokens) {
+      if (textOverTokens(item.arguments, ceilingTokens)) {
         downgradeCall(unit, ceilingTokens);
         capUnitText(unit, ceilingTokens);
         return true;
       }
     } else if (item.type === 'function_call_output') {
-      if (estimateTokens(item.output) > ceilingTokens) {
+      if (textOverTokens(item.output, ceilingTokens)) {
         item.output = elideText(item.output, Math.floor(ceilingTokens * CHARS_PER_TOKEN));
         changed = true;
       }
     } else if (item.type === 'message') {
       for (const part of item.content ?? []) {
-        if (typeof part.text === 'string' && estimateTokens(part.text) > ceilingTokens) {
+        if (textOverTokens(part.text, ceilingTokens)) {
           part.text = elideText(part.text, Math.floor(ceilingTokens * CHARS_PER_TOKEN));
           changed = true;
         }
@@ -557,7 +566,9 @@ export function buildHistoryReplay(messages, {
   const ceiling = Math.max(400, Math.floor(budget * ITEM_CEILING_FRACTION));
   let anyElided = false;
   for (const unit of units) {
-    if (unitTokens(unit) > ceiling) anyElided = trimOversizedUnit(unit, ceiling) || anyElided;
+    // Every text estimate is non-negative, so an oversized text already implies an oversized unit.
+    // A unit over the ceiling only in aggregate never triggered elision either.
+    anyElided = trimOversizedUnit(unit, ceiling) || anyElided;
   }
   let cut = units.length;
   let keptTokens = 0;

@@ -3955,6 +3955,53 @@ test('prefix digest change falls back to a fresh persistent thread', async () =>
   await adapter.dispose();
 });
 
+test('parked prefixes reuse rebuilt tool history but reject in-place result or error changes', async () => {
+  const mocks = [];
+  const adapter = createAdapter(FakeLlmAdapter, {
+    async open() {
+      const mock = answeringMockClient({ uniqueTurnIds: true });
+      mocks.push(mock);
+      return mock.client;
+    },
+  });
+  try {
+    for (const [variant, expected] of [['equal rebuilt', null], ['result', 'corrected'], ['error flag', '[Tool error]\noriginal']]) {
+      const sessionId = `sess_tool_prefix_${variant}`;
+      const tool = { role: 'tool', toolCallId: 'tc1', isError: false, content: [{ type: 'text', text: 'original' }] };
+      const messages = [
+        { role: 'assistant', content: [{ type: 'tool-call', id: 'tc1', name: 'lookup', arguments: '{}' }] },
+        tool,
+        { role: 'user', content: [{ type: 'text', text: 'first' }] },
+      ];
+      const run = async history => {
+        const chunks = await collect(adapter.stream(baseOptions({ sessionId, messages: history })));
+        assert.equal(chunks.at(-1).reason.kind, 'stop', variant);
+      };
+      await run(messages);
+      const parked = mocks.at(-1);
+      const openCount = mocks.length;
+      if (variant === 'result') tool.content[0].text = 'corrected';
+      if (variant === 'error flag') tool.isError = true;
+      const prefix = variant === 'equal rebuilt' ? structuredClone(messages) : messages;
+      await run([...prefix, { role: 'user', content: [{ type: 'text', text: 'next' }] }]);
+      assert.equal(mocks.length, openCount + (expected === null ? 0 : 1), variant);
+      assert.equal(parked.closeCalls, expected === null ? 0 : 1, variant);
+      const current = mocks.at(-1);
+      const starts = current.requests.filter(r => r.method === 'turn/start');
+      assert.equal(starts.length, expected === null ? 2 : 1, variant);
+      assert.deepEqual(starts.at(-1).params.input, [{ type: 'text', text: 'next', text_elements: [] }], variant);
+      if (expected !== null) {
+        const replay = current.requests.find(r => r.method === 'thread/inject_items');
+        assert.deepEqual(replay?.params.items.find(item => item.type === 'function_call_output'), {
+          type: 'function_call_output', call_id: 'tc1', output: expected,
+        }, variant);
+      }
+    }
+  } finally {
+    await adapter.dispose();
+  }
+});
+
 test('stateless calls stay ephemeral and warm', async () => {
   let openCount = 0;
   const mock = mockClient({
@@ -6286,15 +6333,18 @@ test('the billion-context relay path replays full history instead of lossy local
 });
 
 
-function answeringMockClient() {
+function answeringMockClient({ uniqueTurnIds = false } = {}) {
+  let turns = 0;
   const mock = mockClient({
     async onRequest(method) {
       if (method === 'turn/start') {
+        const n = uniqueTurnIds ? ++turns : 1;
+        const id = `turn_${n}`;
         queueMicrotask(() => {
-          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
-          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: id, itemId: `m${n}`, delta: 'ok' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id, status: 'completed', items: [] } } });
         });
-        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        return { turn: { id, status: 'inProgress', items: [] } };
       }
     },
   });
@@ -7298,4 +7348,81 @@ test('a failed parallel prepare aborts the in-flight client open signal', async 
     rejectImage();
     await adapter.dispose();
   }
+});
+
+test('parked frozen shells recheck mutable attachments and tool arguments', async () => {
+  const mocks = [];
+  const adapter = createAdapter(FakeLlmAdapter, { async open() {
+    const mock = answeringMockClient({ uniqueTurnIds: true });
+    mocks.push(mock);
+    return mock.client;
+  } });
+  const frozen = (role, block, extra) => Object.freeze({ role, ...extra,
+    content: Object.freeze([Object.freeze(block)]) });
+  const user = text => frozen('user', { type: 'text', text });
+  const attachment = { name: 'before.txt', bytes: 10 };
+  const args = { path: 'old.json' };
+  const call = frozen('assistant', { type: 'tool-call', id: 'tc1', name: 'lookup',
+    get arguments() { return JSON.stringify(args); } });
+  const result = frozen('tool', { type: 'text', text: 'found' }, { toolCallId: 'tc1', isError: false });
+  try {
+    for (const [sessionId, prefix, change, expected] of [
+      ['static', [user('unchanged')], () => {}, null],
+      ['attachment', [frozen('user', { type: 'file', attachment })], () => { attachment.name = 'after.txt'; }, 'after.txt'],
+      ['arguments', [call, result], () => { args.path = 'updated.json'; }, 'updated.json'],
+    ]) {
+      const run = async messages => {
+        const chunks = await collect(adapter.stream(baseOptions({ sessionId, messages })));
+        assert.equal(chunks.at(-1).reason.kind, 'stop', sessionId);
+      };
+      const first = [...prefix, user('first')];
+      await run(first);
+      const parked = mocks.at(-1), before = mocks.length;
+      change();
+      await run([...first, user('next')]);
+      assert.equal(mocks.length - before, expected === null ? 0 : 1, sessionId);
+      assert.equal(parked.closeCalls, expected === null ? 0 : 1, sessionId);
+      if (expected !== null) {
+        const replay = mocks.at(-1).requests.find(r => r.method === 'thread/inject_items');
+        assert.ok(JSON.stringify(replay?.params ?? {}).includes(expected), sessionId);
+      }
+    }
+  } finally { await adapter.dispose(); }
+});
+
+test('parking does not cache a value read before its getter freezes the block', async () => {
+  const mocks = [];
+  let armed = false, changed = 0;
+  const block = { type: 'text', get text() {
+    if (armed) {
+      changed++;
+      Object.defineProperty(this, 'text', { value: 'corrected', enumerable: true, configurable: true });
+      Object.freeze(this);
+    }
+    return 'original';
+  } };
+  const historical = Object.freeze({ role: 'user', content: Object.freeze([block]) });
+  const user = text => ({ role: 'user', content: [{ type: 'text', text }] });
+  const adapter = createAdapter(FakeLlmAdapter, { async open() {
+    const mock = answeringMockClient({ uniqueTurnIds: true });
+    const request = mock.client.request.bind(mock.client);
+    mock.client.request = (method, ...args) => {
+      if (mocks.length === 1 && method === 'turn/start') armed = true;
+      return request(method, ...args);
+    };
+    mocks.push(mock);
+    return mock.client;
+  } });
+  const messages = [historical, user('first')];
+  const run = async messages => assert.equal((await collect(adapter.stream(baseOptions({ sessionId: 'freeze_during_digest', messages })))).at(-1).reason.kind, 'stop');
+  try {
+    await run(messages);
+    assert.equal(changed, 1);
+    assert.equal(block.text, 'corrected');
+    assert.ok(JSON.stringify(mocks[0].requests.find(r => r.method === 'thread/inject_items')?.params ?? {}).includes('original'));
+    await run([...messages, user('next')]);
+    assert.equal(mocks.length, 2);
+    assert.equal(mocks[0].closeCalls, 1);
+    assert.ok(JSON.stringify(mocks[1].requests.find(r => r.method === 'thread/inject_items')?.params ?? {}).includes('corrected'));
+  } finally { await adapter.dispose(); }
 });

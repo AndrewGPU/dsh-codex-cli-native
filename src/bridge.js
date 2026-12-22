@@ -763,6 +763,8 @@ function copyForwardHeaders(incomingHeaders, extraHeaders = {}) {
     if (v === undefined) continue;
     const lower = k.toLowerCase();
     if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+    // Only the relay may supply Bili attribution, and only for the Bili hop.
+    if (lower === 'x-bili-plugin' || lower.startsWith('x-bili-plugin-')) continue;
     out[lower] = Array.isArray(v) ? v.join(', ') : String(v);
   }
   for (const [k, v] of Object.entries(extraHeaders)) {
@@ -860,7 +862,7 @@ function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
   return new Promise((resolve, reject) => {
     const url = new URL(targetUrl);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      reject(new Error('Unsupported upstream protocol'));
+      reject(Object.assign(new Error('Unsupported upstream protocol'), { code: 'RELAY_UNSUPPORTED_PROTOCOL' }));
       return;
     }
     const isHttps = url.protocol === 'https:';
@@ -1519,11 +1521,12 @@ export function createBridge({
             refreshRouteTools(route, { pushIfChanged: true });
           }
         } catch (err) {
-          if (abortController.signal.aborted || !BILI_UNREACHABLE_CODES.has(err?.code)) throw err;
+          const code = err?.code;
+          if (abortController.signal.aborted || !BILI_UNREACHABLE_CODES.has(code)) throw err;
           // bili-proxy unreachable (restarting or stopped): degrade cleanly to direct upstream.
           invalidateBiliCache();
           stats.biliFallbacks++;
-          log?.(`bili-relay fallback to direct upstream: ${err?.message || err}`);
+          log?.(`bili-relay fallback to direct upstream: ${code}`);
           // Restore the DSH ACP tools as soon as the proxy is known unreachable, and announce the
           // surface change once per real transition. The proxy header stays on every later Bili
           // attempt (buildBiliExtraHeaders), so the next request doubles as the recovery probe.
@@ -1573,7 +1576,11 @@ export function createBridge({
       });
     } catch (err) {
       if (!res.headersSent && !res.writableEnded) {
-        writeJson(res, 502, { error: `Relay request failed: ${err?.message || String(err)}` });
+        const code = err?.code;
+        // Keep known failure classes useful without returning raw URL/socket error details.
+        const reason = code === 'RELAY_UNSUPPORTED_PROTOCOL' ? 'Unsupported upstream protocol'
+          : BILI_UNREACHABLE_CODES.has(code) ? code : '';
+        writeJson(res, 502, { error: reason ? `Relay request failed: ${reason}` : 'Relay request failed' });
       } else if (!res.writableEnded) {
         res.end();
       }
@@ -1621,8 +1628,8 @@ export function createBridge({
               return;
             }
             writeJson(res, 404, { error: 'not found' });
-          })().catch(err => {
-            log?.(`bridge error: ${err?.message || err}`);
+          })().catch(() => {
+            log?.('bridge error: request handler failed');
             if (!res.headersSent && !res.writableEnded) writeJson(res, 500, { error: 'internal bridge error' });
             else if (!res.writableEnded) res.end();
           });

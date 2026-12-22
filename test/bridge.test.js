@@ -9,6 +9,16 @@ import test from 'node:test';
 import { createBridge, readBiliOriginSync } from '../src/bridge.js';
 
 const MAX_MCP_BODY_BYTES_EXPECTED = 8 * 1024 * 1024;
+const STALE_BILI_RELAY_HEADERS = {
+  'X-Bili-Plugin': 'stale-client',
+  'X-Bili-Plugin-Conversation': 'stale-session',
+  'X-Bili-Plugin-Max-Output': '200',
+  'X-Bili-Plugin-Future': 'stale-future',
+};
+
+function biliRelayHeaders(headers) {
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => /^x-bili-plugin(?:-|$)/.test(name)));
+}
 
 function httpSend(url, { method = 'POST', body = '', headers = {} } = {}) {
   return new Promise((resolve, reject) => {
@@ -258,9 +268,11 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back
     tools: cachedToolDefs,
     tool_choice: { type: 'function', name: 'mcp__host_tools__compress' },
   };
+  const logs = [];
   const bridge = createBridge({
     discoverBiliOrigin: () => biliOrigin,
     getTools: () => ({ schemas: () => acpSchemas }),
+    log: message => logs.push(message),
   });
   let sseReq = null;
   try {
@@ -292,7 +304,14 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back
     // A discovered proxy claims the compression surface before any relay proves it is live.
     assert.deepEqual(await listedNames(), ['read']);
 
-    const resp = await httpPostJson(`${route.relayBaseUrl}/responses`, { model: 'gpt-6-astra', input: [] }, { Authorization: 'Bearer sk-test' });
+    const relayHeaders = {
+      ...STALE_BILI_RELAY_HEADERS,
+      Authorization: 'Bearer sk-test',
+      Cookie: 'test_cookie=synthetic',
+      'X-Request-Id': 'upstream-test',
+      'X-Bili-Pluginish': 'not-reserved',
+    };
+    const resp = await httpPostJson(`${route.relayBaseUrl}/responses`, { model: 'gpt-6-astra', input: [] }, relayHeaders);
     assert.equal(resp.status, 200);
     assert.equal(resp.headers['x-dsh-codex-bili-routed'], '1');
     assert.match(resp.raw, /response\.output_text\.delta/);
@@ -303,6 +322,9 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back
     assert.equal(receivedByBili[0].headers['x-bili-plugin-model'], 'gpt-6-astra');
     assert.equal(receivedByBili[0].headers['x-bili-plugin-context-window'], '272000');
     assert.equal(receivedByBili[0].headers.authorization, 'Bearer sk-test');
+    assert.equal(receivedByBili[0].headers.cookie, 'test_cookie=synthetic');
+    assert.equal(receivedByBili[0].headers['x-request-id'], 'upstream-test');
+    assert.equal(receivedByBili[0].headers['x-bili-pluginish'], 'not-reserved');
 
     // Open the SSE control channel first so the restored surface can be observed as a push.
     sseReq = http.get(route.mcpUrl);
@@ -324,12 +346,19 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back
     // Shut down mock bili-proxy: relay degrades cleanly to direct upstream instead of failing, and
     // the fallback keeps Codex's cached tools (including the forced tool_choice) byte-for-byte.
     await closeBili();
-    const fallback = await httpPostJson(`${route.relayBaseUrl}/responses`, recoveryTurn, { Authorization: 'Bearer sk-test' });
+    const fallback = await httpPostJson(`${route.relayBaseUrl}/responses`, recoveryTurn, relayHeaders);
     assert.equal(fallback.status, 200);
     assert.deepEqual(fallback.json, { direct: true });
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /^bili-relay fallback to direct upstream: (?:ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ENOENT)$/);
     assert.equal(directReceived.length, 1);
     assert.equal(directReceived[0].url, '/v1/responses');
     assert.deepEqual(JSON.parse(directReceived[0].body), recoveryTurn);
+    assert.deepEqual(biliRelayHeaders(directReceived[0].headers), {});
+    assert.equal(directReceived[0].headers.authorization, 'Bearer sk-test');
+    assert.equal(directReceived[0].headers.cookie, 'test_cookie=synthetic');
+    assert.equal(directReceived[0].headers['x-request-id'], 'upstream-test');
+    assert.equal(directReceived[0].headers['x-bili-pluginish'], 'not-reserved');
     assert.equal(bridge.status().stats.biliFallbacks, 1);
     // A truly unreachable proxy immediately returns the ACP tools and announces the change once.
     await waitForSseEvents(1);
@@ -352,13 +381,18 @@ test('bridge bili-relay injects DSH attribution headers, streams SSE, falls back
     // that same request can still see the pre-recovery surface until the push arrives. No extra
     // probe or retry is introduced for this window.
     await restartBili();
-    const recovered = await httpPostJson(`${route.relayBaseUrl}/responses`, recoveryTurn, { Authorization: 'Bearer sk-test' });
+    const recovered = await httpPostJson(`${route.relayBaseUrl}/responses`, recoveryTurn, relayHeaders);
     assert.equal(recovered.status, 200);
     assert.equal(recovered.headers['x-dsh-codex-bili-routed'], '1');
     assert.equal(receivedByBili.length, 2);
-    assert.equal(receivedByBili[1].headers['x-bili-plugin'], 'Codex Desktop');
-    assert.equal(receivedByBili[1].headers['x-bili-plugin-conversation'], 'dsh-sess-99');
-    assert.equal(receivedByBili[1].headers['x-bili-plugin-compression'], 'proxy');
+    assert.deepEqual(biliRelayHeaders(receivedByBili[1].headers), {
+      'x-bili-plugin': 'Codex Desktop',
+      'x-bili-plugin-conversation': 'dsh-sess-99',
+      'x-bili-plugin-purpose': 'conversation',
+      'x-bili-plugin-compression': 'proxy',
+      'x-bili-plugin-model': 'gpt-6-astra',
+      'x-bili-plugin-context-window': '272000',
+    });
     // The recovery packet must not forward the stale DSH wire definitions to Bili: only the
     // unowned bridge tool and the foreign same-stem tool survive, and the forced tool_choice is
     // dropped because the definition it named no longer exists. Everything else stays identical.
@@ -1326,10 +1360,8 @@ test('bridge bili routes always request the proxy compression lane and hide the 
       (await listedToolNames(noSessionRoute)).sort(),
       ['acp_cache', 'acp_status', 'compress', 'decompress', 'read', 'search_context'],
     );
-    await httpPostJson(`${noSessionRoute.relayBaseUrl}/responses`, { input: [] });
-    const noSessionHeaders = received.at(-1);
-    assert.equal(noSessionHeaders['x-bili-plugin'], undefined);
-    assert.equal(noSessionHeaders['x-bili-plugin-compression'], undefined);
+    await httpPostJson(`${noSessionRoute.relayBaseUrl}/responses`, { input: [] }, STALE_BILI_RELAY_HEADERS);
+    assert.deepEqual(biliRelayHeaders(received.at(-1)), {});
 
     // MCP-only routes have no physical relay, so a discovered proxy must not claim the compression
     // surface; the relay rejects the request before any Bili attempt is made.
@@ -2331,7 +2363,12 @@ test('relay rejects non-HTTP(S) upstream protocols and strips hop-by-hop respons
     bridge.bindRoute(bad.token, {});
     const rejected = await httpPostJson(`${bad.relayBaseUrl}/responses`, { model: 'm', input: [] });
     assert.equal(rejected.status, 502);
-    assert.match(rejected.json.error, /Unsupported upstream protocol/);
+    assert.deepEqual(rejected.json, { error: 'Relay request failed: Unsupported upstream protocol' });
+
+    const malformed = await bridge.createRoute({ upstreamBaseUrl: 'http://[synthetic-canary/v1', useBili: false });
+    const invalid = await httpPostJson(`${malformed.relayBaseUrl}/responses`, { model: 'm', input: [] });
+    assert.equal(invalid.status, 502);
+    assert.deepEqual(invalid.json, { error: 'Relay request failed' });
   } finally {
     await bridge.close();
     upstream.closeAllConnections?.();

@@ -239,6 +239,19 @@ test('replay bindings identify each output by its own source message, not by cal
   assert.equal(bound.output, 'first');
 });
 
+test('mixed tool arguments at the item ceiling stay paired, but one token over degrades', () => {
+  const build = suffix => buildHistoryReplay([
+    assistantCalls(call('c1', 'read', JSON.stringify({ x: '中'.repeat(378) + suffix }))),
+    toolResult('c1', 'ok'),
+  ], { budgetTokens: 1_000 }); // Per-item ceiling: 400 tokens, even though the pair costs more.
+  const exact = build('ab');
+  assert.equal(exact.anyElided, false);
+  assert.deepEqual(exact.items.map(item => item.type), ['function_call', 'function_call_output']);
+  const oversized = build('abc');
+  assert.equal(oversized.anyElided, true);
+  assert.deepEqual(oversized.items.map(item => item.type), ['message']);
+});
+
 test('a degraded call keeps the failed result marker in its bounded head', () => {
   // Arguments far over the ceiling force the pair out of the native channel; the result text is
   // appended after them, so shared elision used to drop the [Tool error] prefix entirely.
