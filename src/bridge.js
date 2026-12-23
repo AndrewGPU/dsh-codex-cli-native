@@ -842,10 +842,13 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
       if (!hasExtraText && typeof ctxBlock === 'object') {
         if (typeof ctxBlock.text === 'string' && ctxBlock.text.trim()) extraText = ctxBlock.text;
         else if (typeof ctxBlock.output === 'string' && ctxBlock.output.trim()) extraText = ctxBlock.output;
-        else if (structured != null) {
-          extraText = structuredMedia
-            ? omittedBinaryPlaceholder(structured)
-            : extractResultText({ structuredContent: structured });
+        else if (structuredMedia) {
+          const resourceText = structured.type === 'resource' ? structured.resource?.text : null;
+          extraText = typeof resourceText === 'string' && resourceText.trim() && !/^\s*data:/i.test(resourceText)
+            ? resourceText
+            : omittedBinaryPlaceholder(structured);
+        } else if (structured != null) {
+          extraText = extractResultText({ structuredContent: structured });
         }
         hasExtraText = typeof extraText === 'string' && extraText.trim().length > 0;
       }

@@ -62,16 +62,17 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
     if (detail) closedError.stderrTail = detail;
   }
 
-  function stop(message, code) {
+  function stop(message, code, { includeStderr = true } = {}) {
     if (stopped) return;
     stopped = true;
     toolCallHandler = null;
     buffer = '';
     bufferBytes = 0;
-    const detail = stderrTail.read();
     const error = codedError(message, code ?? 'TRANSPORT');
-    if (detail) error.stderrTail = detail;
-    closedError = error;
+    if (includeStderr) {
+      closedError = error;
+      refreshStderrTail();
+    }
     for (const entry of pending.values()) {
       clearTimeout(entry.timer);
       entry.reject(error);
@@ -84,7 +85,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
     try { child.terminate(); } catch { /* provider already stopped */ }
     // Detach only the handlers this transport registered: the streams belong to the
     // provider, and stderr listeners must survive so late output still refreshes the
-    // closed error.
+    // closed error when stderr diagnostics are attached.
     child.stdout?.removeListener('error', onStdoutError);
     child.stdout?.removeListener('data', onData);
     child.stdout?.removeListener('end', onStdoutEnd);
@@ -92,7 +93,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
     child.stderr?.removeListener('error', onStderrError);
     resolveClosed(error);
   }
-  function onAbort() { stop('Codex transport cancelled', 'TRANSPORT'); }
+  function onAbort() { stop('Codex transport cancelled', 'TRANSPORT', { includeStderr: false }); }
   function write(message) {
     if (stopped) throw codedError('Codex transport is closed', 'STREAM_CLOSED');
     let data;

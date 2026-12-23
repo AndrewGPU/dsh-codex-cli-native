@@ -75,8 +75,18 @@ test('malformed output and timeout safely close pending requests', async () => {
 test('abort, stream failure and spawn failure are sanitized', async () => {
   const controller = new AbortController(); const f = fixture(init);
   const client = await connectCodex({ subprocess: f.subprocess, argv: ['x'], cwd: '/', codexVersion: CODEX_VERSION, signal: controller.signal });
+  f.stderr.write('stale 401 AUTH failure\n');
+  await new Promise(resolve => setImmediate(resolve));
   const pending = client.request('pending'); controller.abort();
-  await assert.rejects(pending, /cancelled/); assert.match((await client.closed).message, /cancelled/);
+  const abortError = await client.closed;
+  await assert.rejects(pending, err => err === abortError);
+  assert.equal(abortError.message, 'Codex transport cancelled');
+  assert.deepEqual([abortError.code, abortError.failure.code], ['TRANSPORT', 'TRANSPORT']);
+  assert.equal(abortError.stderrTail, undefined);
+  f.stderr.write('late 401 AUTH failure after abort\n');
+  f.stderr.end();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(abortError.stderrTail, undefined);
   const g = fixture(init); const c = await connect(g);
   g.handle.stdin.emit('error', new Error('secret')); assert.doesNotMatch((await c.closed).message, /secret/);
   await assert.rejects(connect({ subprocess: { spawn() { throw new Error('secret'); } } }), /failed to start/);
@@ -475,10 +485,12 @@ test('stderr masks precise credential fields while keeping ordinary authenticati
 test('child exit closes with STREAM_CLOSED and a bounded sanitized stderr tail', async () => {
   const f = fixture(init); const client = await connect(f);
   const pending = client.request('wait');
+  f.stderr.write('401 AUTH failure; Authorization: Bearer fixture-secret\n');
   f.handle.terminate();
   await assert.rejects(pending, /Codex subprocess exited/);
   const closedError = await client.closed;
   assert.deepEqual([closedError.code, closedError.failure.code], ['STREAM_CLOSED', 'STREAM_CLOSED']);
+  assert.equal(closedError.stderrTail, '401 AUTH failure; Authorization: Bearer [redacted]');
 
   const g = fixture(init); const noisy = await connect(g);
   g.stderr.write('\u001b[31mboom\u001b[0m\n' + 'x'.repeat(2000) + '\u0007\n');
