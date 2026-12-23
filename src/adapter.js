@@ -790,10 +790,34 @@ async function prepareTrailingToolImages(messages, fromIndex, { attachments, ima
   return prepared;
 }
 
+// DSH appends these source-tagged, user-role reminders after the user's request. SDK
+// callers may lack source; only then accept a complete single-text reminder wrapper.
+const REMINDER_SOURCES = new Set(['agent-instructions', 'runtime-context', 'skill-catalog', 'time-context']);
+function isStandaloneSystemReminder(message) {
+  if (message?.role !== 'user' || !Array.isArray(message.content)
+    || message.content.length !== 1 || message.content[0]?.type !== 'text'
+    || typeof message.content[0].text !== 'string') return false;
+  return message.source != null
+    ? REMINDER_SOURCES.has(message.source.kind)
+    : /^<system-reminder>[\s\S]*<\/system-reminder>$/.test(message.content[0].text.trim());
+}
+
+function hasNonOffloadedImage(message) {
+  return message?.role === 'user' && message.content?.some(block => block?.type === 'image' && block.offloaded !== true);
+}
+
+function currentUserTailStart(messages, lastUserIndex) {
+  if (lastUserIndex < 0 || !isStandaloneSystemReminder(messages[lastUserIndex])) return lastUserIndex;
+  let start = lastUserIndex;
+  while (start > 0 && isStandaloneSystemReminder(messages[start])) start--;
+  return hasNonOffloadedImage(messages[start]) ? start : lastUserIndex;
+}
+
 /**
- * Pre-validate only the tail the fresh-thread path sends: the current user message (through the
- * legacy serializer, which owns the image/transport limits) when the conversation ends in a user
- * turn, otherwise the trailing tool-result images. Historical turns are never serialized here.
+ * Pre-validate only the tail the fresh-thread path sends: an image-bearing current user request
+ * and adjacent standalone reminders (through the legacy serializer, which owns image/transport
+ * limits) when the conversation ends in a user turn, otherwise the trailing tool-result images.
+ * Historical turns are never serialized here.
  */
 async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, useMcpTools, signal }) {
   let lastUserIndex = -1;
@@ -802,12 +826,14 @@ async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, 
   }
   const lastMessage = messages[messages.length - 1];
   if (lastMessage?.role === 'user') {
-    const tail = await serialize({ messages: [lastMessage], system: '' }, {
+    const tailMessages = messages.slice(currentUserTailStart(messages, messages.length - 1));
+    const tail = await serialize({ messages: tailMessages, system: '' }, {
       attachments,
       imageDetail,
       hasTools,
       useMcpTools,
       plainSingleUser: true,
+      plainMultiUser: tailMessages.length > 1,
       signal,
     });
     if (tail.overflowed) {
@@ -822,13 +848,13 @@ async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, 
   const continuesLastTurn = messages.slice(lastUserIndex + 1).some(message =>
     message?.role === 'tool'
     || (message?.role === 'assistant' && Array.isArray(message.content) && message.content.some(block => block?.type === 'tool-call')));
-  const fromIndex = continuesLastTurn ? lastUserIndex : lastUserIndex + 1;
+  const fromIndex = continuesLastTurn ? currentUserTailStart(messages, lastUserIndex) : lastUserIndex + 1;
   return { tail: null, trailingImages: await prepareTrailingToolImages(messages, fromIndex, { attachments, imageDetail, signal }) };
 }
 
 /**
- * Fresh-thread plan: replay the conversation prefix as Responses items and send only the current
- * user message through turn/start, so the request is neither dropped nor duplicated.
+ * Fresh-thread plan: replay the conversation prefix as Responses items and send the current user
+ * request through turn/start. Include adjacent standalone reminders only for a non-offloaded image.
  */
 async function planFreshReplay({
   messages,
@@ -876,12 +902,15 @@ async function planFreshReplay({
       tail: null,
     };
   }
-  const tailSerialized = tail ?? await serialize({ messages: [lastMessage], system: '' }, {
+  const tailStart = currentUserTailStart(rest, rest.length - 1);
+  const tailMessages = rest.slice(tailStart);
+  const tailSerialized = tail ?? await serialize({ messages: tailMessages, system: '' }, {
     attachments,
     imageDetail,
     hasTools,
     useMcpTools,
     plainSingleUser: true,
+    plainMultiUser: tailMessages.length > 1,
     signal,
   });
   if (tailSerialized.overflowed) {
@@ -889,7 +918,7 @@ async function planFreshReplay({
     // so it must fail loudly rather than be silently truncated.
     throw codedError('Conversation input exceeds the 900,000 character per-turn limit; start a new conversation or shorten the message.', 'CONTEXT_WINDOW_EXCEEDED');
   }
-  const replay = buildHistoryReplay(rest.slice(0, -1), {
+  const replay = buildHistoryReplay(rest.slice(0, tailStart), {
     contextWindowTokens: contextWindow,
     preserveAll,
     measureKeptTokens: false,

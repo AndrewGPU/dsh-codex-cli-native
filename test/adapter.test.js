@@ -6472,6 +6472,121 @@ function answeringMockClient({ uniqueTurnIds = false, unsupportedInject = false 
   return mock;
 }
 
+async function runReminderCase(messages) {
+  const reads = [];
+  const mock = answeringMockClient();
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open: async () => mock.client,
+    getAttachments: () => ({
+      async readImageRequest(ref) {
+        reads.push(ref.attachmentId);
+        return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
+      },
+    }),
+  });
+  await collect(adapter.stream(baseOptions({ messages })));
+  return {
+    reads,
+    input: mock.requests.find(r => r.method === 'turn/start').params.input,
+    injected: mock.requests.filter(r => r.method === 'thread/inject_items').flatMap(r => r.params.items),
+  };
+}
+
+test('fresh replay keeps an image with trailing standalone system reminders', async () => {
+  const reminders = ['agent-instructions', 'runtime-context', 'skill-catalog', 'time-context']
+    .map(name => ({ role: 'user', source: { kind: name }, content: [{ type: 'text', text: `<system-reminder>${name}</system-reminder>` }] }));
+  const { reads, input, injected } = await runReminderCase([
+    { role: 'system', content: [{ type: 'text', text: 'system preamble' }] },
+    { role: 'user', source: { kind: 'user' }, content: [
+      { type: 'text', text: 'Please read the screenshot' },
+      { type: 'image', attachment: { attachmentId: 'current', name: 'image.png' } },
+    ] },
+    ...reminders,
+  ]);
+  assert.deepEqual(reads, ['current']);
+  assert.equal(input.length, 2);
+  assert.equal(input[1].type, 'image');
+  assert.equal(input[0].text, [
+    'Please read the screenshot\n[Image #1: image.png]',
+    ...reminders.map(message => message.content[0].text),
+  ].join('\n\n'));
+  assert.deepEqual(injected, []);
+});
+
+test('source-less SDK reminder wrapper retains the current image', async () => {
+  const { reads, input, injected } = await runReminderCase([
+    { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'current', name: 'image.png' } }] },
+    { role: 'user', content: [{ type: 'text', text: '<system-reminder>context</system-reminder>' }] },
+  ]);
+  assert.deepEqual(reads, ['current']);
+  assert.equal(input.length, 2);
+  assert.equal(input[1].type, 'image');
+  assert.deepEqual(injected, []);
+});
+
+test('standalone reminders do not revive an older image across a normal user boundary', async () => {
+  const { reads, input, injected } = await runReminderCase([
+    { role: 'user', content: [{ type: 'text', text: 'old request' }, { type: 'image', attachment: { attachmentId: 'old', name: 'old.png' } }] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'new request' }] },
+    { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: '<system-reminder>current</system-reminder>' }] },
+  ]);
+  assert.deepEqual(reads, []);
+  assert.equal(input.length, 1);
+  assert.equal(input[0].text, '<system-reminder>current</system-reminder>');
+  assert.equal(injected.length, 2);
+  assert.equal(injected[0].content[0].text, 'old request\n[Image #1: old.png]');
+  assert.equal(injected[1].content[0].text, 'new request');
+});
+
+test('a replied-to image remains historical before a later reminder', async () => {
+  const { reads, input, injected } = await runReminderCase([
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'image', attachment: { attachmentId: 'old', name: 'old.png' } }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'answered' }] },
+    { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: '<system-reminder>context</system-reminder>' }] },
+  ]);
+  assert.deepEqual(reads, []);
+  assert.equal(input.length, 1);
+  assert.equal(injected[0].content[0].text, '[Image #1: old.png]');
+});
+
+test('text-only and offloaded requests keep the former reminder split', async () => {
+  for (const content of [
+    [{ type: 'text', text: 'plain request' }],
+    [{ type: 'image', offloaded: true, attachment: { attachmentId: 'old', name: 'old.png' } }],
+  ]) {
+    const { reads, input, injected } = await runReminderCase([
+      { role: 'user', source: { kind: 'user' }, content },
+      { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: '<system-reminder>context</system-reminder>' }] },
+    ]);
+    assert.deepEqual(reads, []);
+    assert.equal(input[0].text, '<system-reminder>context</system-reminder>');
+    assert.equal(injected.length, 1);
+  }
+});
+
+test('a user-written reminder wrapper does not revive an earlier image', async () => {
+  const { reads, input } = await runReminderCase([
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'image', attachment: { attachmentId: 'old', name: 'old.png' } }] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '<system-reminder>user text</system-reminder>' }] },
+  ]);
+  assert.deepEqual(reads, []);
+  assert.equal(input[0].text, '<system-reminder>user text</system-reminder>');
+});
+
+test('a tool continuation keeps the preceding screenshot with standalone reminders', async () => {
+  const { reads, input, injected } = await runReminderCase([
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'current screenshot' }, { type: 'image', attachment: { attachmentId: 'current', name: 'image.png' } }] },
+    { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: '<system-reminder>current</system-reminder>' }] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'done' }] },
+  ]);
+  assert.deepEqual(reads, ['current']);
+  const user = injected.find(item => item.type === 'message' && item.role === 'user' && item.content[0].text.startsWith('current screenshot'));
+  assert.equal(user.content[1].type, 'input_image');
+  assert.equal(injected.filter(item => item.type === 'message' && item.role === 'user' && item.content[0].text.includes('<system-reminder>')).length, 1);
+  assert.equal(input.length, 1);
+});
+
 test('fresh replay validates only the current tail and never reads historical images', async () => {
   const reads = [];
   const mock = answeringMockClient();
