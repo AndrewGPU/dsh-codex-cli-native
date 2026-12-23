@@ -79,13 +79,17 @@ export function historyBudgetTokens(contextWindowTokens) {
   );
 }
 
+function elideMarker(removed, original) {
+  return `\n\n[… ${removed} characters elided by the replay budget; original length ${original} …]\n\n`;
+}
+
 /** Deterministic middle elision of free text with an explicit, model-visible marker. */
 export function elideText(text, maxChars) {
   if (typeof text !== 'string' || text.length <= maxChars) return text;
   const tail = Math.min(ELIDE_TAIL_CHARS, Math.floor(maxChars / 4));
   const head = Math.max(0, maxChars - tail - 64);
   const removed = text.length - head - tail;
-  return `${text.slice(0, head)}\n\n[… ${removed} characters elided by the replay budget; original length ${text.length} …]\n\n${text.slice(text.length - tail)}`;
+  return `${text.slice(0, head)}${elideMarker(removed, text.length)}${text.slice(text.length - tail)}`;
 }
 
 function imageMarker(block, imageIndex) {
@@ -367,12 +371,35 @@ function unitTokens(unit) {
   return unit.items.reduce((total, item) => total + itemTokens(item), 0);
 }
 
+// Caller already confirmed `text` exceeds `ceilingTokens` via `textOverTokens` (ceiling >= 400).
+function elideTextToTokens(text, ceilingTokens) {
+  const len = text.length;
+  const room = Math.max(0, ceilingTokens - estimateTokens(elideMarker(len, len)));
+  const cost = (n) => {
+    const tail = Math.min(ELIDE_TAIL_CHARS, Math.floor(n / 4));
+    return estimateTokens(text.slice(0, n - tail)) + estimateTokens(text.slice(len - tail));
+  };
+  let keep = Math.min(len - 1, Math.floor(room * CHARS_PER_TOKEN));
+  const used = cost(keep);
+  if (used > room) {
+    keep = Math.floor(keep * (room / used));
+    const excess = cost(keep) - room;
+    if (excess > 0) keep = Math.max(Math.floor(room / CJK_TOKENS), keep - Math.ceil(excess * CHARS_PER_TOKEN));
+  }
+  const tail = Math.min(ELIDE_TAIL_CHARS, Math.floor(keep / 4));
+  let head = keep - tail;
+  if (head > 0 && (text.charCodeAt(head - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(head) & 0xfc00) === 0xdc00) head -= 1;
+  let tailStart = len - tail;
+  if (tailStart < len && (text.charCodeAt(tailStart) & 0xfc00) === 0xdc00 && (text.charCodeAt(tailStart - 1) & 0xfc00) === 0xd800) tailStart += 1;
+  return `${text.slice(0, head)}${elideMarker(tailStart - head, len)}${text.slice(tailStart)}`;
+}
+
 /**
  * Degrade one call/result pair to marked text. Used when a call's JSON `arguments` exceed the
  * per-item ceiling: inserting an elision marker into a JSON string would corrupt it, so the whole
  * pair leaves the native channel together.
  */
-function downgradeCall(callUnit, ceilingTokens = 0) {
+function downgradeCall(callUnit) {
   const kept = [];
   const texts = [];
   const failed = [];
@@ -393,30 +420,26 @@ function downgradeCall(callUnit, ceilingTokens = 0) {
     }
     kept.push(item);
   }
-  const maxChars = ceilingTokens > 0 ? Math.max(400, Math.floor(ceilingTokens * CHARS_PER_TOKEN)) : 0;
   const failureHead = failed.length > 0
     ? failed.map(callId => `[Historical tool result for ${callId} — failed: ${TOOL_ERROR_MARKER}]`).join('\n')
     : '';
   const rest = texts.join('\n\n');
   const body = failureHead ? `${failureHead}\n\n${rest}` : rest;
-  // A degraded call is plain text now, so it must obey the same ceiling as any other item; the
-  // raw arguments/result may be megabytes and must never bypass the replay budget.
-  const degraded = userItem(maxChars > 0 ? elideText(body, maxChars) : body);
-  callUnit.items = [...kept, degraded];
+  // A degraded call is plain text now; the caller's capUnitText enforces the per-item ceiling once.
+  callUnit.items = [...kept, userItem(body)];
   callUnit.calls = [];
 }
 
 /** Elide any remaining oversized free text in a unit so one item cannot blow the whole budget. */
 function capUnitText(unit, ceilingTokens) {
-  const maxChars = Math.max(400, Math.floor(ceilingTokens * CHARS_PER_TOKEN));
   for (const item of unit.items) {
     if (item.type === 'function_call') continue; // degraded before this point; never rewrite JSON
-    if (item.type === 'function_call_output' && typeof item.output === 'string' && item.output.length > maxChars) {
-      item.output = elideText(item.output, maxChars);
+    if (item.type === 'function_call_output' && textOverTokens(item.output, ceilingTokens)) {
+      item.output = elideTextToTokens(item.output, ceilingTokens);
     } else if (item.type === 'message') {
       for (const part of item.content ?? []) {
-        if (typeof part.text === 'string' && part.text.length > maxChars) {
-          part.text = elideText(part.text, maxChars);
+        if (textOverTokens(part.text, ceilingTokens)) {
+          part.text = elideTextToTokens(part.text, ceilingTokens);
         }
       }
     }
@@ -437,19 +460,19 @@ function trimOversizedUnit(unit, ceilingTokens) {
   for (const item of unit.items) {
     if (item.type === 'function_call') {
       if (textOverTokens(item.arguments, ceilingTokens)) {
-        downgradeCall(unit, ceilingTokens);
+        downgradeCall(unit);
         capUnitText(unit, ceilingTokens);
         return true;
       }
     } else if (item.type === 'function_call_output') {
       if (textOverTokens(item.output, ceilingTokens)) {
-        item.output = elideText(item.output, Math.floor(ceilingTokens * CHARS_PER_TOKEN));
+        item.output = elideTextToTokens(item.output, ceilingTokens);
         changed = true;
       }
     } else if (item.type === 'message') {
       for (const part of item.content ?? []) {
         if (textOverTokens(part.text, ceilingTokens)) {
-          part.text = elideText(part.text, Math.floor(ceilingTokens * CHARS_PER_TOKEN));
+          part.text = elideTextToTokens(part.text, ceilingTokens);
           changed = true;
         }
       }

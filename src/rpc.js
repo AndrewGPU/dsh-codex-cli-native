@@ -189,21 +189,29 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
     if (stopped) return;
     try {
       const decoded = decoder.decode(chunk, { stream: true });
+      const firstNewline = decoded.indexOf('\n');
+      if (firstNewline === -1) {
+        buffer += decoded;
+        bufferBytes += Buffer.byteLength(decoded);
+        if (bufferBytes > MAX_LINE) stop('Codex protocol line limit exceeded', 'CODEX_PROTOCOL_MISMATCH');
+        return;
+      }
+      const prevLength = buffer.length;
       buffer += decoded;
-      bufferBytes += Buffer.byteLength(decoded);
-      // A pending line has no newline and is within the limit: avoid rescanning and re-slicing it.
-      if (bufferBytes <= MAX_LINE && !decoded.includes('\n')) return;
       let start = 0;
-      let end;
-      while (!stopped && (end = buffer.indexOf('\n', start)) !== -1) {
+      let end = prevLength + firstNewline;
+      do {
         const line = buffer.slice(start, end);
         start = end + 1;
-        const lineBytes = Buffer.byteLength(line);
-        bufferBytes -= lineBytes + 1;
-        if (lineBytes > MAX_LINE) { stop('Codex protocol line limit exceeded', 'CODEX_PROTOCOL_MISMATCH'); return; }
+        if (line.length * 3 > MAX_LINE && Buffer.byteLength(line) > MAX_LINE) {
+          stop('Codex protocol line limit exceeded', 'CODEX_PROTOCOL_MISMATCH');
+          return;
+        }
         processLine(line);
-      }
-      buffer = start ? buffer.slice(start) : buffer;
+      } while (!stopped && (end = buffer.indexOf('\n', start)) !== -1);
+      if (stopped) return;
+      buffer = buffer.slice(start);
+      bufferBytes = buffer.length ? Buffer.byteLength(buffer) : 0;
       if (bufferBytes > MAX_LINE) stop('Codex protocol line limit exceeded', 'CODEX_PROTOCOL_MISMATCH');
     } catch { stop('Invalid Codex protocol encoding', 'CODEX_PROTOCOL_MISMATCH'); }
   }

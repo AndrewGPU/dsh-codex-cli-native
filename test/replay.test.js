@@ -276,3 +276,19 @@ test('a degraded call keeps the failed result marker in its bounded head', () =>
   assert.equal(succeededText.includes('— failed'), false, 'only real isError results are reported as failed');
   assert.ok(succeededText.startsWith(DEGRADED_CALL_MARKER), 'no failure summary is prepended for a successful result');
 });
+
+test('oversized CJK failed tool output stays within the 400-token ceiling', () => {
+  const build = result => buildHistoryReplay([assistantCalls(call('c1')), result], { budgetTokens: 1_000 });
+  const failed = build(toolError('c1', `HEAD${'中'.repeat(500)}TAIL`));
+  const output = failed.items[1].output;
+  assert.equal(failed.anyElided, true);
+  assert.ok(output.startsWith(`${TOOL_ERROR_MARKER}\nHEAD`));
+  assert.ok(output.endsWith('TAIL'));
+  assert.ok(output.includes('characters elided by the replay budget'));
+  assert.ok(estimateTokens(output) <= 400);
+
+  const exactText = `${'中'.repeat(380)}abc`;
+  const exact = build(toolResult('c1', exactText));
+  assert.equal(exact.anyElided, false);
+  assert.equal(exact.items[1].output, exactText);
+});
