@@ -417,6 +417,10 @@ function isValidImageResponse(req) {
   return text(req?.mediaType) && req.data instanceof Uint8Array && req.data.byteLength > 0;
 }
 
+function imageDataUrl({ mediaType, data }) {
+  return `data:${mediaType};base64,${Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64')}`;
+}
+
 function fileMarkerText(block) {
   return `[File "${block.attachment?.name || 'file'}" (${block.attachment?.bytes ?? 0} bytes)]`;
 }
@@ -428,7 +432,7 @@ async function toCodexImageInput(block, { attachments, imageDetail, maxBytes, si
       try {
         const req = await attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal);
         if (isValidImageResponse(req)) {
-          const url = `data:${req.mediaType};base64,${Buffer.from(req.data).toString('base64')}`;
+          const url = imageDataUrl(req);
           return { type: 'image', url, ...(detail ? { detail } : {}) };
         }
       } catch (err) {
@@ -549,8 +553,12 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
   if (plainSingleUser && history.length === 1 && history[0].role === 'user') {
     plainUserText = formatPlainUser(history[0]);
   } else if (plainMultiUser && history.every(item => item.role === 'user')) {
-    const joined = history.map(formatPlainUser).filter(Boolean).join('\n\n');
-    if (joined.trim()) plainUserText = joined;
+    const ambiguousImageMarker = imageInputs.length > 0 && history.some(item =>
+      item.content.some(part => typeof part === 'string' && /\[Image #\d+(?:\]|: )/.test(part)));
+    if (!ambiguousImageMarker) {
+      const joined = history.map(formatPlainUser).filter(Boolean).join('\n\n');
+      if (joined.trim()) plainUserText = joined;
+    }
   }
   let developerInstructions;
   let turnText;
@@ -558,7 +566,8 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
   // deliver that overflow, but parked-thread reuse (turn/start or turn/steer) only sends `input`,
   // so those callers must fail instead of silently dropping the overflowed body.
   let overflowed = false;
-  if (plainUserText !== null && Buffer.byteLength(plainUserText) <= MAX_HISTORY_BYTES && plainUserText.length <= MAX_TURN_INPUT_CHARS) {
+  if (plainUserText !== null && plainUserText.length <= MAX_TURN_INPUT_CHARS
+    && (plainUserText.length * 3 <= MAX_HISTORY_BYTES || Buffer.byteLength(plainUserText) <= MAX_HISTORY_BYTES)) {
     developerInstructions = [...systemText, baseInstructions].join('\n\n');
     turnText = plainUserText;
   } else {
@@ -580,13 +589,18 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
   }
   // The RPC line limit applies to the JSON-escaped payload, and history items inside are already
   // escaped once; measuring raw bytes would miss the pathological escape case this guard exists for.
-  const developerInstructionsWireBytes = Buffer.byteLength(JSON.stringify(developerInstructions));
+  // Each UTF-16 code unit needs at most six escaped ASCII bytes; skip exact counting when safely below the wall.
+  const plainJson = plainJsonPrototypes();
+  const developerInstructionsWireBytes = plainJson && developerInstructions.length * 6 + 2 <= MAX_SERIALIZED_WIRE_BYTES
+    ? undefined : Buffer.byteLength(JSON.stringify(developerInstructions));
   if (developerInstructionsWireBytes > MAX_SERIALIZED_WIRE_BYTES) {
     throw codedError(`Developer instructions exceed the ${MAX_SERIALIZED_WIRE_BYTES} byte transport limit (actual ${developerInstructionsWireBytes} bytes escaped). Shorten the system prompt or start a new conversation.`, 'CONTEXT_WINDOW_EXCEEDED');
   }
   const turnInput = [{ type: 'text', text: turnText, text_elements: [] }, ...imageInputs];
   // Same accounting for turn/start: the history text and inline images share one escaped RPC line.
-  const turnInputWireBytes = Buffer.byteLength(JSON.stringify(turnInput));
+  // The text-only envelope is fixed; keep undefined so relay accounting can count exactly if needed.
+  const turnInputWireBytes = plainJson && imageInputs.length === 0 && turnText.length * 6 + 128 <= MAX_SERIALIZED_WIRE_BYTES
+    ? undefined : Buffer.byteLength(JSON.stringify(turnInput));
   if (turnInputWireBytes > MAX_SERIALIZED_WIRE_BYTES) {
     throw codedError(`Conversation input exceeds the ${MAX_SERIALIZED_WIRE_BYTES} byte transport limit (actual ${turnInputWireBytes} bytes escaped). Start a new conversation or shorten the history.`, 'CONTEXT_WINDOW_EXCEEDED');
   }
@@ -2209,7 +2223,7 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
           try {
             const req = await attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal);
             if (!isValidImageResponse(req)) throw codedError('Invalid image attachment response.', 'CODEX_REQUEST_REJECTED');
-            const imageUrl = `data:${req.mediaType};base64,${Buffer.from(req.data).toString('base64')}`;
+            const imageUrl = imageDataUrl(req);
             const size = Buffer.byteLength(imageUrl);
             if (inlineImageBytes + size > MAX_INLINE_IMAGE_BYTES) contentItems.push({ type: 'inputText', text: '[image unavailable]' });
             else { inlineImageBytes += size; contentItems.push({ type: 'inputImage', imageUrl }); }
@@ -3127,6 +3141,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 hasTools,
                 useMcpTools: useMcpBridge,
                 plainSingleUser: true,
+                plainMultiUser: injectItemsSupported === false && options.messages.length > 1 && options.messages.every(message => message?.role === 'user'),
                 signal,
               }),
             };
@@ -3285,6 +3300,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 hasTools,
                 useMcpTools: useMcpBridge,
                 plainSingleUser: true,
+                plainMultiUser: options.messages.length > 1 && options.messages.every(message => message?.role === 'user'),
                 signal,
               }));
               r = await requestThreadStart(client, {

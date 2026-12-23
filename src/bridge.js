@@ -579,6 +579,11 @@ function buildDeferActivateArgs(targetToolName, schemas, fallbackSchemas) {
   return { [key]: targetToolName };
 }
 
+function isEncodedMediaPayload(value) {
+  return ArrayBuffer.isView(value)
+    || (typeof value === 'string' && (/^\s*data:/i.test(value) || value.length >= 256));
+}
+
 function isOmittedBinaryContext(ctxBlock, allowUntypedDataImage = true) {
   if (!ctxBlock || typeof ctxBlock !== 'object') return false;
   if (ArrayBuffer.isView(ctxBlock)) return true;
@@ -593,19 +598,12 @@ function isOmittedBinaryContext(ctxBlock, allowUntypedDataImage = true) {
   )) {
     return true;
   }
-  if (isMedia && (
-    (typeof ctxBlock.data === 'string' && ctxBlock.data.length > 0)
-    || ArrayBuffer.isView(ctxBlock.data)
-    || typeof ctxBlock.blob === 'string'
-    || ArrayBuffer.isView(ctxBlock.blob)
-  )) {
+  if (isMedia && (isEncodedMediaPayload(ctxBlock.data) || isEncodedMediaPayload(ctxBlock.blob))) {
     return true;
   }
   return kind === 'resource' && (
-    typeof ctxBlock.resource?.blob === 'string'
-    || ArrayBuffer.isView(ctxBlock.resource?.blob)
-    || (typeof ctxBlock.resource?.data === 'string' && ctxBlock.resource.data.length > 0)
-    || ArrayBuffer.isView(ctxBlock.resource?.data)
+    isEncodedMediaPayload(ctxBlock.resource?.blob)
+    || isEncodedMediaPayload(ctxBlock.resource?.data)
     || (typeof ctxBlock.resource?.uri === 'string' && /^\s*data:/i.test(ctxBlock.resource.uri))
   );
 }
@@ -614,6 +612,33 @@ function omittedBinaryPlaceholder(ctxBlock) {
   if (ArrayBuffer.isView(ctxBlock)) return '[binary content omitted]';
   if (ctxBlock.type === 'image') return `[Image "${ctxBlock.attachment?.name || 'image'}"]`;
   return `[${String(ctxBlock.type || 'image')} content omitted]`;
+}
+
+// Only omit a structured value when its entire shape is a media payload, not business JSON.
+function isPureStructuredMedia(value) {
+  if (!isOmittedBinaryContext(value, false)) return false;
+  if (ArrayBuffer.isView(value)) return true;
+  if (typeof value.toJSON === 'function') return false;
+  const url = value.url;
+  if (typeof url === 'string' && !/^\s*data:/i.test(url)) return false;
+  if (!Reflect.ownKeys(value).every(key => ['type', 'data', 'url', 'blob', 'resource', 'attachment', 'mimeType', 'mediaType'].includes(key))) return false;
+  const resource = value.resource;
+  // A short identifier or filename is business data, not an encoded media payload.
+  if ([value.data, value.blob, resource?.data, resource?.blob].some(payload =>
+    typeof payload === 'string' && !(/^\s*data:/i.test(payload)
+      || (payload.length >= 256 && /^[A-Za-z0-9+/]+={0,2}$/.test(payload))))) return false;
+  if (resource != null && (
+    typeof resource !== 'object'
+    || typeof resource.toJSON === 'function'
+    || !Reflect.ownKeys(resource).every(key => ['blob', 'data', 'uri', 'mimeType', 'mediaType'].includes(key))
+    || (typeof resource.uri === 'string' && !/^\s*data:/i.test(resource.uri))
+  )) return false;
+  const attachment = value.attachment;
+  return attachment == null || (
+    typeof attachment === 'object'
+    && typeof attachment.toJSON !== 'function'
+    && Reflect.ownKeys(attachment).every(key => key === 'name')
+  );
 }
 
 function extractResultText(result) {
@@ -636,11 +661,12 @@ function extractResultText(result) {
   // An MCP result may carry only `structuredContent` (often beside an empty `content` array).
   // Serialize that value directly instead of stringifying the whole { content, structuredContent }
   // wrapper, which keeps the payload compact.
-  if (result.structuredContent !== undefined && result.structuredContent !== null) {
-    if (typeof result.structuredContent === 'string') return result.structuredContent;
-    if (ArrayBuffer.isView(result.structuredContent)) return '[binary content omitted]';
+  const structured = result.structuredContent;
+  if (structured !== undefined && structured !== null) {
+    if (typeof structured === 'string') return structured;
+    if (isPureStructuredMedia(structured)) return omittedBinaryPlaceholder(structured);
     try {
-      return JSON.stringify(result.structuredContent);
+      return JSON.stringify(structured);
     } catch {
       // Not serializable: fall through to whole-result serialization.
     }
@@ -734,7 +760,12 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
                   : requestImageTarget(2048, 2048, 1_048_576),
                 signal,
               );
-              const resolvedData = req?.data ? Buffer.from(req.data).toString('base64') : '';
+              const bytes = req?.data;
+              const resolvedData = bytes
+                ? (bytes instanceof Uint8Array
+                  ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+                  : Buffer.from(bytes)).toString('base64')
+                : '';
               const resolvedMime = text(req?.mediaType) ? req.mediaType : mimeType;
               if (resolvedData) pushImage(resolvedData, resolvedMime);
               else items.push({ type: 'text', text: '[image unavailable]' });

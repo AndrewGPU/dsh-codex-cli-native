@@ -439,7 +439,7 @@ test('stream serializes image attachments (readImageRequest, imageHostPath fallb
       imageHostPath(ref) { return ref.attachmentId === 'off1' ? '/host/off.png' : undefined; },
       async readImageRequest(ref, target) {
         imageRequests.push({ ref, target });
-        return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
+        return { mediaType: 'image/png', data: new Uint8Array([99, 1, 2, 3, 88]).subarray(1, 4) };
       },
     }),
   });
@@ -477,7 +477,7 @@ test('stream serializes image attachments (readImageRequest, imageHostPath fallb
   ].join('\n'));
   assert.deepEqual(turnInput[1], {
     type: 'image',
-    url: `data:image/png;base64,${Buffer.from([1, 2, 3]).toString('base64')}`,
+    url: 'data:image/png;base64,AQID',
     detail: 'high',
   });
 
@@ -6380,6 +6380,27 @@ test('thread/inject_items unsupported falls back to legacy replay on one fresh t
   assert.equal(transcript[2].content[0], 'now');
 });
 
+test('unsupported injection sends only original user-only history as plain text', async () => {
+  const mock = answeringMockClient({ unsupportedInject: true });
+  const adapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
+  const user = text => ({ role: 'user', content: [{ type: 'text', text }] });
+  const run = async messages => {
+    await collect(adapter.stream(baseOptions({ messages })));
+    return mock.requests.filter(r => r.method === 'turn/start').at(-1).params.input[0].text;
+  };
+  assert.equal(await run([user('first'), user('second')]), 'first\n\nsecond');
+  assert.equal(mock.requests.filter(r => r.method === 'thread/inject_items').length, 1);
+  assert.equal(await run([user('third'), user('fourth')]), 'third\n\nfourth');
+  assert.equal(mock.requests.filter(r => r.method === 'thread/inject_items').length, 1);
+  const mixed = await run([user('first'), { role: 'developer', content: [] }, user('second')]);
+  assert.deepEqual(JSON.parse(mixed).map(item => item.role), ['user', 'user']);
+  const image = { role: 'user', content: [{ type: 'image', url: 'https://example.invalid/image.png' }] };
+  assert.deepEqual(JSON.parse(await run([user('[Image #1]'), image])).map(item => item.content),
+    [['[Image #1]'], [{ imageIndex: 1 }]]);
+  assert.equal(await run([user('look'), image]), 'look\n\n[Image #1]');
+  await adapter.dispose();
+});
+
 test('the billion-context relay path replays full history instead of lossy local truncation', async () => {
   const mock = mockClient({
     async onRequest(method) {
@@ -6432,10 +6453,11 @@ test('the billion-context relay path replays full history instead of lossy local
 });
 
 
-function answeringMockClient({ uniqueTurnIds = false } = {}) {
+function answeringMockClient({ uniqueTurnIds = false, unsupportedInject = false } = {}) {
   let turns = 0;
   const mock = mockClient({
     async onRequest(method) {
+      if (unsupportedInject && method === 'thread/inject_items') throw Object.assign(new Error('unsupported'), { rpcCode: -32601 });
       if (method === 'turn/start') {
         const n = uniqueTurnIds ? ++turns : 1;
         const id = `turn_${n}`;

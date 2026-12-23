@@ -713,7 +713,7 @@ test('bridge scopes schemas via step.toolSet, normalizes nested/oneOf/array sche
         imageTargetBytes: 1_048_576,
       });
       if (failImage) throw new Error('storage down');
-      return { mediaType: 'image/webp', data: new Uint8Array([1, 2, 3]) };
+      return { mediaType: 'image/webp', data: new Uint8Array([99, 1, 2, 3, 88]).subarray(1, 4) };
     },
   };
 
@@ -2126,6 +2126,9 @@ test('bridge surfaces structuredContent beside empty text and marks additionalCo
     { result: { ok: true, additionalContexts: [{ content: [{ type: 'text', text: 'business' }] }] }, expected: [{ type: 'text', text: '{"ok":true,"additionalContexts":[{"content":[{"type":"text","text":"business"}]}]}' }] },
     { direct: true, result: { ok: true, additionalContexts: [{ content: [{ type: 'text', text: '' }], text: 'context text' }, { content: [{ type: 'text', text: ' ' }], text: '   ', output: 'context output' }, { content: [], text: '   ', output: '\t', structuredContent: { context: 'structured' } }, { text: '  ', output: 'kept' }, { text: '', structuredContent: { n: 1 } }, { content: [], structuredContent: { type: 'image', data: imagePayload, attachment: { name: 'structured.png' } } }, { structuredContent: { type: 'image', data: imagePayload, attachment: { name: 'bare-structured.png' } } }] }, expected: [{ type: 'text', text: '{"ok":true}' }, { type: 'text', text: 'context text' }, { type: 'text', text: 'context output' }, { type: 'text', text: '{"context":"structured"}' }, { type: 'text', text: 'kept' }, { type: 'text', text: '{"n":1}' }, { type: 'text', text: '[Image "structured.png"]' }, { type: 'text', text: '[Image "bare-structured.png"]' }] },
     { direct: true, result: { ok: true, additionalContexts: [{ content: [], structuredContent: { type: 'image', data: 'id', ok: 1 } }, { structuredContent: { type: 'image', data: 'id', ok: 2 } }] }, expected: [{ type: 'text', text: '{"ok":true}' }, { type: 'text', text: '{"type":"image","data":"id","ok":1}' }, { type: 'text', text: '{"type":"image","data":"id","ok":2}' }] },
+    { direct: true, result: { ok: true, additionalContexts: [{ content: [], structuredContent: { type: 'image', data: 'id' } }, { content: [], structuredContent: { type: 'resource', resource: { blob: 'id', text: 'useful' } } }] }, expected: [{ type: 'text', text: '{"ok":true}' }, { type: 'text', text: '{"type":"image","data":"id"}' }, { type: 'text', text: '{"type":"resource","resource":{"blob":"id","text":"useful"}}' }] },
+    { result: { content: [{ type: 'text', text: 'ok' }], isError: false, value: { ok: true } }, additionalContexts: [{ structuredContent: { type: 'image', data: 'id' } }, { structuredContent: { type: 'resource', resource: { blob: 'id', text: 'useful' } } }], expected: [{ type: 'text', text: 'ok' }, { type: 'text', text: '{"type":"image","data":"id"}' }, { type: 'text', text: '{"type":"resource","resource":{"blob":"id","text":"useful"}}' }] },
+    { direct: true, result: { ok: true, additionalContexts: [{ structuredContent: { type: 'image', data: imagePayload, attachment: { name: 'ctx.png', id: 'att-1', bytes: 192 } } }, { structuredContent: { type: 'resource', resource: { uri: 'file:///x', blob: imagePayload } } }] }, expected: [{ type: 'text', text: '{"ok":true}' }, { type: 'text', text: '[Image "ctx.png"]' }, { type: 'text', text: '[resource content omitted]' }] },
     { direct: true, result: { ok: true, additionalContexts: [{ toJSON: () => undefined }] }, expected: [{ type: 'text', text: '{"ok":true}' }] },
     { direct: true, result: binaryResult, expected: [{ type: 'text', text: '[binary content omitted]' }, { type: 'text', text: 'binary context' }] },
     { direct: true, result: hiddenSerializerResult, expected: [{ type: 'text', text: '{"ok":"hidden serializer"}' }, { type: 'text', text: 'hidden context' }] },
@@ -2139,9 +2142,24 @@ test('bridge surfaces structuredContent beside empty text and marks additionalCo
     { result: { content: [{ type: 'image', data: Buffer.from([1, 2, 3]) }] }, expected: [{ type: 'text', text: '[image unavailable]' }] },
     { result: { content: [{ type: 'image', data: new Uint8Array([1, 2, 3]) }], structuredContent: { ok: 3, data: 'ordinary-value' } }, expected: [{ type: 'text', text: '{"ok":3,"data":"ordinary-value"}' }] },
     { result: { content: [{ type: 'text', text: '' }], structuredContent: Buffer.from([1, 2, 3]) }, expected: [{ type: 'text', text: '[binary content omitted]' }] },
+    { result: { content: [], structuredContent: { type: 'image', data: imagePayload, attachment: { name: 'main.png' } } }, expected: [{ type: 'text', text: '[Image "main.png"]' }] },
+    { result: { content: [{ type: 'text', text: 'kept text' }], structuredContent: { type: 'image', data: imagePayload } }, expected: [{ type: 'text', text: 'kept text' }] },
+    { result: { structuredContent: new Uint8Array([1, 2, 3]) }, expected: [{ type: 'text', text: '[binary content omitted]' }] },
+    { result: { structuredContent: { type: 'resource', resource: { blob: new Uint8Array([1, 2, 3]) } } }, expected: [{ type: 'text', text: '[resource content omitted]' }] },
+    { result: { structuredContent: { type: 'resource', resource: { blob: 'id', text: 'useful' } } }, expected: [{ type: 'text', text: '{"type":"resource","resource":{"blob":"id","text":"useful"}}' }] },
+    { result: { structuredContent: Object.assign(Object.create({ toJSON() { return { business: true }; } }), { type: 'image', data: 'id' }) }, expected: [{ type: 'text', text: '{"business":true}' }] },
+    { result: { structuredContent: { type: 'image', url: 'https://example.test/photo.png' } }, expected: [{ type: 'text', text: '{"type":"image","url":"https://example.test/photo.png"}' }] },
+    { result: { structuredContent: { type: 'image', data: 'id', url: 'https://example.test/photo.png' } }, expected: [{ type: 'text', text: '{"type":"image","data":"id","url":"https://example.test/photo.png"}' }] },
+    { result: { structuredContent: { data: 'ordinary-value', url: 'https://example.test/api' } }, expected: [{ type: 'text', text: '{"data":"ordinary-value","url":"https://example.test/api"}' }] },
+    { result: { structuredContent: { type: 'image', data: 'id' } }, expected: [{ type: 'text', text: '{"type":"image","data":"id"}' }] },
     { result: { structuredContent: { type: 'image', data: 'id', ok: 1 } }, expected: [{ type: 'text', text: '{"type":"image","data":"id","ok":1}' }] },
     { result: { url: 'data:image/png;base64,abc', id: 1 }, expected: [{ type: 'text', text: '{"url":"data:image/png;base64,abc","id":1}' }] },
     { result: { type: 'image', data: imagePayload, attachment: { name: 'bare.png' } }, expected: [{ type: 'text', text: '[Image "bare.png"]' }] },
+    { result: { type: 'image', data: 'asset-42', ok: true }, expected: [{ type: 'text', text: '{"type":"image","data":"asset-42","ok":true}' }] },
+    { result: { type: 'resource', resource: { uri: 'file:///doc', blob: 'id', text: 'important' } }, expected: [{ type: 'text', text: '{"type":"resource","resource":{"uri":"file:///doc","blob":"id","text":"important"}}' }] },
+    { result: { isError: true, type: 'image', data: 'short', message: 'failure' }, expected: [{ type: 'text', text: '{"isError":true,"type":"image","data":"short","message":"failure"}' }] },
+    { direct: true, result: { ok: true, additionalContexts: [{ structuredContent: { type: 'image', data: imagePayload, attachment: { name: 'ctx.png', id: 'att-1', bytes: 192, mimeType: 'image/png', size: 192 } } }] }, expected: [{ type: 'text', text: '{"ok":true}' }, { type: 'text', text: '[Image "ctx.png"]' }] },
+    { direct: true, result: { type: 'image', data: 'A_\n'.repeat(90), additionalContexts: [{ structuredContent: { type: 'image', data: 'A_\n'.repeat(90), attachment: { name: 'wrapped.png', size: 270 } } }] }, expected: [{ type: 'text', text: '[Image "image"]' }, { type: 'text', text: '[Image "wrapped.png"]' }] },
     { result: { type: 'audio', data: imagePayload }, expected: [{ type: 'text', text: '[audio content omitted]' }] },
     { result: { type: 'resource', resource: { uri: 'file:///x', blob: new Uint8Array([1, 2, 3]) } }, expected: [{ type: 'text', text: '[resource content omitted]' }] },
     { result: { data: 'ordinary-value', url: 'https://example.test/api' }, expected: [{ type: 'text', text: '{"data":"ordinary-value","url":"https://example.test/api"}' }] },
