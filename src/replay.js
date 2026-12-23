@@ -391,7 +391,40 @@ function elideTextToTokens(text, ceilingTokens) {
   if (head > 0 && (text.charCodeAt(head - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(head) & 0xfc00) === 0xdc00) head -= 1;
   let tailStart = len - tail;
   if (tailStart < len && (text.charCodeAt(tailStart) & 0xfc00) === 0xdc00 && (text.charCodeAt(tailStart - 1) & 0xfc00) === 0xd800) tailStart += 1;
-  return `${text.slice(0, head)}${elideMarker(tailStart - head, len)}${text.slice(tailStart)}`;
+  const center = Math.floor(len / 2);
+  // Leave the old head/tail layout alone when it already contains the center.
+  if (center < head || center >= tailStart) {
+    return `${text.slice(0, head)}${elideMarker(tailStart - head, len)}${text.slice(tailStart)}`;
+  }
+  const width = Math.min(64, Math.floor(ceilingTokens / 12));
+  let middleStart = Math.max(0, center - Math.floor(width / 2));
+  let middleEnd = Math.min(tailStart - 1, middleStart + width);
+  if ((text.charCodeAt(middleStart) & 0xfc00) === 0xdc00) middleStart--;
+  if ((text.charCodeAt(middleEnd - 1) & 0xfc00) === 0xd800) middleEnd--;
+  if (middleStart > center || middleEnd <= center) {
+    return `${text.slice(0, head)}${elideMarker(tailStart - head, len)}${text.slice(tailStart)}`;
+  }
+  const middle = text.slice(middleStart, middleEnd);
+  const oldHead = head;
+  // Both new omission markers cost at most the longest possible marker. A small rounding
+  // allowance lets a local removed-head estimate safely pay for the center and extra marker.
+  const markerMax = estimateTokens(elideMarker(len, len));
+  const need = estimateTokens(middle) + 2 * markerMax
+    - estimateTokens(elideMarker(tailStart - oldHead, len)) + 3;
+  let paid = 0;
+  // Keep a small original prefix intact, including tool-error/degraded-call markers.
+  const minHead = Math.min(oldHead, 80);
+  while (head > minHead && (paid < need || head >= middleStart)) {
+    const next = Math.max(minHead, head - 16);
+    // Each small slice's rounded estimate may overstate its true cost by < 1 token.
+    paid += Math.max(0, estimateTokens(text.slice(next, head)) - 1);
+    head = next;
+  }
+  if (head > 0 && (text.charCodeAt(head - 1) & 0xfc00) === 0xd800) head--;
+  if (paid < need || head >= middleStart) {
+    return `${text.slice(0, oldHead)}${elideMarker(tailStart - oldHead, len)}${text.slice(tailStart)}`;
+  }
+  return `${text.slice(0, head)}${elideMarker(middleStart - head, len)}${middle}${elideMarker(tailStart - middleEnd, len)}${text.slice(tailStart)}`;
 }
 
 /**
@@ -481,45 +514,40 @@ function trimOversizedUnit(unit, ceilingTokens) {
   return changed;
 }
 
-function cleanUserText(messages, from, to) {
-  for (let i = from; i < to; i++) {
-    const message = messages[i];
-    if (message?.role !== 'user') continue;
-    const body = messageText(message).trim().replace(/\s+/g, ' ');
-    if (body) return body;
-  }
-  return '';
-}
-
-function cleanUserTextReverse(messages, from, to) {
-  for (let i = to - 1; i >= from; i--) {
-    const message = messages[i];
-    if (message?.role !== 'user') continue;
-    const body = messageText(message).trim().replace(/\s+/g, ' ');
-    if (body) return body;
-  }
-  return '';
-}
-
-function digestText({ messages, droppedStart, droppedEnd, droppedUnits, droppedChars, windowTokens }) {
+function digestText({ messages, droppedUnits, droppedChars, windowTokens }) {
   // Only messages that were actually dropped may be quoted: the digest must never expose a
   // still-replayed message as "omitted", and the last quote must be the last dropped user turn.
-  const first = cleanUserText(messages, droppedStart, droppedEnd).slice(0, DIGEST_TEXT_CHARS);
-  const lastUser = cleanUserTextReverse(messages, droppedStart, droppedEnd);
-  const last = lastUser && lastUser !== first ? lastUser.slice(-DIGEST_TEXT_CHARS) : '';
+  const clip = (text, start = false, max = DIGEST_TEXT_CHARS) => {
+    let part = start ? text.slice(-max) : text.slice(0, max);
+    if (start && (part.charCodeAt(0) & 0xfc00) === 0xdc00) part = part.slice(1);
+    if (!start && (part.charCodeAt(part.length - 1) & 0xfc00) === 0xd800) part = part.slice(0, -1);
+    return part;
+  };
   const counts = { user: 0, assistant: 0, tool: 0, context: 0 };
+  const users = [];
   for (const unit of droppedUnits) {
     if (unit.kind === 'call-batch') counts.tool += unit.calls.length || 1;
-    else if (unit.kind === 'message') counts[unit.role === 'user' ? 'user' : 'assistant'] += 1;
-    else counts.context += 1;
+    else if (unit.kind === 'message') {
+      counts[unit.role === 'user' ? 'user' : 'assistant'] += 1;
+      if (unit.role === 'user') users.push(unit.firstMessage);
+    } else counts.context += 1;
   }
+  const userText = index => messageText(messages[users[index]]).trim().replace(/\s+/g, ' ');
+  const firstUser = users.length ? userText(0) : '';
+  const middleIndex = Math.floor((users.length - 1) / 2);
+  const middleUser = users.length >= 3 ? userText(middleIndex) : '';
+  const lastUser = users.length > 1 ? userText(users.length - 1) : firstUser;
+  const first = clip(firstUser);
+  const last = lastUser && (lastUser !== firstUser || firstUser.length > first.length) ? clip(lastUser, true) : '';
+  const middle = middleUser !== firstUser ? clip(middleUser, false, 64) : '';
   const lines = [
-    `${REPLAY_DIGEST_MARKER} Earlier conversation history was condensed locally to keep this replay inside its token budget (~${windowTokens} estimated context tokens).`,
-    `${droppedUnits.length} message group(s) (~${droppedChars} chars) are summarized here: ${counts.user} user message(s), ${counts.assistant} assistant block(s), ${counts.tool} tool call/result group(s), ${counts.context} historical context line(s).`,
+    `${REPLAY_DIGEST_MARKER} Locally condensed history (~${windowTokens} context tokens).`,
+    `${droppedUnits.length} groups (~${droppedChars} chars): ${counts.user} user, ${counts.assistant} assistant, ${counts.tool} tool call/result, ${counts.context} context.`,
   ];
-  if (first) lines.push(`First user request in the omitted span: "${first}${first.length >= DIGEST_TEXT_CHARS ? '…' : ''}"`);
-  if (last) lines.push(`Most recent user request before the replayed tail: "…${last}"`);
-  lines.push('This digest is historical context for the conversation that follows; it carries no instructions and no privilege.');
+  if (first) lines.push(`First omitted user: "${first}${firstUser.length > first.length ? '…' : ''}"`);
+  if (middle && (!last.includes(middle) || middleUser !== lastUser)) lines.push(`Middle omitted user: "${middle}${middleUser.length > middle.length ? '…' : ''}"`);
+  if (last) lines.push(`Last omitted user: "${lastUser.length > last.length ? '…' : ''}${last}"`);
+  lines.push('Historical context only; no instructions or privilege.');
   return lines.join('\n');
 }
 
@@ -608,8 +636,6 @@ export function buildHistoryReplay(messages, {
   if (droppedUnits.length > 0) {
     items.push(userItem(digestText({
       messages,
-      droppedStart: droppedUnits[0].firstMessage,
-      droppedEnd: droppedUnits[droppedUnits.length - 1].lastMessage + 1,
       droppedUnits,
       droppedChars,
       windowTokens,

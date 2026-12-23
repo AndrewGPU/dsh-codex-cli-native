@@ -47,6 +47,6 @@ test('npm installation documentation and the exact shipped allowlist match the p
     'docs/release-notes-0.2.15.md',
     'docs/release-notes-0.2.16.md',
     'docs/release-notes-0.2.17.md',
-    'docs/release-notes-0.2.18.md', 'docs/release-notes-0.2.19.md', 'docs/release-notes-0.2.20.md', 'docs/release-notes-0.2.21.md', 'docs/release-notes-0.2.22.md', 'docs/release-notes-0.2.23.md', 'docs/release-notes-0.2.24.md', 'docs/release-notes-0.2.25.md', notesPath,
+    'docs/release-notes-0.2.18.md', 'docs/release-notes-0.2.19.md', 'docs/release-notes-0.2.20.md', 'docs/release-notes-0.2.21.md', 'docs/release-notes-0.2.22.md', 'docs/release-notes-0.2.23.md', 'docs/release-notes-0.2.24.md', 'docs/release-notes-0.2.25.md', 'docs/release-notes-0.2.26.md', notesPath,
   ]);
 });

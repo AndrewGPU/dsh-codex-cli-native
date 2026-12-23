@@ -99,20 +99,22 @@ test('failed tool results keep a stable [Tool error] prefix without changing suc
   for (const marker of [REPLAY_DIGEST_MARKER, HISTORY_CONTEXT_MARKER, DEGRADED_CALL_MARKER]) assert.doesNotMatch(marker, /DSH/);
 });
 
-test('the [Tool error] prefix survives bounded trimming of a long failed output', () => {
-  const long = 'e'.repeat(500_000);
+test('a long failed output keeps its head, center, tail, and tool pairing within budget', () => {
+  const long = `HEAD-MARK${'🙂'.repeat(20_000)}MIDPOINT-ORCHID${'🙂'.repeat(20_000)}TAIL-MARK`;
   const replay = buildHistoryReplay([
     user('go'),
     assistantCalls(call('c1')),
     toolError('c1', long),
-  ], { contextWindowTokens: 20_000 });
-  const output = replay.items.find(item => item.type === 'function_call_output');
-  assert.ok(output, 'the newest tool output must stay native even when its text is elided');
-  // The budget elides the middle of the output but never the leading error marker: a trimmed
-  // failed result still reads as a failure instead of silently becoming a successful-looking text.
-  assert.equal(output.output.startsWith(`${TOOL_ERROR_MARKER}\n`), true);
-  assert.ok(output.output.includes('characters elided by the replay budget'));
-  assert.ok(output.output.length < long.length);
+  ], { budgetTokens: 1_000 });
+  assert.deepEqual(replay.items.map(item => item.type), ['message', 'function_call', 'function_call_output']);
+  assert.equal(replay.items[1].call_id, replay.items[2].call_id);
+  const output = replay.items[2].output;
+  assert.ok(output.startsWith(`${TOOL_ERROR_MARKER}\nHEAD-MARK`));
+  assert.ok(output.includes('MIDPOINT-ORCHID'));
+  assert.ok(output.endsWith('TAIL-MARK'));
+  assert.ok(output.includes('characters elided by the replay budget'));
+  assert.doesNotMatch(output, /[\uD800-\uDFFF]/u);
+  assert.ok(estimateTokens(output) <= 400);
 });
 
 test('malformed or empty call arguments degrade to text instead of breaking the upstream request', () => {
@@ -176,17 +178,20 @@ test('preserveAll still falls back to the bounded replay past the physical trans
 
 test('the bounded replay keeps the newest requests and summarizes only dropped messages', () => {
   const messages = [];
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 21; i++) {
     messages.push(user(`q${i}`));
     messages.push(assistantText(`a${i} ${'y'.repeat(900)}`));
   }
+  messages.push(assistantCalls(call('interleaved')));
   messages.push(user('current request about DSH'));
+  messages.push(toolResult('interleaved', 'y'.repeat(900)));
   const replay = buildHistoryReplay(messages, { budgetTokens: 100, contextWindowTokens: 200_000 });
   assert.equal(replay.compacted, true);
   assert.equal(replay.items[0].content[0].text.startsWith(REPLAY_DIGEST_MARKER), true);
   const digest = replay.items[0].content[0].text;
   assert.match(digest, /q0/);
-  assert.match(digest, /q19/);
+  assert.match(digest, /q10/);
+  assert.match(digest, /q20/);
   assert.equal(digest.includes('current request'), false);
   assert.doesNotMatch(digest, /DSH/);
   const kept = replay.items.slice(1);
@@ -286,6 +291,10 @@ test('oversized CJK failed tool output stays within the 400-token ceiling', () =
   assert.ok(output.endsWith('TAIL'));
   assert.ok(output.includes('characters elided by the replay budget'));
   assert.ok(estimateTokens(output) <= 400);
+  const mixed = build(toolError('c1', `${'中'.repeat(180)}${'a'.repeat(95)}${'中'.repeat(100_000)}`));
+  assert.ok(mixed.items[1].output.startsWith(`${TOOL_ERROR_MARKER}\n`));
+  const dense = build(toolError('c1', `FIRST${'a'.repeat(335)}${'中'.repeat(11_655)}LAST`));
+  assert.ok(dense.items[1].output.startsWith(`${TOOL_ERROR_MARKER}\nFIRST`));
 
   const exactText = `${'中'.repeat(380)}abc`;
   const exact = build(toolResult('c1', exactText));
