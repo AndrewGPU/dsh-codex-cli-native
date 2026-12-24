@@ -5081,40 +5081,14 @@ test('catalogFallbackForProvider strips a prior provider Fast tier so Fast falls
   await adapter.dispose();
 });
 
-test('canResume tolerates host-injected trailing user messages via turn/steer without destroying the thread', async () => {
-  const steers = [];
-  const mocks = [];
-  const open = async () => {
-    const mock = mockClient({
-      async onRequest(method, params) {
-        if (method === 'turn/start') {
-          queueMicrotask(() => {
-            mock.emitToolCall({
-              id: 'req_1',
-              params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_1', tool: 'read_file', arguments: { path: 'a.txt' } },
-            });
-          });
-          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
-        }
-        if (method === 'turn/steer') {
-          steers.push(params);
-          queueMicrotask(() => {
-            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm_done', delta: 'steered ok' } });
-            mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [{ id: 'm_done', type: 'agentMessage', text: 'steered ok', phase: 'final_answer' }] } } });
-          });
-          return { turnId: 'turn_1' };
-        }
-      },
-    });
-    mocks.push(mock);
-    return mock.client;
-  };
+test('canResume turn/steer resumes trailing user text and rejects a lost receipt without replay', async () => {
+  // A lost or mismatched steer receipt cannot prove non-delivery; never replay the turn.
+  const steerCases = [
+    { sessionId: 'sess_steer', result: { turnId: 'turn_1' } },
+    { sessionId: 'sess_steer_bad', result: { turnId: 'turn_other' }, code: 'CODEX_PROTOCOL_MISMATCH' },
+    { sessionId: 'sess_steer_throw', result: Object.assign(new Error('Codex transport write failed'), { code: 'TRANSPORT' }), code: 'TRANSPORT' },
+  ];
   const tools = [{ name: 'read_file', description: 'Read file', parameters: { type: 'object', properties: {} } }];
-  const adapter = createAdapter(FakeLlmAdapter, { open, toolBatchSettleMs: 0, toolBatchMaxMs: 0 });
-  const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_steer', tools })));
-  assert.equal(step1.at(-1).reason.kind, 'tool-calls');
-  assert.equal(mocks.length, 1);
-
   const step2Messages = [
     ...baseOptions().messages,
     { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'read_file', arguments: '{"path":"a.txt"}' }] },
@@ -5122,14 +5096,58 @@ test('canResume tolerates host-injected trailing user messages via turn/steer wi
     { role: 'user', content: [{ type: 'text', text: '[host notice: subagent finished]' }] },
     { role: 'user', content: [{ type: 'text', text: 'const s = "中文\\nquote";\nconsole.log(s);' }] },
   ];
-  const step2 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_steer', tools, messages: step2Messages })));
-  assert.equal(step2.at(-1).reason.kind, 'stop');
-  assert.equal(mocks.length, 1, 'trailing host-injected user message must resume same thread via turn/steer');
-  assert.equal(mocks[0].toolReplies.length, 1);
-  assert.equal(steers.length, 1);
-  assert.equal(steers[0].expectedTurnId, 'turn_1');
-  assert.equal(steers[0].input[0].text, '[host notice: subagent finished]\n\nconst s = "中文\\nquote";\nconsole.log(s);');
-  await adapter.dispose();
+  for (const item of steerCases) {
+    const steers = [];
+    const mocks = [];
+    const open = async () => {
+      const mock = mockClient({
+        async onRequest(method, params) {
+          if (method === 'turn/start') {
+            queueMicrotask(() => {
+              mock.emitToolCall({
+                id: 'req_1',
+                params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_1', tool: 'read_file', arguments: { path: 'a.txt' } },
+              });
+            });
+            return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+          }
+          if (method === 'turn/steer') {
+            steers.push(params);
+            if (item.result instanceof Error) throw item.result;
+            if (!item.code) {
+              queueMicrotask(() => {
+                mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm_done', delta: 'steered ok' } });
+                mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [{ id: 'm_done', type: 'agentMessage', text: 'steered ok', phase: 'final_answer' }] } } });
+              });
+            }
+            return item.result;
+          }
+        },
+      });
+      mocks.push(mock);
+      return mock.client;
+    };
+    const adapter = createAdapter(FakeLlmAdapter, { open, toolBatchSettleMs: 0, toolBatchMaxMs: 0 });
+    const step1 = await collect(adapter.stream(baseOptions({ sessionId: item.sessionId, tools })));
+    assert.equal(step1.at(-1).reason.kind, 'tool-calls');
+    assert.equal(mocks.length, 1);
+    const step2 = collect(adapter.stream(baseOptions({ sessionId: item.sessionId, tools, messages: step2Messages })));
+    if (!item.code) {
+      const chunks = await step2;
+      assert.equal(chunks.at(-1).reason.kind, 'stop');
+      assert.equal(mocks.length, 1, 'trailing host-injected user message must resume same thread via turn/steer');
+      assert.equal(mocks[0].toolReplies.length, 1);
+      assert.equal(steers.length, 1);
+      assert.equal(steers[0].expectedTurnId, 'turn_1');
+      assert.equal(steers[0].input[0].text, '[host notice: subagent finished]\n\nconst s = "中文\\nquote";\nconsole.log(s);');
+    } else {
+      await assert.rejects(step2, { code: item.code });
+      assert.equal(mocks.length, 1);
+      assert.equal(mocks[0].requests.filter(r => r.method === 'turn/start').length, 1);
+      assert.equal(mocks[0].closeCalls, 1);
+    }
+    await adapter.dispose();
+  }
 });
 
 test('parked idle reuse fails explicitly when the turn input overflows instead of dropping the body', async () => {

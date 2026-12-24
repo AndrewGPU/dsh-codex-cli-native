@@ -12,6 +12,8 @@ test('public npm metadata keeps host peers external and disables automatic host 
   assert.deepEqual(pkg.publishConfig, { access: 'public', registry: 'https://registry.npmjs.org/' });
   assert.equal(pkg.repository.url, 'git+https://github.com/AndrewGPU/dsh-codex-cli-native.git');
   assert.equal(pkg.engines.dsh, pkg.peerDependencies['@deepseek-ai/dsh-llm']);
+  assert.ok(pkg.engines.dsh.split(' || ').includes('0.4.0-alpha.1'));
+  assert.ok(pkg.peerDependencies['@deepseek-ai/schemastery'].split(' || ').includes('3.20.2-alpha.3'));
   assert.deepEqual(pkg.peerDependenciesMeta, {
     '@deepseek-ai/dsh-llm': { optional: true },
     '@deepseek-ai/schemastery': { optional: true },
@@ -47,6 +49,6 @@ test('npm installation documentation and the exact shipped allowlist match the p
     'docs/release-notes-0.2.15.md',
     'docs/release-notes-0.2.16.md',
     'docs/release-notes-0.2.17.md',
-    'docs/release-notes-0.2.18.md', 'docs/release-notes-0.2.19.md', 'docs/release-notes-0.2.20.md', 'docs/release-notes-0.2.21.md', 'docs/release-notes-0.2.22.md', 'docs/release-notes-0.2.23.md', 'docs/release-notes-0.2.24.md', 'docs/release-notes-0.2.25.md', 'docs/release-notes-0.2.26.md', 'docs/release-notes-0.2.27.md', notesPath,
+    'docs/release-notes-0.2.18.md', 'docs/release-notes-0.2.19.md', 'docs/release-notes-0.2.20.md', 'docs/release-notes-0.2.21.md', 'docs/release-notes-0.2.22.md', 'docs/release-notes-0.2.23.md', 'docs/release-notes-0.2.24.md', 'docs/release-notes-0.2.25.md', 'docs/release-notes-0.2.26.md', 'docs/release-notes-0.2.27.md', 'docs/release-notes-0.2.28.md', notesPath,
   ]);
 });

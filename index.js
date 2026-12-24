@@ -184,7 +184,7 @@ function createStepTracker(ctx) {
             previous.signal = signal;
           } else {
             // A new turn starts a fresh measurement.
-            meters.set(agent, { turn, signal, startedAt: performance.now(), total: 0, output: 0, latestAt: null });
+            meters.set(agent, { turn, signal, startedAt: performance.now(), total: 0, output: 0, cacheRead: 0, latestAt: null });
           }
         }
         return result;
@@ -224,7 +224,7 @@ function createStepTracker(ctx) {
     const meter = agent && !options?.purpose ? meters.get(agent) : undefined;
     const meterSignal = stepSignal ?? signal;
     const activeMeter = meter && meter.signal === meterSignal && !meterSignal?.aborted ? meter : undefined;
-    const before = activeMeter ? { total: activeMeter.total, output: activeMeter.output } : undefined;
+    const before = activeMeter ? { total: activeMeter.total, output: activeMeter.output, cacheRead: activeMeter.cacheRead } : undefined;
     return {
       agent,
       signal,
@@ -239,6 +239,15 @@ function createStepTracker(ctx) {
           // Each step reports a cumulative snapshot; replace, never add again.
           activeMeter.total = before.total + usage.totalTokens;
           activeMeter.output = before.output + usage.outputTokens;
+          // Same replacement rule. A missing prior read is not zero: adding this step's
+          // read onto an input total that includes that step would understate the hit rate.
+          // A later valid snapshot in this step still uses the step-start baseline.
+          const stepInput = usage.totalTokens - usage.outputTokens;
+          const stepRead = usage.cacheReadTokens;
+          activeMeter.cacheRead = Number.isFinite(before.cacheRead)
+            && Number.isFinite(stepRead) && stepRead >= 0 && stepRead <= stepInput
+            ? before.cacheRead + stepRead
+            : null;
           activeMeter.latestAt = performance.now();
         },
       } : {}),
@@ -285,7 +294,12 @@ function createStepTracker(ctx) {
     const elapsed = (meter.latestAt - meter.startedAt) / 1000;
     if (!(elapsed > 0) || !Number.isFinite(elapsed)) return '';
     if (!Number.isFinite(meter.total) || !Number.isFinite(meter.output)) return '';
-    return `最近原生轮次实测：合计 ${meter.total} token · 输出 ${meter.output} token · 均速 ${(meter.output / elapsed).toFixed(1)} tok/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率）`;
+    // Input side is total − output, which already includes cache reads and writes.
+    const input = meter.total - meter.output;
+    const cache = Number.isFinite(meter.cacheRead) && meter.cacheRead >= 0 && input > 0 && meter.cacheRead <= input
+      ? ` · 输入缓存读取 ${meter.cacheRead} token（命中 ${(meter.cacheRead / input * 100).toFixed(1)}%）`
+      : '';
+    return `最近原生轮次实测：合计 ${meter.total} token · 输出 ${meter.output} token · 均速 ${(meter.output / elapsed).toFixed(1)} tok/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率）${cache}`;
   }
 
   return {

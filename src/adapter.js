@@ -3021,16 +3021,16 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 if (!text(expectedTurnId)) {
                   accepted = false;
                 } else {
-                  try {
-                    await client.request('turn/steer', {
-                      threadId,
-                      expectedTurnId,
-                      input: extraSerialized.input,
-                    });
-                  } catch (err) {
-                    if (signal.aborted) throw err;
-                    accepted = false;
-                  }
+                  // A lost or mismatched steer receipt cannot prove non-delivery; never replay the turn.
+                  const sent = Promise.resolve(client.request('turn/steer', {
+                    threadId,
+                    expectedTurnId,
+                    input: extraSerialized.input,
+                  }));
+                  // Keep a sink: raceAbort does not subscribe once the signal is already aborted.
+                  sent.catch(() => {});
+                  const receipt = await raceAbort(sent, signal);
+                  if (receipt?.turnId !== expectedTurnId) throw badProtocol('turn/steer without a matching turn id');
                 }
               }
               if (accepted) {

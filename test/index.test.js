@@ -566,22 +566,24 @@ test('apply reports the current agent accumulated native usage and speed without
       for await (const chunk of env.adapters[0].adapter.stream({ provider: 'codex-cli-native', model: 'gpt-5-codex', sessionId: agent.session.id, signal, messages })) chunks.push(chunk);
       assert.deepEqual(chunks.filter(chunk => chunk.type === 'usage').map(chunk => [chunk.usage.totalTokens, chunk.usage.outputTokens]), [[140, 40], [220, 60]]);
     };
-    const assertMeter = async (signal, total, output) => {
+    const assertMeter = async (signal, total, output, cacheRead) => {
       const res = await env.commands[0].handler({ agent, signal });
       assert.equal(res.kind, 'success');
       const meter = new RegExp(`最近原生轮次实测：合计 ${total} token · 输出 ${output} token · 均速 (\\d+\\.\\d) tok\\/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率）`).exec(res.text);
       assert.ok(meter && Number(meter[1]) > 0, res.text);
+      // These samples are 30/160 and 60/320; both display as 18.8%.
+      assert.ok(res.text.includes(`输入缓存读取 ${cacheRead} token（命中 18.8%）`), res.text);
     };
     const firstSignal = new AbortController().signal;
     await runStep(1, firstSignal);
-    await assertMeter(firstSignal, 220, 60);
+    await assertMeter(firstSignal, 220, 60, 30);
     // A second step in the same turn re-reports 140→220 on a fresh thread: add it to the 220 already measured.
     const secondSignal = new AbortController().signal;
     await runStep(1, secondSignal);
-    await assertMeter(secondSignal, 440, 120);
+    await assertMeter(secondSignal, 440, 120, 60);
     const nextTurnSignal = new AbortController().signal;
     await runStep(2, nextTurnSignal);
-    await assertMeter(nextTurnSignal, 220, 60);
+    await assertMeter(nextTurnSignal, 220, 60, 30);
     const otherRes = await env.commands[0].handler({ agent: other, signal: nextTurnSignal });
     assert.equal(otherRes.kind, 'success');
     assert.doesNotMatch(otherRes.text, /最近原生轮次实测/);

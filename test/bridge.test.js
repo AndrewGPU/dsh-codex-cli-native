@@ -2187,6 +2187,10 @@ test('bridge surfaces structuredContent beside empty text and marks additionalCo
     { result: { type: 'audio', data: imagePayload }, expected: [{ type: 'text', text: '[audio content omitted]' }] },
     { result: { type: 'resource', resource: { uri: 'file:///x', blob: new Uint8Array([1, 2, 3]) } }, expected: [{ type: 'text', text: '[resource content omitted]' }] },
     { result: { data: 'ordinary-value', url: 'https://example.test/api' }, expected: [{ type: 'text', text: '{"data":"ordinary-value","url":"https://example.test/api"}' }] },
+    { result: { content: [{ type: 'text', text: '' }], structuredContent: { type: 'resource', resource: { uri: 'file:///x', blob: imagePayload, text: '有效文本' } } }, expected: [{ type: 'text', text: '有效文本' }] },
+    { result: { content: [{ type: 'resource', resource: { uri: 'file:///x', blob: imagePayload, text: '有效文本' } }] }, expected: [{ type: 'text', text: '有效文本' }] },
+    { result: { structuredContent: { type: 'resource', resource: { uri: 'file:///x', blob: imagePayload } } }, expected: [{ type: 'text', text: '[resource content omitted]' }] },
+    { result: { structuredContent: { type: 'resource', resource: { uri: 'file:///x', blob: imagePayload, text: ' \t' } } }, expected: [{ type: 'text', text: '[resource content omitted]' }] },
   ];
   let idx = 0;
   const liveTools = [{ name: 'empty_text_tool', description: 'Empty', parameters: { type: 'object', properties: {} } }];
@@ -2665,5 +2669,103 @@ test('relay rejects non-HTTP(S) upstream protocols and strips hop-by-hop respons
     await bridge.close();
     upstream.closeAllConnections?.();
     await new Promise(r => upstream.close(r));
+  }
+});
+
+test('bridge keeps only original root declarations, including run_code, on one route', async () => {
+  const tool = (name, description = name) => ({ name, description, parameters: { type: 'object', properties: {} } });
+  const alpha = { name: 'alpha_tool' };
+  const beta = { name: 'beta_tool' };
+  const betaReplacement = { name: 'beta_tool' };
+  const gamma = { name: 'gamma_tool' };
+  const runCode = { name: 'run_code' };
+  const runCodeReplacement = { name: 'run_code' };
+  const runCodeSchema = tool('run_code', 'Execute a program');
+  const agent = { id: 'agent_root' };
+  const declared = new Set([alpha, beta, gamma]);
+  const ptcDeclared = new Set([runCode]);
+  let root = [beta, gamma, alpha];
+  let legacy = false;
+  const queries = [];
+  const executions = [];
+  const bridge = createBridge({
+    getTools: () => ({
+      ...(legacy ? { schemas: () => [tool('legacy_tool')] } : {}),
+      getAll(queried) {
+        queries.push(queried);
+        return root;
+      },
+      async execute(input) {
+        executions.push(input.name);
+        return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'ran' }] } }] };
+      },
+    }),
+  });
+  const step = (extra = {}) => ({
+    agent,
+    signal: new AbortController().signal,
+    runInInitiator: fn => fn(),
+    ...extra,
+  });
+  const declares = definition => declared.has(definition);
+  let id = 0;
+  const namesOf = async mcpUrl => {
+    const listed = await httpPostJson(mcpUrl, { jsonrpc: '2.0', id: ++id, method: 'tools/list', params: {} });
+    return listed.json.result.tools.map(entry => entry.name);
+  };
+  const call = (mcpUrl, name) => httpPostJson(mcpUrl, {
+    jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: {} },
+  });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    const { mcpUrl } = route;
+    bridge.bindRoute(route.token, {
+      schemas: [tool('alpha_tool', 'alpha face'), tool('beta_tool', 'beta face')],
+      step: step({ toolStep: { agent, declares } }),
+    });
+    const listed = await httpPostJson(mcpUrl, { jsonrpc: '2.0', id: ++id, method: 'tools/list', params: {} });
+    assert.deepEqual(listed.json.result.tools.map(entry => entry.name), ['alpha_tool', 'beta_tool']);
+    assert.equal(listed.json.result.tools[0].description, 'alpha face');
+    assert.equal(queries.length, 2, 'one root query per refresh, not per tool');
+    assert.equal((await call(mcpUrl, 'alpha_tool')).json.result.isError, undefined);
+    assert.deepEqual(executions, ['alpha_tool']);
+    assert.equal((await call(mcpUrl, 'gamma_tool')).json.result.isError, true, 'a declared tool outside the requested face is not callable');
+
+    root = [betaReplacement, alpha, gamma];
+    assert.deepEqual(await namesOf(mcpUrl), ['alpha_tool']);
+    assert.equal((await call(mcpUrl, 'beta_tool')).json.result.isError, true, 'a same-name replacement is not callable');
+    root = [betaReplacement, gamma];
+    assert.deepEqual(await namesOf(mcpUrl), []);
+    assert.equal((await call(mcpUrl, 'alpha_tool')).json.result.isError, true, 'an original removed from the root is not callable');
+    assert.deepEqual(executions, ['alpha_tool']);
+
+    root = [runCode];
+    bridge.bindRoute(route.token, {
+      schemas: [runCodeSchema],
+      step: step({ toolStep: { agent, declares: definition => ptcDeclared.has(definition) } }),
+    });
+    assert.deepEqual(await namesOf(mcpUrl), ['run_code']);
+    assert.equal((await call(mcpUrl, 'run_code')).json.result.isError, undefined);
+    root = [gamma];
+    assert.deepEqual(await namesOf(mcpUrl), [], 'replacing run_code with an ordinary tool publishes nothing');
+    root = [runCodeReplacement];
+    assert.deepEqual(await namesOf(mcpUrl), [], 'a same-name run_code entry does not keep the old schema');
+    assert.equal((await call(mcpUrl, 'run_code')).json.result.isError, true);
+    assert.deepEqual(executions, ['alpha_tool', 'run_code']);
+
+    bridge.bindRoute(route.token, { schemas: [tool('alpha_tool'), tool('beta_tool')], step: step() });
+    assert.deepEqual(await namesOf(mcpUrl), ['alpha_tool', 'beta_tool'], 'an incomplete root interface keeps the requested face');
+    bridge.bindRoute(route.token, { schemas: [runCodeSchema], step: step() });
+    assert.deepEqual(await namesOf(mcpUrl), ['run_code'], 'an incomplete interface keeps the transport shortcut');
+
+    const beforeLegacy = queries.length;
+    legacy = true;
+    bridge.bindRoute(route.token, { schemas: [tool('stale_tool')], step: step() });
+    assert.deepEqual(await namesOf(mcpUrl), ['legacy_tool']);
+    bridge.bindRoute(route.token, { schemas: [runCodeSchema], step: step({ toolSet: { id: 'ts_old' } }) });
+    assert.deepEqual(await namesOf(mcpUrl), ['run_code'], 'schemas() hosts keep the transport shortcut');
+    assert.equal(queries.length, beforeLegacy, 'legacy schemas() does not query the root');
+  } finally {
+    await bridge.close();
   }
 });

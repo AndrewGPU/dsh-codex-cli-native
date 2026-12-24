@@ -627,11 +627,17 @@ function isPureStructuredMedia(value) {
   if ([value.data, value.blob, resource?.data, resource?.blob].some(payload =>
     typeof payload === 'string' && !(/^\s*data:/i.test(payload)
       || (payload.length >= 256 && /^[A-Za-z0-9+/]+={0,2}$/.test(payload))))) return false;
+  // Only a resource may carry a non-data URI. A `text` key, when present, must be a string;
+  // a non-string text or any other type keeps the original rejection.
+  const resourceHasStringText = value.type === 'resource' && typeof resource?.text === 'string';
   if (resource != null && (
     typeof resource !== 'object'
     || typeof resource.toJSON === 'function'
-    || !Reflect.ownKeys(resource).every(key => ['blob', 'data', 'uri', 'mimeType', 'mediaType'].includes(key))
-    || (typeof resource.uri === 'string' && !/^\s*data:/i.test(resource.uri))
+    || !Reflect.ownKeys(resource).every(key => (
+      ['blob', 'data', 'uri', 'mimeType', 'mediaType'].includes(key)
+      || (key === 'text' && resourceHasStringText)
+    ))
+    || (typeof resource.uri === 'string' && !/^\s*data:/i.test(resource.uri) && value.type !== 'resource')
   )) return false;
   const attachment = value.attachment;
   return attachment == null || (
@@ -639,6 +645,15 @@ function isPureStructuredMedia(value) {
     && typeof attachment.toJSON !== 'function'
     && Reflect.ownKeys(attachment).every(key => key === 'name')
   );
+}
+
+// Same readable-text rule as additionalContexts: keep a real resource text, and treat blank or
+// data: text as absent so the caller can emit a placeholder instead of the encoded payload.
+function readableResourceText(value) {
+  const resourceText = value?.type === 'resource' ? value.resource?.text : undefined;
+  return typeof resourceText === 'string' && resourceText.trim() && !/^\s*data:/i.test(resourceText)
+    ? resourceText
+    : '';
 }
 
 function extractResultText(result) {
@@ -664,7 +679,7 @@ function extractResultText(result) {
   const structured = result.structuredContent;
   if (structured !== undefined && structured !== null) {
     if (typeof structured === 'string') return structured;
-    if (isPureStructuredMedia(structured)) return omittedBinaryPlaceholder(structured);
+    if (isPureStructuredMedia(structured)) return readableResourceText(structured) || omittedBinaryPlaceholder(structured);
     try {
       return JSON.stringify(structured);
     } catch {
@@ -672,6 +687,7 @@ function extractResultText(result) {
     }
   }
   if (firstOmitted) return firstOmitted;
+  if (isPureStructuredMedia(result)) return readableResourceText(result) || omittedBinaryPlaceholder(result);
   if (isOmittedBinaryContext(result, false)) return omittedBinaryPlaceholder(result);
   try {
     return JSON.stringify(result);
@@ -778,6 +794,8 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
           // Raw binary/blob image blocks must never fall through to extractResultText JSON.
           omittedDataImage = true;
         }
+      } else if (block.type === 'resource' && isPureStructuredMedia(block)) {
+        items.push({ type: 'text', text: readableResourceText(block) || omittedBinaryPlaceholder(block) });
       } else if (
         typeof block.data === 'string'
         || ArrayBuffer.isView(block.data)
@@ -843,10 +861,7 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
         if (typeof ctxBlock.text === 'string' && ctxBlock.text.trim()) extraText = ctxBlock.text;
         else if (typeof ctxBlock.output === 'string' && ctxBlock.output.trim()) extraText = ctxBlock.output;
         else if (structuredMedia) {
-          const resourceText = structured.type === 'resource' ? structured.resource?.text : null;
-          extraText = typeof resourceText === 'string' && resourceText.trim() && !/^\s*data:/i.test(resourceText)
-            ? resourceText
-            : omittedBinaryPlaceholder(structured);
+          extraText = readableResourceText(structured) || omittedBinaryPlaceholder(structured);
         } else if (structured != null) {
           extraText = extractResultText({ structuredContent: structured });
         }
@@ -1125,12 +1140,8 @@ export function createBridge({
     cachedBili = { value: null, until: 0, override: '' };
   }
 
-  // DSH reserves `run_code` as the PTC (program-to-call) presentation transport: the tools registry
-  // refuses that name outright, so it can never come back from a registry query and can only reach
-  // the bridge through the host's own model face (`route.schemas`). Resolving a PTC surface from the
-  // registry would publish every direct tool while hiding the one the model is allowed to call,
-  // which deadlocks every turn (`only \`run_code\` is callable directly`). A face carrying transport
-  // names is therefore published verbatim; the registry cannot describe it.
+  // Older schemas() registries refuse the reserved run_code name, so their transport face stays
+  // verbatim. Resolving it from that projection would hide run_code and list every direct tool.
   const PRESENTATION_TRANSPORT_TOOL_NAMES = new Set(
     (Array.isArray(presentationTransportTools) ? presentationTransportTools : [])
       .filter(name => typeof name === 'string' && name),
@@ -1170,10 +1181,39 @@ export function createBridge({
     return route.authorizedNarrowed ? [] : live;
   }
 
+  // A complete root interface (no schemas(), getAll + declares + owner) names definitions that are
+  // still this step's original objects, including run_code. Those names only narrow route.schemas.
+  // undefined: interface incomplete, keep the schemas()/transport fallback. null: the query threw
+  // or was not a list, so publish nothing instead of restoring a replaced entry.
+  function liveDeclaredNames(route, toolsSvc, agent) {
+    if (!toolsSvc || typeof toolsSvc.schemas === 'function' || typeof toolsSvc.getAll !== 'function') return undefined;
+    const toolStep = route.step?.toolStep;
+    const owner = toolStep?.agent;
+    if (typeof toolStep?.declares !== 'function' || owner == null || (agent != null && agent !== owner)) return undefined;
+    try {
+      const definitions = toolsSvc.getAll(owner);
+      if (!Array.isArray(definitions)) return null;
+      const names = new Set();
+      for (const definition of definitions) {
+        const name = definition?.name;
+        if (typeof name !== 'string' || !name || toolStep.declares(definition) !== true) continue;
+        names.add(name);
+      }
+      return names;
+    } catch {
+      return null;
+    }
+  }
+
   function resolveLiveSchemas(route) {
     const toolsSvc = getTools?.();
     const agent = route.step?.agent ?? (route.sessionId ? resolveAgent?.(route.sessionId) : undefined);
     const authorized = Array.isArray(route.schemas) ? route.schemas : [];
+    const declared = liveDeclaredNames(route, toolsSvc, agent);
+    if (declared instanceof Set) return authorized.filter(schema => declared.has(toolSchemaName(schema)));
+    if (declared === null) return [];
+    // schemas() and incomplete hosts still publish a transport face verbatim. A complete root
+    // already filtered run_code above.
     const authorizedNames = authorizedToolNames(authorized);
     for (const name of authorizedNames) {
       if (PRESENTATION_TRANSPORT_TOOL_NAMES.has(name)) return authorized;
