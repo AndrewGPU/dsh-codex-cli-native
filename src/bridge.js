@@ -554,10 +554,14 @@ function isDeferredError(err, messageText) {
 
 function isCapabilityNotSelected(err, messageText) {
   for (const node of errorChain(err)) {
+    // 0.4 puts the code on error.info. Match that field only; info.reason stays private
+    // and must not affect this hint or the deferred/denied checks.
+    const infoCode = node.info && typeof node.info === 'object' ? upperString(node.info.code) : '';
     if (
       upperString(node.code) === CAPABILITY_NOT_SELECTED_CODE
       || upperString(node.errorCode) === CAPABILITY_NOT_SELECTED_CODE
       || upperString(node.reason) === CAPABILITY_NOT_SELECTED_CODE
+      || infoCode === CAPABILITY_NOT_SELECTED_CODE
     ) {
       return true;
     }
@@ -673,6 +677,29 @@ function pureReadableResourceText(value) {
   return value?.type === 'resource' && isPureStructuredMedia(value) ? readableResourceText(value) : '';
 }
 
+function isPlainRecord(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || ArrayBuffer.isView(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+// Native successes own `value` (including null) beside `content`. That value, `meta`, and
+// non-text blocks (reasoning, tool-call, tool-addition, tool-removal) are not model text.
+function isHostSuccessEnvelope(result) {
+  return result?.isError === false
+    && Array.isArray(result.content)
+    && Object.hasOwn(result, 'value')
+    && isPlainRecord(result);
+}
+
+// Native failures with no visible body contribute error.message only. error.info stays private.
+function hostFailureMessage(result) {
+  if (result?.isError !== true || !Array.isArray(result.content)) return undefined;
+  const error = result.error;
+  if (typeof error?.message !== 'string' || !isPlainRecord(result) || !isPlainRecord(error)) return undefined;
+  return error.message;
+}
+
 function extractResultText(result) {
   if (result == null) return '';
   if (typeof result === 'string') return result;
@@ -706,6 +733,11 @@ function extractResultText(result) {
   if (firstOmitted) return firstOmitted;
   if (isPureStructuredMedia(result)) return readableResourceText(result) || omittedBinaryPlaceholder(result);
   if (isOmittedBinaryContext(result, false)) return omittedBinaryPlaceholder(result);
+  // No visible text/output/structuredContent. Host envelopes must not fall through to a
+  // whole-object JSON dump; ordinary objects without isError still stringify in full.
+  if (isHostSuccessEnvelope(result)) return '';
+  const failureMessage = hostFailureMessage(result);
+  if (failureMessage !== undefined) return failureMessage;
   try {
     return JSON.stringify(result);
   } catch {
@@ -727,29 +759,28 @@ function requestImageTarget(width, height, maxBytes) {
   };
 }
 
-// One short marker for a result file or an additional-context image. The host
-// lookup and the execution-environment mapping share one try, and the attachment
-// service stays the receiver. A missing attachment, a blank path, or a failed
-// mapping keeps the original marker. Never read a path off the content block.
+// Shared host lookup for a file marker, an offloaded image, or an additional-context image.
+// Mapping failure yields '' so the marker never keeps the host path or a thrown message.
+function mappedReadonlyPath(read, attachment, attachments, mapHostPath) {
+  if (!attachment || typeof read !== 'function' || typeof mapHostPath !== 'function') return '';
+  try {
+    const hostPath = read.call(attachments, attachment);
+    const mapped = typeof hostPath === 'string' && hostPath.trim() ? mapHostPath(hostPath) : '';
+    return typeof mapped === 'string' && mapped.trim() ? mapped : '';
+  } catch {
+    return '';
+  }
+}
+
 function readonlyAttachmentText(kind, attachment, attachments, mapHostPath) {
   const file = kind === 'file';
   const name = attachment?.name || (file ? 'file' : 'image');
   const label = file
     ? `File "${name}" (${attachment?.bytes ?? 0} bytes)`
-    : `Image "${name}"`;
+    : `Image ${JSON.stringify(name)}`;
   const read = file ? attachments?.fileHostPath : attachments?.imageHostPath;
-  let located = '';
-  if (attachment && typeof read === 'function' && typeof mapHostPath === 'function') {
-    try {
-      const hostPath = read.call(attachments, attachment);
-      const mapped = typeof hostPath === 'string' && hostPath.trim() ? mapHostPath(hostPath) : '';
-      if (typeof mapped === 'string' && mapped.trim()) {
-        located = `; read-only at ${JSON.stringify(mapped)}`;
-      }
-    } catch {
-      located = '';
-    }
-  }
+  const mapped = mappedReadonlyPath(read, attachment, attachments, mapHostPath);
+  const located = mapped ? `; read-only at ${JSON.stringify(mapped)}` : '';
   return `[${label}${located}]`;
 }
 
@@ -779,13 +810,12 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
         });
       } else if (block.type === 'image') {
         if (block.offloaded === true) {
-          const hostPath = block.attachment && typeof attachments?.imageHostPath === 'function'
-            ? attachments.imageHostPath(block.attachment)
-            : undefined;
+          const mapped = mappedReadonlyPath(attachments?.imageHostPath, block.attachment, attachments, mapHostPath);
+          const name = JSON.stringify(block.attachment?.name || 'image');
           items.push({
             type: 'text',
-            text: text(hostPath)
-              ? `[Image "${block.attachment?.name || 'image'}" offloaded; read-only copy at "${hostPath}"]`
+            text: mapped
+              ? `[Image ${name} offloaded; read-only copy at ${JSON.stringify(mapped)}]`
               : '[image unavailable]',
           });
           continue;
@@ -875,6 +905,9 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
     items.splice(0, items.length, { type: 'text', text: fallbackText });
   } else if (!items.length) {
     items.push({ type: 'text', text: extractResultText(result) });
+  } else if (result?.isError === true && items.every(it => it?.type === 'text' && (typeof it.text !== 'string' || it.text.trim() === ''))) {
+    const failureMessage = hostFailureMessage(result);
+    if (failureMessage !== undefined) items.splice(0, items.length, { type: 'text', text: failureMessage });
   }
   if (Array.isArray(additionalContexts)) {
     for (const ctxBlock of additionalContexts) {

@@ -8,6 +8,7 @@ import {
   MAX_REPLAY_CHARS,
   buildHistoryReplay,
   buildHistoryUnits,
+  elideText,
   estimateTokens,
   historyBudgetTokens,
   splitLeadingInstructions,
@@ -362,4 +363,34 @@ test('newest parallel batch over the budget is fair-shared from the original out
   assert.ok(tight.replay.keptTokens <= 1_000 && tight.outputs[0].output.startsWith(`${TOOL_ERROR_MARKER}\n`) && tight.outputs[0].output.endsWith('测'));
   assert.deepEqual(lengths(tight.outputs[0].output), [2_013]);
   assert.deepEqual(lengths(tight.outputs[1].output), [2_000]);
+});
+
+test('elideText and degraded argument clips retreat one unit off a split surrogate', () => {
+  const emoji = '😀';
+  const sample = at => 'A'.repeat(at) + emoji + 'A'.repeat(498 - at);
+  const keptTail = text => text.slice(text.lastIndexOf('…]\n\n') + 4);
+  const head = elideText(sample(235), 400);
+  const tail = elideText(sample(399), 400);
+  assert.equal(head.isWellFormed() && tail.isWellFormed(), true);
+  assert.equal(head.slice(0, 236), `${'A'.repeat(235)}\n`);
+  assert.equal(keptTail(head), 'A'.repeat(100));
+  assert.match(head, /\[… 165 characters elided by the replay budget; original length 500/);
+  assert.equal(tail.slice(0, 236), 'A'.repeat(236));
+  assert.equal(keptTail(tail), 'A'.repeat(99));
+  assert.equal(tail.includes(emoji), false);
+  assert.match(tail, /\[… 165 characters elided by the replay budget; original length 500/);
+
+  const splitText = itemsOf(buildHistoryUnits([
+    assistantCalls(call('id', 'bash', '{"ok":1}')),
+    toolResult('id', 'yes'),
+    assistantCalls(call('id', 'bash', 'A'.repeat(319) + emoji + 'B'.repeat(181))),
+  ])).filter(item => item.type === 'message').map(item => item.content[0].text).join('\n');
+  assert.equal(splitText.isWellFormed(), true);
+  assert.match(splitText, /A{319} … \[183 chars omitted\]/);
+  const native = JSON.stringify({ cmd: 'A'.repeat(319) + emoji + 'B'.repeat(80) });
+  const nativeCall = itemsOf(buildHistoryUnits([
+    assistantCalls(call('n', 'bash', native)),
+    toolResult('n', 'ok'),
+  ])).find(item => item.type === 'function_call');
+  assert.equal(nativeCall.arguments, native);
 });

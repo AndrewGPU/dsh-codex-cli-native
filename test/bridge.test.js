@@ -912,6 +912,12 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
   const execFile = '/exec/files/notes.txt';
   const hostImage = '/host/images/extra.png';
   const execImage = '/exec/images/extra.png';
+  const hostShot = '/host/images/shot.png';
+  const execShot = '/exec/images/shot.png';
+  const unmappedShot = '/host/images/not-mapped.png';
+  const throwPath = '/host/private/do-not-leak.png';
+  const quotedName = 'q"name';
+  let imageReads = 0;
   const toolsService = {
     schemas: () => [{ name: 'content_tool', description: 'Content', parameters: { type: 'object', properties: {} } }],
     async execute(input) {
@@ -925,8 +931,10 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
               { type: 'file', attachment: { attachmentId: 'ok', name: 'notes.txt', bytes: 12, path: '/block/notes' } },
               { type: 'file', attachment: { attachmentId: 'bad', name: 'bad.bin', bytes: 4, path: '/block/bad' } },
               { type: 'image', url: 'https://example.test/pic.png' },
-              { type: 'image', attachment: { attachmentId: 'att_known', name: 'shot.png' }, offloaded: true },
+              { type: 'image', attachment: { attachmentId: 'att_known', name: quotedName }, offloaded: true },
               { type: 'image', attachment: { attachmentId: 'att_unknown' }, offloaded: true },
+              { type: 'image', attachment: { attachmentId: 'att_unmap', name: 'plain.png' }, offloaded: true },
+              { type: 'image', attachment: { attachmentId: 'att_throw', name: 'bad.png' }, offloaded: true },
               { type: 'audio', data: binaryPayload },
               { type: 'blob', data: binaryPayload },
             ],
@@ -944,20 +952,21 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
   };
   const attachments = {
     hostFiles: { ok: hostFile },
-    hostImages: { att_known: '/tmp/readonly-shot.png', img: hostImage },
+    hostImages: { att_known: hostShot, att_unmap: unmappedShot, img: hostImage },
     fileHostPath(ref) {
       if (ref?.attachmentId === 'bad') throw new Error('bad ref');
       return this.hostFiles[ref?.attachmentId];
     },
     imageHostPath(ref) {
+      if (ref?.attachmentId === 'att_throw') throw new Error(`lookup failed ${throwPath}`);
       return this.hostImages[ref?.attachmentId];
     },
-    async readImageRequest() { throw new Error('must not be called for offloaded images'); },
+    async readImageRequest() { imageReads += 1; throw new Error('must not be called for offloaded images'); },
   };
   const bridge = createBridge({
     getTools: () => toolsService,
     getAttachments: () => attachments,
-    mapHostPath: hostPath => hostPath === hostFile ? execFile : hostPath === hostImage ? execImage : undefined,
+    mapHostPath: hostPath => hostPath === hostFile ? execFile : hostPath === hostImage ? execImage : hostPath === hostShot ? execShot : undefined,
   });
   try {
     const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
@@ -973,7 +982,9 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
       { type: 'text', text: `[File "notes.txt" (12 bytes); read-only at ${JSON.stringify(execFile)}]` },
       { type: 'text', text: '[File "bad.bin" (4 bytes)]' },
       { type: 'text', text: '[Image URL: https://example.test/pic.png]' },
-      { type: 'text', text: '[Image "shot.png" offloaded; read-only copy at "/tmp/readonly-shot.png"]' },
+      { type: 'text', text: `[Image ${JSON.stringify(quotedName)} offloaded; read-only copy at ${JSON.stringify(execShot)}]` },
+      { type: 'text', text: '[image unavailable]' },
+      { type: 'text', text: '[image unavailable]' },
       { type: 'text', text: '[image unavailable]' },
       { type: 'text', text: '[audio content omitted]' },
       { type: 'text', text: '[blob content omitted]' },
@@ -981,7 +992,9 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
     ]);
     // A JSON.stringify fallback would push the whole base64 payload into the model context.
     assert.ok(!call.raw.includes('QUJDQUJD'), 'binary payload must not leak into the tool result');
-    assert.ok(!call.raw.includes(hostFile) && !call.raw.includes(hostImage));
+    assert.equal(imageReads, 0, 'offloaded images must not be read');
+    assert.ok(!call.raw.includes(hostFile) && !call.raw.includes(hostImage) && !call.raw.includes(hostShot) && !call.raw.includes(unmappedShot));
+    assert.ok(!call.raw.includes(throwPath) && !call.raw.includes('lookup failed'));
     assert.ok(!call.raw.includes('/block/') && !call.raw.includes('do-not-show') && !call.raw.includes('private-reasoning'));
   } finally {
     await bridge.close();
@@ -1114,6 +1127,23 @@ test('bridge appends a next-turn hint when a tool reports CAPABILITY_NOT_SELECTE
     schemas: () => [{ name: 'cap_tool', description: 'Cap', parameters: { type: 'object', properties: {} } }],
     async execute(input) {
       if (input.arguments?.mode === 'throw') throw new Error('CAPABILITY_NOT_SELECTED: tool not available');
+      if (input.arguments?.mode === 'info' || input.arguments?.mode === 'reason-only') {
+        return {
+          results: [{
+            callId: input.callId,
+            result: {
+              isError: true,
+              content: [],
+              error: {
+                message: 'not selected',
+                info: input.arguments.mode === 'info'
+                  ? { name: 'X', code: 'CAPABILITY_NOT_SELECTED', reason: 'PRIVATE' }
+                  : { name: 'X', code: 'OTHER', reason: 'CAPABILITY_NOT_SELECTED' },
+              },
+            },
+          }],
+        };
+      }
       return {
         results: [{
           callId: input.callId,
@@ -1141,6 +1171,19 @@ test('bridge appends a next-turn hint when a tool reports CAPABILITY_NOT_SELECTE
     });
     assert.equal(thrown.json.result.isError, true);
     assert.ok(thrown.json.result.content[0].text.endsWith(hint));
+
+    const info = await httpPostJson(route.mcpUrl, {
+      jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'cap_tool', arguments: { mode: 'info' } },
+    });
+    assert.equal(info.json.result.isError, true);
+    assert.equal(info.json.result.content[0].text, `not selected\n${hint}`);
+    assert.ok(!info.raw.includes('PRIVATE'));
+
+    const reasonOnly = await httpPostJson(route.mcpUrl, {
+      jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'cap_tool', arguments: { mode: 'reason-only' } },
+    });
+    assert.equal(reasonOnly.json.result.isError, true);
+    assert.equal(reasonOnly.json.result.content[0].text, 'not selected');
   } finally {
     await bridge.close();
   }
@@ -2311,6 +2354,13 @@ test('bridge surfaces structuredContent beside empty text and marks additionalCo
     { result: { structuredContent: { type: 'resource', note: 'keep-me', resource: { text: `data:application/octet-stream;base64,${'QQQQ'.repeat(80)}` } } }, expected: [{ type: 'text', text: JSON.stringify({ type: 'resource', note: 'keep-me', resource: { text: `data:application/octet-stream;base64,${'QQQQ'.repeat(80)}` } }) }] },
     { result: { structuredContent: { type: 'resource', resource: { uri: 'file:///x', blob: imagePayload, text: ' \t' } } }, expected: [omit] },
     { result: { structuredContent: { type: 'resource', resource: { uri: 'file:///x', blob: imagePayload, text: prose } } }, expected: [{ type: 'text', text: prose }] },
+    { result: { isError: false, value: null, content: [], meta: { secret: 'HOST_META' } }, expected: [{ type: 'text', text: '' }] },
+    { result: { isError: false, value: 'HOST_VALUE', content: [{ type: 'reasoning', text: 'REASON_SECRET' }, { type: 'tool-call', id: 'c', name: 'bash', arguments: '{"a":"TOOL_CALL_SECRET"}' }, { type: 'tool-addition', toolName: 'added' }, { type: 'tool-removal', toolName: 'removed' }] }, expected: [{ type: 'text', text: '' }] },
+    { result: { isError: true, error: { message: 'readable failure', info: { reason: 'INFO_REASON', code: 'OTHER' } }, content: [], meta: { secret: 'HOST_META' } }, expected: [{ type: 'text', text: 'readable failure' }], isError: true },
+    { result: { isError: true, error: { message: 'from-error', info: { reason: 'INFO_REASON' } }, content: [], text: 'from-text', output: 'from-output' }, expected: [{ type: 'text', text: 'from-text' }], isError: true },
+    { result: { isError: true, error: { message: 'from-error', info: { reason: 'INFO_REASON' } }, content: [{ type: 'text', text: '   ' }] }, expected: [{ type: 'text', text: 'from-error' }], isError: true },
+    { result: { isError: true, error: { message: 'from-error', info: { reason: 'INFO_REASON' } }, content: [{ type: 'text', text: 'shown' }] }, expected: [{ type: 'text', text: 'shown' }], isError: true },
+    { result: { content: [], value: 'BUSINESS_VALUE', metadata: { secret: 'BIZ_META' }, label: 'custom' }, expected: [{ type: 'text', text: JSON.stringify({ content: [], value: 'BUSINESS_VALUE', metadata: { secret: 'BIZ_META' }, label: 'custom' }) }] },
   ];
   let idx = 0;
   const liveTools = [{ name: 'empty_text_tool', description: 'Empty', parameters: { type: 'object', properties: {} } }];
@@ -2332,7 +2382,9 @@ test('bridge surfaces structuredContent beside empty text and marks additionalCo
     for (const [i, c] of cases.entries()) {
       const call = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: i + 1, method: 'tools/call', params: { name: 'empty_text_tool', arguments: {} } });
       assert.deepEqual(call.json.result.content, c.expected);
+      if (c.isError) assert.equal(call.json.result.isError, true, `case ${i} must stay a tool error`);
       assert.ok(!call.raw.includes(imagePayload), `case ${i} must never leak image base64`);
+      assert.ok(!call.raw.includes('HOST_META') && !call.raw.includes('HOST_VALUE') && !call.raw.includes('REASON_SECRET') && !call.raw.includes('TOOL_CALL_SECRET') && !call.raw.includes('INFO_REASON'), `case ${i} leaked a host-only field`);
     }
   } finally {
     await bridge.close();

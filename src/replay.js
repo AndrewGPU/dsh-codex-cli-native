@@ -83,13 +83,23 @@ function elideMarker(removed, original) {
   return `\n\n[… ${removed} characters elided by the replay budget; original length ${original} …]\n\n`;
 }
 
+/** True when an exclusive cut index sits between a high and low surrogate. */
+function cutsSurrogate(text, index) {
+  return index > 0 && index < text.length
+    && (text.charCodeAt(index - 1) & 0xfc00) === 0xd800
+    && (text.charCodeAt(index) & 0xfc00) === 0xdc00;
+}
+
 /** Deterministic middle elision of free text with an explicit, model-visible marker. */
 export function elideText(text, maxChars) {
   if (typeof text !== 'string' || text.length <= maxChars) return text;
   const tail = Math.min(ELIDE_TAIL_CHARS, Math.floor(maxChars / 4));
-  const head = Math.max(0, maxChars - tail - 64);
-  const removed = text.length - head - tail;
-  return `${text.slice(0, head)}${elideMarker(removed, text.length)}${text.slice(text.length - tail)}`;
+  let head = Math.max(0, maxChars - tail - 64);
+  let tailStart = text.length - tail;
+  if (cutsSurrogate(text, head)) head -= 1;
+  if (cutsSurrogate(text, tailStart)) tailStart += 1;
+  const removed = tailStart - head;
+  return `${text.slice(0, head)}${elideMarker(removed, text.length)}${text.slice(tailStart)}`;
 }
 
 function imageMarker(block, imageIndex) {
@@ -363,7 +373,8 @@ export function buildHistoryUnits(messages) {
 
 function clipArgs(argsText, maxChars = 400) {
   if (typeof argsText !== 'string' || argsText.length <= maxChars) return argsText;
-  const head = Math.max(0, maxChars - 80);
+  let head = Math.max(0, maxChars - 80);
+  if (cutsSurrogate(argsText, head)) head -= 1;
   return `${argsText.slice(0, head)} … [${argsText.length - head} chars omitted]`;
 }
 

@@ -2189,10 +2189,22 @@ function canResume(entry, fingerprint, messages, snapshots, reuse) {
   if (!prefixDigest || entry.fingerprint.prefixDigest !== prefixDigest) return null;
   const assistantMsg = messages[baseCount];
   if (assistantMsg?.role !== 'assistant' || !Array.isArray(assistantMsg.content)) return null;
-  const assistantCallIds = new Set(
-    assistantMsg.content.filter(b => b?.type === 'tool-call' && text(b.id)).map(b => b.id),
-  );
-  if (!entry.pendingCalls.every(tc => assistantCallIds.has(tc.callId))) return null;
+  // One parked call consumes one block: id, the already-mapped tool name, and the
+  // original argument text. Text and reasoning blocks are ignored. No JSON
+  // normalization; the host stores that text. Delete each match so a repeated parked
+  // id cannot be answered from a different history block of the same length.
+  const assistantCalls = new Map();
+  for (const block of assistantMsg.content) {
+    if (block?.type !== 'tool-call') continue;
+    if (!text(block.id) || !text(block.name) || typeof block.arguments !== 'string' || assistantCalls.has(block.id)) return null;
+    assistantCalls.set(block.id, block);
+  }
+  for (const tc of entry.pendingCalls) {
+    const block = assistantCalls.get(tc.callId);
+    if (block?.name !== tc.tool || block.arguments !== tc.argumentsJson) return null;
+    assistantCalls.delete(tc.callId);
+  }
+  if (assistantCalls.size !== 0) return null;
   const trailing = messages.slice(baseCount + 1);
   if (trailing.length < entry.pendingCalls.length) return null;
   const toolSlice = trailing.slice(0, entry.pendingCalls.length);

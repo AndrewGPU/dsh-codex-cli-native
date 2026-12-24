@@ -2373,6 +2373,31 @@ test('canResume rejects mid-loop system, tool schema, or prefix history edits an
   assert.equal(rHist.find(c => c.type === 'text-delta').text, 'fresh-5');
   assert.equal(mocks[4].closeCalls, 1);
 
+  const editedCalls = [
+    ['renamed', [{ type: 'tool-call', id: 'c1', name: 't2', arguments: '{}' }]],
+    ['args', [{ type: 'tool-call', id: 'c1', name: 't1', arguments: '{"a":1}' }]],
+    ['dup', [
+      { type: 'tool-call', id: 'c1', name: 't1', arguments: '{}' },
+      { type: 'tool-call', id: 'c1', name: 't1', arguments: '{}' },
+    ]],
+    ['extra', [
+      { type: 'tool-call', id: 'c1', name: 't1', arguments: '{}' },
+      { type: 'tool-call', id: 'c2', name: 't1', arguments: '{}' },
+    ]],
+  ];
+  for (const [label, calls] of editedCalls) {
+    await collect(adapter.stream(baseOptions({ sessionId: `fp_${label}`, tools: [toolSchema('t1')] })));
+    const parked = mocks.at(-1);
+    const resumed = await collect(adapter.stream(baseOptions({
+      sessionId: `fp_${label}`,
+      tools: [toolSchema('t1')],
+      messages: [...baseOptions().messages, { role: 'assistant', content: calls }, resumeSuffix[1]],
+    })));
+    assert.equal(resumed.find(chunk => chunk.type === 'text-delta').text, `fresh-${mocks.length - 1}`, label);
+    assert.equal(parked.toolReplies.length, 0, label);
+    assert.equal(parked.closeCalls, 1, label);
+  }
+
   // 2. Concurrent dispose() during parkSession eviction closes both evicted AND newly parked entries
   let releaseSlowClose;
   const raceMocks = [];
