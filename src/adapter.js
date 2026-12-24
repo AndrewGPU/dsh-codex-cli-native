@@ -380,15 +380,41 @@ function priceTextOnlyText(ref) {
   return `[image omitted because this model accepts text only; attachment sha256:${digest}]`;
 }
 
-function priceOffloadedText(ref, access) {
-  if (typeof dshLlm.offloadedImageText === 'function') {
-    try { return dshLlm.offloadedImageText(ref, access); } catch { /* use fallback */ }
+const OFFLOADED_SHORT = '[image offloaded]';
+
+// A missing mapper, a blank result, or a mapper failure is "no execution path".
+// Never substitute the host path, and never surface the mapper's own message.
+function executionPath(mapHostPath, hostPath) {
+  if (typeof mapHostPath !== 'function') return undefined;
+  let mapped;
+  try { mapped = mapHostPath(hostPath); } catch { return undefined; }
+  return typeof mapped === 'string' && mapped.trim() ? mapped : undefined;
+}
+
+// quiet: pricing and a parked resume swallow a lookup error. User input rethrows it unchanged.
+// A lookup that succeeds can still fail inside offloadedImageText for a legacy name/id ref;
+// that render failure drops the path instead of printing the host path or failing the turn.
+function offloadedVisibleText(ref, attachments, mapHostPath, quiet) {
+  const fallback = () => {
+    if (!ref || typeof dshLlm.offloadedImageText !== 'function') return OFFLOADED_SHORT;
+    try { return dshLlm.offloadedImageText(ref); } catch { return OFFLOADED_SHORT; }
+  };
+  if (!ref || typeof dshLlm.offloadedImageText !== 'function' || typeof dshLlm.resolveImageAttachmentAccess !== 'function') {
+    return OFFLOADED_SHORT;
   }
-  const { identity } = imageRefTextParts(ref);
-  const base = `[image omitted to fit request image limits; ${identity}.`;
-  return text(access?.readonlyPath)
-    ? `${base} Normalized copy (read-only; may be resized or re-encoded): ${JSON.stringify(access.readonlyPath)}.`
-    : `${base} No local normalized image path is available; ask the user to attach it again if needed.]`;
+  if (typeof attachments?.imageHostPath !== 'function') return fallback();
+  let access;
+  try {
+    access = dshLlm.resolveImageAttachmentAccess(
+      attachments,
+      hostPath => executionPath(mapHostPath, hostPath),
+      ref,
+    );
+  } catch (error) {
+    if (!quiet) throw error;
+    return fallback();
+  }
+  try { return dshLlm.offloadedImageText(ref, access); } catch { return fallback(); }
 }
 
 function priceHandleText(ref, version, access) {
@@ -480,7 +506,7 @@ function splitOversizedHistory(history, itemStrings) {
   };
 }
 
-async function serialize({ messages, system }, { attachments, imageDetail, hasTools, useMcpTools = false, plainSingleUser = false, plainMultiUser = false, signal } = {}) {
+async function serialize({ messages, system }, { attachments, imageDetail, hasTools, useMcpTools = false, plainSingleUser = false, plainMultiUser = false, signal, mapHostPath } = {}) {
   if (!Array.isArray(messages)) throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
   const maxBytes = perImageMaxBytes(countNonOffloadedImages(messages));
   const systemText = system ? [system] : [], history = [], imageInputs = [];
@@ -503,8 +529,7 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
         case 'image':
           if (role === 'system') throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
           if (block.offloaded === true) {
-            const hostPath = block.attachment ? attachments?.imageHostPath?.(block.attachment) : undefined;
-            parts.push(hostPath ? `[Image "${block.attachment?.name || 'image'}" offloaded; read-only copy at "${hostPath}"]` : '[image offloaded]');
+            parts.push(offloadedVisibleText(block.attachment, attachments, mapHostPath, false));
           } else {
             const codexImage = await toCodexImageInput(block, { attachments, imageDetail, maxBytes, signal });
             const imageIndex = imageInputs.length + 1;
@@ -819,7 +844,7 @@ function currentUserTailStart(messages, lastUserIndex) {
  * limits) when the conversation ends in a user turn, otherwise the trailing tool-result images.
  * Historical turns are never serialized here.
  */
-async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, useMcpTools, signal }) {
+async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, useMcpTools, signal, mapHostPath }) {
   let lastUserIndex = -1;
   for (let i = 0; i < messages.length; i++) {
     if (messages[i]?.role === 'user') lastUserIndex = i;
@@ -835,6 +860,7 @@ async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, 
       plainSingleUser: true,
       plainMultiUser: tailMessages.length > 1,
       signal,
+      mapHostPath,
     });
     if (tail.overflowed) {
       throw codedError('Conversation input exceeds the 900,000 character per-turn limit; start a new conversation or shorten the message.', 'CONTEXT_WINDOW_EXCEEDED');
@@ -868,6 +894,7 @@ async function planFreshReplay({
   preserveAll = false,
   tail = null,
   trailingImages = null,
+  mapHostPath,
 }) {
   const conversation = Array.isArray(messages) ? messages : [];
   for (const message of conversation) validateReplayMessage(message);
@@ -912,6 +939,7 @@ async function planFreshReplay({
     plainSingleUser: true,
     plainMultiUser: tailMessages.length > 1,
     signal,
+    mapHostPath,
   });
   if (tailSerialized.overflowed) {
     // The current user message alone exceeds the per-turn input limit; that is the request itself,
@@ -2239,7 +2267,7 @@ function canContinue(entry, fingerprint, messages, snapshots, reuse) {
   return delta;
 }
 
-async function buildToolResponses(pendingCalls, toolByCallId, { attachments, signal }) {
+async function buildToolResponses(pendingCalls, toolByCallId, { attachments, signal, mapHostPath }) {
   let imageCount = 0;
   for (const tc of pendingCalls) {
     for (const block of toolByCallId.get(tc.callId).content) {
@@ -2259,7 +2287,7 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
         contentItems.push({ type: 'inputText', text: fileMarkerText(block) });
       } else if (block?.type === 'image') {
         if (block.offloaded === true) {
-          contentItems.push({ type: 'inputText', text: '[image unavailable]' });
+          contentItems.push({ type: 'inputText', text: offloadedVisibleText(block.attachment, attachments, mapHostPath, true) });
         } else if (block.attachment && typeof attachments?.readImageRequest === 'function') {
           try {
             const req = await attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal);
@@ -2322,13 +2350,15 @@ function closeThroughBridge(opened, bridge, routeToken, relayUpstream) {
   };
 }
 
-export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null, enterStep = null, toolBatchSettleMs = 40, toolBatchMaxMs = 300, toolUsageWaitMs = 0 }) {
+export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null, enterStep = null, mapHostPath = null, toolBatchSettleMs = 40, toolBatchMaxMs = 300, toolUsageWaitMs = 0 }) {
   let cache, lastGood, shared, sharedKey; // Only successful metadata, never authority to generate.
   let catalogEpoch = 0;
   let disposed = false;
   const parked = new Map();
-  // null = not probed yet; true = thread/inject_items works; false = legacy replay only.
-  let injectItemsSupported = null;
+  // The currentKey whose CLI rejected thread/inject_items. null means nothing is latched.
+  // open.cacheKey() is the hot-swappable executable+home; with no cacheKey, currentKey is ''.
+  // Switching keys probes again; only the last unsupported key is retained.
+  let unsupportedInjectKey = null;
   const currentKey = () => typeof open.cacheKey === 'function' ? open.cacheKey() : '';
   function buildWarmKey(cacheKey, outputVerbosity, experimentalApi, toolMode = 'none', useBiliRelay = false, biliOrigin = '', configSignature = '', transport = 'sse') {
     return `${cacheKey}\0${outputVerbosity}\0${experimentalApi ? '1' : '0'}\0${toolMode}\0${useBiliRelay ? '1' : '0'}\0${biliOrigin}\0${configSignature}\0${transport}`;
@@ -2524,7 +2554,8 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       sharedKey = undefined;
       // A different Codex build may or may not support thread/inject_items: re-probe instead of
       // keeping a stale "unsupported" verdict from the previous executable for the whole adapter.
-      injectItemsSupported = null;
+      // A -32601 already in flight must not write this back; it rechecks the captured epoch and key.
+      unsupportedInjectKey = null;
     }
     async refreshCatalog(client) {
       this.invalidateCatalog();
@@ -2596,7 +2627,10 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           const ref = block?.attachment;
           if (textOnlyModel) return { visualTokens: 0, text: priceTextOnlyText(ref) };
           if (block?.offloaded === true) {
-            return { visualTokens: 0, text: priceOffloadedText(ref, resolveImagePricingAccess(ref)) };
+            let attachments;
+            try { attachments = typeof getAttachments === 'function' ? getAttachments() : undefined; }
+            catch { attachments = undefined; }
+            return { visualTokens: 0, text: offloadedVisibleText(ref, attachments, mapHostPath, true) };
           }
           const prefs = readPreferences(open);
           return {
@@ -2748,6 +2782,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 useMcpTools: useMcpBridge,
                 plainSingleUser: true,
                 signal,
+                mapHostPath,
               });
             } catch { return false; }
             // turn/steer sends input only; the overflow section exists only in developerInstructions.
@@ -2908,6 +2943,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                   plainSingleUser: true,
                   plainMultiUser: true,
                   signal,
+                  mapHostPath,
                 };
                 // A short delta is wire-identical either way, so never pre-emptively elide normal
                 // 30k developer/tool text just because a relay route exists: only an actual
@@ -2991,7 +3027,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               mail = candidate.mail;
               threadId = candidate.threadId;
               bindClientRoute(client, null);
-              const responses = await buildToolResponses(candidate.pendingCalls, resumed.toolByCallId, { attachments, signal });
+              const responses = await buildToolResponses(candidate.pendingCalls, resumed.toolByCallId, { attachments, signal, mapHostPath });
               const extraSerialized = resumed.extraMessages.length > 0
                 ? await serialize({ messages: resumed.extraMessages, system: '' }, {
                     attachments,
@@ -3000,6 +3036,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                     useMcpTools: useMcpBridge,
                     plainMultiUser: true,
                     signal,
+                    mapHostPath,
                   })
                 : null;
               if (extraSerialized?.overflowed) {
@@ -3075,8 +3112,11 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           let input;
           let replay = null;
           let replayMeasurement = null;
-          let preparedTail = null;
-          let preparedTrailingImages = null;
+          // One snapshot before prepare and client acquisition. '' is a real key (no cacheKey).
+          // The plan follows this attempt's replayTail; it does not read the latch again.
+          const injectProbeEpoch = catalogEpoch;
+          const injectProbeKey = currentKey();
+          const legacyInject = unsupportedInjectKey !== null && unsupportedInjectKey === injectProbeKey;
           const needExperimentalApi = allowDynamicTools || useMcpBridge;
           const openAbort = new AbortController();
           const acquireSignal = AbortSignal.any([signal, openAbort.signal]);
@@ -3160,7 +3200,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             }
           }
           const preparePromise = (async () => {
-            if (options.messages.length > 1 && injectItemsSupported !== false) {
+            if (options.messages.length > 1 && !legacyInject) {
               // Structure and current-turn payloads are validated before the CLI spawns, so a bad
               // request fails cheaply. Only the tail is inspected: historical images are replayed as
               // placeholders, so a full-history serialize would reject long threads on turns that no
@@ -3172,6 +3212,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 hasTools,
                 useMcpTools: useMcpBridge,
                 signal,
+                mapHostPath,
               });
               return { replayTail: { tail: prepared.tail, trailingImages: prepared.trailingImages } };
             }
@@ -3182,8 +3223,9 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 hasTools,
                 useMcpTools: useMcpBridge,
                 plainSingleUser: true,
-                plainMultiUser: injectItemsSupported === false && options.messages.length > 1 && options.messages.every(message => message?.role === 'user'),
+                plainMultiUser: legacyInject && options.messages.length > 1 && options.messages.every(message => message?.role === 'user'),
                 signal,
+                mapHostPath,
               }),
             };
           })();
@@ -3204,12 +3246,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           }
           acquisition.result = null;
           client = acquired.client;
-          if (prepared.replayTail) {
-            preparedTail = prepared.replayTail.tail;
-            preparedTrailingImages = prepared.replayTail.trailingImages;
-          } else {
-            ({ developerInstructions, input } = prepared.serialized);
-          }
+          if (!prepared.replayTail) ({ developerInstructions, input } = prepared.serialized);
           signal.throwIfAborted();
           if (warmPath) {
             warmClient = client;
@@ -3267,7 +3304,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               ?? validContextWindow(client.config?.modelContextWindow)
               ?? null;
             const relayActive = Boolean(useBiliRelay && client?.routeToken && client.relayUpstream === true);
-            if (options.messages.length > 1 && injectItemsSupported !== false && developerInstructions === undefined) {
+            if (prepared.replayTail) {
               const planOptions = {
                 messages: options.messages,
                 system: options.system,
@@ -3281,8 +3318,9 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 // folds it on the wire and the originals stay recoverable through its content
                 // store. Without a relay (direct CLI) the token budget must still bound the replay.
                 preserveAll: relayActive,
-                tail: preparedTail,
-                trailingImages: preparedTrailingImages,
+                tail: prepared.replayTail.tail,
+                trailingImages: prepared.replayTail.trailingImages,
+                mapHostPath,
               };
               let plan = await planFreshReplay(planOptions);
               if (plan.replay?.preservedAll) {
@@ -3334,7 +3372,8 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               await client.request('thread/delete', { threadId }).catch(() => {});
               threadId = undefined;
               if (!injectItemsUnsupported(err)) throw err;
-              injectItemsSupported = false;
+              // A catalog reset or a hot-swapped key owns the latch now; do not overwrite it.
+              if (catalogEpoch === injectProbeEpoch && currentKey() === injectProbeKey) unsupportedInjectKey = injectProbeKey;
               ({ developerInstructions, input } = await serialize(options, {
                 attachments,
                 imageDetail: prefs.imageDetail,
@@ -3343,6 +3382,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 plainSingleUser: true,
                 plainMultiUser: options.messages.length > 1 && options.messages.every(message => message?.role === 'user'),
                 signal,
+                mapHostPath,
               }));
               r = await requestThreadStart(client, {
                 model,
@@ -3420,6 +3460,9 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           if (onWarmAbort) { signal.removeEventListener('abort', onWarmAbort); onWarmAbort = null; }
           warmClient = null;
           warmClientClosed = false;
+          // Drop this turn's step and Fast tier before the connection is parked.
+          // A late return must not unbind again: the next round may already own the route.
+          if (bridge && client?.routeToken) bridge.unbindStep(client.routeToken);
           shouldKeepAlive = await parkSession(sessionId, {
             kind: 'idle',
             client,
@@ -3452,6 +3495,9 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             if (onWarmAbort) { signal.removeEventListener('abort', onWarmAbort); onWarmAbort = null; }
             warmClient = null;
             warmClientClosed = false;
+            // Same handoff as the idle path: unbind before the entry is visible, and let
+            // shouldKeepAlive stop the finally block from clearing a later round's step.
+            if (bridge && client?.routeToken) bridge.unbindStep(client.routeToken);
             // Only after the entry is parked may the finally block skip closing this client.
             shouldKeepAlive = await parkSession(sessionId, {
               kind: 'tool-calls',
@@ -3480,7 +3526,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       } finally {
         snapshots.length = 0;
         clearIdle();
-        if (bridge && client?.routeToken) bridge.unbindStep(client.routeToken);
+        if (!shouldKeepAlive && bridge && client?.routeToken) bridge.unbindStep(client.routeToken);
         await releaseStepLease(false).catch(() => {});
         if (!shouldKeepAlive) {
           await gen?.return?.().catch(() => {});

@@ -419,6 +419,7 @@ test('stream rejects an invalid DSH conversation with CODEX_REQUEST_REJECTED', a
 });
 
 test('stream serializes image attachments (readImageRequest, imageHostPath fallback, offloaded, image-only) and file markers', async () => {
+  const { offloadedImageText } = await import('@deepseek-ai/dsh-llm');
   const imageRequests = [];
   const mock = mockClient({
     async onRequest(method) {
@@ -435,6 +436,7 @@ test('stream serializes image attachments (readImageRequest, imageHostPath fallb
   open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'high', idleTimeoutMs: 60000 });
   const adapter = createAdapter(FakeLlmAdapter, {
     open,
+    mapHostPath: path => (path === '/host/off.png' ? '/exec/off.png' : undefined),
     getAttachments: () => ({
       imageHostPath(ref) { return ref.attachmentId === 'off1' ? '/host/off.png' : undefined; },
       async readImageRequest(ref, target) {
@@ -471,10 +473,12 @@ test('stream serializes image attachments (readImageRequest, imageHostPath fallb
   assert.equal(turnInput.length, 2);
   assert.equal(turnInput[0].text, [
     '[Image #1: chart.png]',
-    '[Image "old.png" offloaded; read-only copy at "/host/off.png"]',
-    '[image offloaded]',
+    offloadedImageText({ attachmentId: 'off1', name: 'old.png' }),
+    offloadedImageText({ attachmentId: 'off2', name: 'missing.png' }),
     '[File "data.csv" (512 bytes)]',
   ].join('\n'));
+  assert.equal(turnInput[0].text.includes('/host/'), false);
+  assert.equal(turnInput[0].text.includes('/exec/'), false);
   assert.deepEqual(turnInput[1], {
     type: 'image',
     url: 'data:image/png;base64,AQID',
@@ -495,6 +499,7 @@ test('stream serializes image attachments (readImageRequest, imageHostPath fallb
   });
   const localAdapter = createAdapter(FakeLlmAdapter, {
     open: async () => localMock.client,
+    mapHostPath: () => '/exec/not-for-cli',
     getAttachments: () => ({ imageHostPath: ref => `/var/att/${ref.attachmentId}.png` }),
   });
   await collect(localAdapter.stream(baseOptions({
@@ -502,6 +507,45 @@ test('stream serializes image attachments (readImageRequest, imageHostPath fallb
   })));
   const localInput = localMock.requests.find(r => r.method === 'turn/start').params.input;
   assert.deepEqual(localInput[1], { type: 'localImage', path: '/var/att/img2.png' });
+  assert.equal(JSON.stringify(localInput).includes('/exec/'), false);
+});
+
+test('offloaded text matches the official mapped sentence', async () => {
+  const { offloadedImageText } = await import('@deepseek-ai/dsh-llm');
+  const host = '/tmp/sha256:abcdef0123456789.png';
+  const exec = '/exec/photo.png';
+  const ref = imageRef();
+  const mapped = offloadedImageText(ref, { readonlyPath: exec });
+  const quiet = offloadedImageText(ref);
+  const attachments = {
+    imageHostPath(got) {
+      if (got.attachmentId !== ref.attachmentId) throw Object.assign(new Error('missing attachment'), { code: 'ATTACHMENT_NOT_FOUND' });
+      return host;
+    },
+  };
+  const mapHostPath = path => (path === host ? exec : undefined);
+  const prefs = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  const mock = answeringMockClient();
+  const open = async () => mock.client;
+  open.preferences = prefs;
+  const adapter = createAdapter(FakeLlmAdapter, { open, getAttachments: () => attachments, mapHostPath });
+  const block = imageBlock(ref, { offloaded: true });
+  const priced = adapter.imageRequestPricing(PROVIDER, 'gpt-5-codex').priceImages([block])[0].text;
+  await collect(adapter.stream(baseOptions({ messages: [{ role: 'user', content: [block] }] })));
+  const sent = mock.requests.find(r => r.method === 'turn/start').params.input[0].text;
+  assert.equal(priced, mapped);
+  assert.equal(sent, mapped);
+  assert.equal(sent.includes(host), false);
+  const bareOpen = async () => answeringMockClient().client;
+  bareOpen.preferences = prefs;
+  const bare = createAdapter(FakeLlmAdapter, { open: bareOpen, getAttachments: () => attachments });
+  assert.equal(bare.imageRequestPricing(PROVIDER, 'gpt-5-codex').priceImages([block])[0].text, quiet);
+  const bad = imageBlock(imageRef({ attachmentId: 'sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff' }), { offloaded: true });
+  const throwOpen = async () => answeringMockClient().client;
+  throwOpen.preferences = prefs;
+  const throwing = createAdapter(FakeLlmAdapter, { open: throwOpen, getAttachments: () => attachments, mapHostPath });
+  await assert.rejects(collect(throwing.stream(baseOptions({ messages: [{ role: 'user', content: [bad] }] }))), err => err.code === 'ATTACHMENT_NOT_FOUND');
+  assert.equal(throwing.imageRequestPricing(PROVIDER, 'gpt-5-codex').priceImages([bad])[0].text, offloadedImageText(bad.attachment));
 });
 
 test('readImageRequest must return Uint8Array data', async () => {
@@ -678,6 +722,7 @@ test('queued adjacent deltas coalesce in bounded batches only when a backpressur
 });
 
 test('stream handles dynamicTools, parallel item/tool/call batching, multi-step live resume, and usage.last', async () => {
+  const { offloadedImageText } = await import('@deepseek-ai/dsh-llm');
   const openCalls = [];
   const hugeEcho = 'x'.repeat(9 * 1024 * 1024);
   const mock = mockClient({
@@ -800,7 +845,7 @@ test('stream handles dynamicTools, parallel item/tool/call batching, multi-step 
         contentItems: [
           { type: 'inputText', text: 'file contents' },
           { type: 'inputImage', imageUrl: `data:image/jpeg;base64,${Buffer.from([9, 8, 7]).toString('base64')}` },
-          { type: 'inputText', text: '[image unavailable]' },
+          { type: 'inputText', text: offloadedImageText({ attachmentId: 'shot2' }) },
         ],
       },
     },
@@ -4511,22 +4556,45 @@ test('parked canContinue and canResume re-bind Fast priority after unbindStep', 
   });
   const adapter = createAdapter(FakeLlmAdapter, { open, bridge: fakeBridge });
   const tools = [toolSchema('read_file')];
+  const unbinds = () => events.filter(event => event === 'unbind').length;
+  // for-await would return() the iterator and hide a late unbind. Stop on `type`, or drain to done when omitted.
+  const pullUntil = async (iterator, type) => {
+    const chunks = [];
+    for (;;) {
+      const next = await iterator.next();
+      if (next.done) {
+        assert.equal(type, undefined);
+        return chunks;
+      }
+      chunks.push(next.value);
+      if (next.value?.type === type) return chunks;
+    }
+  };
 
-  const first = await collect(adapter.stream(baseOptions({ sessionId: 'sess_continue' })));
+  const firstIt = adapter.stream(baseOptions({ sessionId: 'sess_continue' }));
+  const first = await pullUntil(firstIt, 'finish');
   assert.equal(first.at(-1).reason.kind, 'stop');
-  const firstResume = await collect(adapter.stream(baseOptions({ sessionId: 'sess_resume', tools })));
+  assert.equal(unbinds(), 1, 'idle finish must already have released the step');
+  const resumeIt = adapter.stream(baseOptions({ sessionId: 'sess_resume', tools }));
+  const firstResume = await pullUntil(resumeIt, 'finish');
   assert.equal(firstResume.at(-1).reason.kind, 'tool-calls');
+  assert.equal(unbinds(), 2, 'tool-calls finish must already have released the step');
   assert.equal(mocks.length, 2);
 
   const continueMark = events.length;
-  const continued = await collect(adapter.stream(baseOptions({
+  const continuedIt = adapter.stream(baseOptions({
     sessionId: 'sess_continue',
     messages: [
       { role: 'user', content: [{ type: 'text', text: 'hello' }] },
       { role: 'assistant', content: [{ type: 'text', text: 'answer 1' }] },
       { role: 'user', content: [{ type: 'text', text: 'again' }] },
     ],
-  })));
+  }));
+  await pullUntil(continuedIt, 'text-delta');
+  const unbindsAtContinue = unbinds();
+  assert.equal((await firstIt.return()).done, true);
+  assert.equal(unbinds(), unbindsAtContinue, 'returning the idle stream must not drop the reused step');
+  const continued = await pullUntil(continuedIt);
   assert.equal(continued.at(-1).reason.kind, 'stop');
   assert.deepEqual(events.slice(continueMark), ['bind:priority', 'turn/start', 'unbind']);
 
@@ -4536,7 +4604,12 @@ test('parked canContinue and canResume re-bind Fast priority after unbindStep', 
     { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'read_file', arguments: '{"path":"a.txt"}' }] },
     { role: 'tool', toolCallId: 'call_1', isError: false, content: [{ type: 'text', text: 'ok' }] },
   ];
-  const resumed = await collect(adapter.stream(baseOptions({ sessionId: 'sess_resume', tools, messages: toolMessages })));
+  const resumedIt = adapter.stream(baseOptions({ sessionId: 'sess_resume', tools, messages: toolMessages }));
+  await pullUntil(resumedIt, 'text-delta');
+  const unbindsAtResume = unbinds();
+  assert.equal((await resumeIt.return()).done, true);
+  assert.equal(unbinds(), unbindsAtResume, 'returning the tool-calls stream must not drop the reused step');
+  const resumed = await pullUntil(resumedIt);
   assert.equal(resumed.at(-1).reason.kind, 'stop');
   assert.deepEqual(events.slice(resumeMark), ['bind:priority', 'tool-reply', 'unbind']);
   assert.equal(mocks.length, 2, 'both parked threads must be reused');
@@ -6512,6 +6585,22 @@ test('the billion-context relay path replays full history instead of lossy local
 });
 
 
+function imageRef(overrides = {}) {
+  return {
+    attachmentId: 'sha256:abcdef0123456789',
+    name: 'photo.png',
+    mediaType: 'image/png',
+    width: 1024,
+    height: 1024,
+    bytes: 1000,
+    ...overrides,
+  };
+}
+
+function imageBlock(ref, extra = {}) {
+  return { type: 'image', attachment: ref, ...extra };
+}
+
 function answeringMockClient({ uniqueTurnIds = false, unsupportedInject = false } = {}) {
   let turns = 0;
   const mock = mockClient({
@@ -7251,16 +7340,6 @@ test('imageRequestPricing prices cached Codex models synchronously without start
   assert.equal(openCalls, 1);
   openCalls = 0;
 
-  const imageRef = (overrides = {}) => ({
-    attachmentId: 'sha256:abcdef0123456789',
-    name: 'photo.png',
-    mediaType: 'image/png',
-    width: 1024,
-    height: 1024,
-    bytes: 1000,
-    ...overrides,
-  });
-  const imageBlock = (ref, extra = {}) => ({ type: 'image', attachment: ref, ...extra });
 
   assert.equal(adapter.imageRequestPricing('other-provider', 'vision-model'), undefined);
   assert.equal(adapter.imageRequestPricing(PROVIDER, ''), undefined);
@@ -7285,8 +7364,8 @@ test('imageRequestPricing prices cached Codex models synchronously without start
 
   const [offloadedPrice] = high.priceImages([imageBlock(imageRef(), { offloaded: true })]);
   assert.equal(offloadedPrice.visualTokens, 0);
-  assert.match(offloadedPrice.text, /omitted to fit request image limits/);
-  assert.ok(offloadedPrice.text.includes('/tmp/sha256:abcdef0123456789.png'), 'resolved attachment access is included');
+  assert.match(offloadedPrice.text, /No local normalized image path is available/);
+  assert.equal(offloadedPrice.text.includes('/tmp/'), false, 'pricing without a mapper must not keep the host path');
 
   // Pricing was resolved after the catalog read and never called open() again.
   assert.equal(openCalls, 0);
@@ -7720,4 +7799,95 @@ test('parking does not cache a value read before its getter freezes the block', 
     assert.equal(mocks[0].closeCalls, 1);
     assert.ok(JSON.stringify(mocks[1].requests.find(r => r.method === 'thread/inject_items')?.params ?? {}).includes('corrected'));
   } finally { await adapter.dispose(); }
+});
+
+const historyTurn = (oldText, now) => [
+  { role: 'user', content: [{ type: 'text', text: oldText }] },
+  { role: 'assistant', content: [{ type: 'text', text: 'ack' }] },
+  { role: 'user', content: [{ type: 'text', text: now }] },
+];
+const lastTurnText = mock => mock.requests.filter(request => request.method === 'turn/start').at(-1).params.input[0].text;
+
+test('inject latch follows the prepared snapshot, catalog epoch, and one cache key', async () => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), mocks = [];
+  const open = async () => {
+    const mock = answeringMockClient({ unsupportedInject: true });
+    mocks.push(mock);
+    if (mocks.length === 1) { entered.resolve(); await release.promise; }
+    return mock.client;
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const blocked = collect(adapter.stream(baseOptions({ system: 'SYS_B', messages: historyTurn('USER_B_OLD', 'USER_B_NOW') })));
+  await entered.promise;
+  const sibling = await collect(adapter.stream(baseOptions({ system: 'SYS_A', messages: historyTurn('USER_A_OLD', 'USER_A_NOW') })));
+  release.resolve();
+  assert.equal((await blocked).at(-1).reason.kind, 'stop');
+  assert.equal(sibling.at(-1).reason.kind, 'stop');
+  const [waiting, other] = mocks;
+  assert.equal(waiting.requests.filter(request => request.method === 'turn/start').length, 1);
+  assert.match(lastTurnText(waiting), /USER_B_OLD[\s\S]*USER_B_NOW/);
+  assert.match(waiting.requests.filter(request => request.method === 'thread/start').at(-1).params.developerInstructions, /SYS_B/);
+  assert.match(lastTurnText(other), /USER_A_OLD[\s\S]*USER_A_NOW/);
+  assert.match(other.requests.filter(request => request.method === 'thread/start').at(-1).params.developerInstructions, /SYS_A/);
+  await adapter.dispose();
+
+  const seen = Promise.withResolvers(), held = Promise.withResolvers();
+  let injects = 0;
+  const resetMocks = [];
+  const openReset = async () => {
+    const mock = answeringMockClient();
+    const request = mock.client.request.bind(mock.client);
+    mock.client.request = async (method, params) => {
+      if (method === 'thread/inject_items' && ++injects === 1) {
+        seen.resolve();
+        await held.promise;
+        throw Object.assign(new Error('unsupported'), { rpcCode: -32601 });
+      }
+      return request(method, params);
+    };
+    resetMocks.push(mock);
+    return mock.client;
+  };
+  const resetAdapter = createAdapter(FakeLlmAdapter, { open: openReset });
+  const first = collect(resetAdapter.stream(baseOptions({ messages: historyTurn('HIST_OLD', 'NOW_OLD') })));
+  await seen.promise;
+  resetAdapter.invalidateCatalog();
+  held.resolve();
+  assert.equal((await first).at(-1).reason.kind, 'stop');
+  assert.equal((await collect(resetAdapter.stream(baseOptions({ messages: historyTurn('HIST_NEW', 'NOW_NEW') })))).at(-1).reason.kind, 'stop');
+  const again = resetMocks.at(-1);
+  assert.match(JSON.stringify(again.requests.find(request => request.method === 'thread/inject_items').params), /HIST_NEW/);
+  assert.equal(lastTurnText(again), 'NOW_NEW');
+  await resetAdapter.dispose();
+
+  let key = 'exe-a';
+  const keyed = answeringMockClient();
+  const request = keyed.client.request.bind(keyed.client);
+  keyed.client.request = async (method, params) => {
+    const result = await request(method, params);
+    if (method === 'thread/inject_items' && (key === 'exe-a' || key === '')) throw Object.assign(new Error('unsupported'), { rpcCode: -32601 });
+    return result;
+  };
+  const openKey = async () => keyed.client;
+  openKey.cacheKey = () => key;
+  const keyedAdapter = createAdapter(FakeLlmAdapter, { open: openKey });
+  const run = (oldText, now) => collect(keyedAdapter.stream(baseOptions({ messages: historyTurn(oldText, now) })));
+  const injectCount = () => keyed.requests.filter(request => request.method === 'thread/inject_items').length;
+  await run('OLD_A', 'NOW_A');
+  await run('OLD_A2', 'NOW_A2');
+  assert.equal(injectCount(), 1);
+  assert.match(lastTurnText(keyed), /OLD_A2[\s\S]*NOW_A2/);
+  key = 'exe-b';
+  await run('OLD_B', 'NOW_B');
+  assert.equal(injectCount(), 2);
+  assert.equal(lastTurnText(keyed), 'NOW_B');
+  key = 'exe-a';
+  await run('OLD_A3', 'NOW_A3');
+  assert.equal(injectCount(), 2);
+  key = '';
+  await run('OLD_EMPTY', 'NOW_EMPTY');
+  await run('OLD_EMPTY2', 'NOW_EMPTY2');
+  assert.equal(injectCount(), 3);
+  assert.match(lastTurnText(keyed), /NOW_EMPTY2/);
+  await keyedAdapter.dispose();
 });

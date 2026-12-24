@@ -318,10 +318,11 @@ export function apply(ctx, config = {}) {
     const lifetime = new AbortController();
     const open = createOpen(ctx.subprocess, config, lifetime.signal);
     const stepTracker = createStepTracker(ctx);
+    const mapHostPath = path => ctx.get?.('fs')?.processPathFromHostPath?.(path);
     const bridge = createBridge({
       getTools: () => ctx.get?.('tools'),
       getAttachments: () => ctx.get?.('attachments'),
-      mapHostPath: path => ctx.get?.('fs')?.processPathFromHostPath?.(path),
+      mapHostPath,
       resolveAgent: sid => stepTracker.resolveAgentBySession(sid),
       log: msg => ctx.logger?.debug?.('[codex-cli-native] %s', msg),
     });
@@ -330,6 +331,7 @@ export function apply(ctx, config = {}) {
       getAttachments: () => ctx.get?.('attachments'),
       bridge,
       enterStep: stepTracker.enterStep,
+      mapHostPath,
     });
     const disposeAdapter = ctx.llm.registerAdapter([PROVIDER], adapter);
     const disposeToolsChange = typeof ctx.on === 'function'
