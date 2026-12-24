@@ -2938,11 +2938,11 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 if (signal.aborted) resumed.catch(() => {});
                 turn = (await raceAbort(resumed, signal))?.turn;
               } catch (err) {
-                // Only a dead parked thread or a broken local transport may fall back to a fresh
-                // thread. A timeout, context limit, rate limit, or auth rejection may already have
-                // been processed server-side: replaying the full history would duplicate the turn
-                // and bill it twice, so fail the turn instead.
+                // Only an explicit pre-send rejection may open a fresh thread. STREAM_CLOSED and
+                // TRANSPORT also mean the bytes may already have been written; an unknown or shared
+                // stop error fails the turn instead of replaying history and billing it twice.
                 const recoverableThreadError = !signal.aborted
+                  && err?.unsent === true
                   && (err?.code === 'STREAM_CLOSED' || err?.code === 'TRANSPORT');
                 client = undefined;
                 mail = undefined;

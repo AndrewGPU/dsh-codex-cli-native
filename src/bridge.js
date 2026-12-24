@@ -614,9 +614,21 @@ function omittedBinaryPlaceholder(ctxBlock) {
   return `[${String(ctxBlock.type || 'image')} content omitted]`;
 }
 
+// Explicit ";base64," body at the encoded-blob threshold. Whitespace or line breaks inside
+// that body are still the payload. Prose that only starts with "data:" and short text are not.
+function isLongBase64DataUrl(value) {
+  if (typeof value !== 'string' || value.length < 256) return false;
+  const header = /^\s*data:[^,]*;base64,/i.exec(value);
+  if (!header) return false;
+  return /^[A-Za-z0-9+/]+={0,2}$/.test(value.slice(header[0].length).replace(/\s+/g, ''));
+}
+
 // Only omit a structured value when its entire shape is a media payload, not business JSON.
 function isPureStructuredMedia(value) {
-  if (!isOmittedBinaryContext(value, false)) return false;
+  // resource.text is not an omitted-binary field. Recognize a long base64 data URL only here,
+  // after the same allowlist, so an extra business key still falls through to JSON.
+  const resourceTextIsEncoded = value?.type === 'resource' && isLongBase64DataUrl(value.resource?.text);
+  if (!isOmittedBinaryContext(value, false) && !resourceTextIsEncoded) return false;
   if (ArrayBuffer.isView(value)) return true;
   if (typeof value.toJSON === 'function') return false;
   const url = value.url;
@@ -647,13 +659,18 @@ function isPureStructuredMedia(value) {
   );
 }
 
-// Same readable-text rule as additionalContexts: keep a real resource text, and treat blank or
-// data: text as absent so the caller can emit a placeholder instead of the encoded payload.
+// Keep real resource text, including prose that only starts with "data:". Blank text, a data
+// URL, and a long ";base64," body (whitespace or line breaks allowed) stay absent.
 function readableResourceText(value) {
   const resourceText = value?.type === 'resource' ? value.resource?.text : undefined;
-  return typeof resourceText === 'string' && resourceText.trim() && !/^\s*data:/i.test(resourceText)
-    ? resourceText
-    : '';
+  if (typeof resourceText !== 'string' || !resourceText.trim()) return '';
+  if (isLongBase64DataUrl(resourceText) || /^\s*data:[^\s,]*,\S/i.test(resourceText)) return '';
+  return resourceText;
+}
+
+// Additional contexts substitute text only for a pure resource. Other media is not scanned.
+function pureReadableResourceText(value) {
+  return value?.type === 'resource' && isPureStructuredMedia(value) ? readableResourceText(value) : '';
 }
 
 function extractResultText(result) {
@@ -794,14 +811,16 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
           // Raw binary/blob image blocks must never fall through to extractResultText JSON.
           omittedDataImage = true;
         }
-      } else if (block.type === 'resource' && isPureStructuredMedia(block)) {
-        items.push({ type: 'text', text: readableResourceText(block) || omittedBinaryPlaceholder(block) });
+      } else if (block.type === 'resource') {
+        // Keep real resource text, including beside a blob. Blank text or a data URL stays a
+        // placeholder and cannot fall through into JSON.
+        const resourceText = readableResourceText(block);
+        items.push({ type: 'text', text: resourceText || omittedBinaryPlaceholder(block) });
       } else if (
         typeof block.data === 'string'
         || ArrayBuffer.isView(block.data)
         || block.type === 'audio'
         || block.type === 'blob'
-        || block.type === 'resource'
       ) {
         // Never fall through to extractResultText(result) JSON: raw binary/base64 would flood context.
         items.push({ type: 'text', text: `[${String(block.type || 'binary')} content omitted]` });
@@ -846,13 +865,21 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
           else if (block?.type === 'file') parts.push(`[File "${block.attachment?.name || 'file'}" (${block.attachment?.bytes ?? 0} bytes)]`);
           // Mark the image's presence without ever inlining its data (base64 would flood context).
           else if (block?.type === 'image') parts.push(`[Image "${block.attachment?.name || 'image'}"]`);
+          else if (block?.type === 'resource') {
+            // Blank text or a data URL stays absent so an outer text/output/structuredContent
+            // fallback keeps its existing priority.
+            const resourceText = readableResourceText(block);
+            if (resourceText) parts.push(resourceText);
+          }
         }
         extraText = parts.join('\n');
       } else if (typeof ctxBlock.data === 'string' && ctxBlock.type && ctxBlock.type !== 'text') {
         // A bare binary/base64 context block must never fall into JSON.stringify and flood context.
-        extraText = `[${String(ctxBlock.type)} content omitted]`;
+        // Extra business keys stay omitted rather than being stripped down to resource text.
+        extraText = pureReadableResourceText(ctxBlock)
+          || `[${String(ctxBlock.type)} content omitted]`;
       } else if (isOmittedBinaryContext(ctxBlock)) {
-        extraText = omittedBinaryPlaceholder(ctxBlock);
+        extraText = pureReadableResourceText(ctxBlock) || omittedBinaryPlaceholder(ctxBlock);
       } else if (!structuredMedia) {
         extraText = extractResultText(ctxBlock);
       }

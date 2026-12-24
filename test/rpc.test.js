@@ -79,7 +79,7 @@ test('abort, stream failure and spawn failure are sanitized', async () => {
   await new Promise(resolve => setImmediate(resolve));
   const pending = client.request('pending'); controller.abort();
   const abortError = await client.closed;
-  await assert.rejects(pending, err => err === abortError);
+  await assert.rejects(pending, err => err === abortError && err.unsent !== true);
   assert.equal(abortError.message, 'Codex transport cancelled');
   assert.deepEqual([abortError.code, abortError.failure.code], ['TRANSPORT', 'TRANSPORT']);
   assert.equal(abortError.stderrTail, undefined);
@@ -88,7 +88,11 @@ test('abort, stream failure and spawn failure are sanitized', async () => {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(abortError.stderrTail, undefined);
   const g = fixture(init); const c = await connect(g);
-  g.handle.stdin.emit('error', new Error('secret')); assert.doesNotMatch((await c.closed).message, /secret/);
+  const written = c.request('turn/start');
+  g.handle.stdin.emit('error', new Error('secret'));
+  const writeErr = await c.closed;
+  await assert.rejects(written, err => err === writeErr && err.unsent !== true);
+  assert.doesNotMatch(writeErr.message, /secret/);
   await assert.rejects(connect({ subprocess: { spawn() { throw new Error('secret'); } } }), /failed to start/);
 });
 
@@ -180,10 +184,12 @@ test('bounds: outbound MAX_LINE / writableLength, inbound MAX_LINE, MAX_PENDING,
   assert.match((await cc.closed).message, /line limit exceeded/);
 
   const d = fixture(init); const cd = await connect(d);
-  const pending = Array.from({ length: 256 }, () => cd.request('hold').catch(() => {}));
-  await assert.rejects(cd.request('overflow'), /request limit exceeded/);
+  const holds = Array.from({ length: 256 }, () => cd.request('hold').then(() => { throw new Error('resolved'); }, err => err));
+  await assert.rejects(cd.request('overflow'), err => err.unsent === true && /request limit exceeded/.test(err.message));
+  assert.equal(d.sent.some(message => message.method === 'overflow'), false);
   await cd.close();
-  await Promise.all(pending);
+  const fullClosed = await cd.closed;
+  assert.ok((await Promise.all(holds)).every(err => err === fullClosed && err.unsent !== true));
 
   const e = fixture(init); const ce = await connect(e);
   for (let i = 0; i < 1024; i++) e.stdout.write('{"method":"n"}\n');
@@ -487,9 +493,10 @@ test('child exit closes with STREAM_CLOSED and a bounded sanitized stderr tail',
   const pending = client.request('wait');
   f.stderr.write('401 AUTH failure; Authorization: Bearer fixture-secret\n');
   f.handle.terminate();
-  await assert.rejects(pending, /Codex subprocess exited/);
   const closedError = await client.closed;
+  await assert.rejects(pending, err => err === closedError && err.unsent !== true && /Codex subprocess exited/.test(err.message));
   assert.deepEqual([closedError.code, closedError.failure.code], ['STREAM_CLOSED', 'STREAM_CLOSED']);
+  await assert.rejects(client.request('again'), err => err !== closedError && err.code === 'STREAM_CLOSED' && err.unsent === true);
   assert.equal(closedError.stderrTail, '401 AUTH failure; Authorization: Bearer [redacted]');
 
   const g = fixture(init); const noisy = await connect(g);
@@ -557,4 +564,20 @@ test('stderr escapes are stripped, the tail stays bounded, and late stderr refre
   await new Promise(resolve => setImmediate(resolve));
   assert.match(lateError.stderrTail, /after close/);
   assert.ok(lateError.stderrTail.length <= 200);
+  assert.equal(lateError.unsent, undefined);
+});
+
+test('stdout end and a synchronous write failure stay shared and unmarked', async () => {
+  for (const syncThrow of [false, true]) {
+    const f = fixture(init); const client = await connect(f);
+    if (syncThrow) f.handle.stdin.write = () => { throw new Error('sync write throw'); };
+    const pending = client.request('turn/start');
+    if (!syncThrow) {
+      assert.equal(f.sent.some(message => message.method === 'turn/start'), true);
+      f.stdout.end();
+    }
+    const closed = await client.closed;
+    await assert.rejects(pending, err => err === closed && err.unsent !== true
+      && err.code === (syncThrow ? 'TRANSPORT' : 'STREAM_CLOSED'));
+  }
 });

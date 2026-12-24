@@ -15,6 +15,13 @@ export function codedError(message, code) {
   return Object.assign(new Error(message), { code, failure: Object.freeze({ message, code }) });
 }
 
+// Explicit pre-send rejection only. Never set this on stop()'s shared error: every
+// in-flight request and client.closed observe that same object, and stderr is attached later.
+function markUnsent(error) {
+  error.unsent = true;
+  return error;
+}
+
 // Diagnostics only: bounded, control-stripped stderr tail stashed on the error.
 function sanitizeStderr(text) {
   const cleaned = String(text ?? '')
@@ -95,7 +102,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
   }
   function onAbort() { stop('Codex transport cancelled', 'TRANSPORT', { includeStderr: false }); }
   function write(message) {
-    if (stopped) throw codedError('Codex transport is closed', 'STREAM_CLOSED');
+    if (stopped) throw markUnsent(codedError('Codex transport is closed', 'STREAM_CLOSED'));
     let data;
     try { data = JSON.stringify(message) + '\n'; } catch { throw codedError('Invalid Codex request', 'CODEX_REQUEST_REJECTED'); }
     const size = Buffer.byteLength(data);
@@ -109,10 +116,10 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
     }
   }
   function request(method, params = {}, optionalTimeoutMs = DEFAULT_TIMEOUT) {
-    if (stopped) return Promise.reject(codedError('Codex transport is closed', 'STREAM_CLOSED'));
+    if (stopped) return Promise.reject(markUnsent(codedError('Codex transport is closed', 'STREAM_CLOSED')));
     if (typeof method !== 'string' || !method || !Number.isFinite(optionalTimeoutMs) || optionalTimeoutMs <= 0)
       return Promise.reject(codedError('Invalid Codex request', 'CODEX_REQUEST_REJECTED'));
-    if (pending.size >= MAX_PENDING) return Promise.reject(codedError('Codex request limit exceeded', 'TRANSPORT'));
+    if (pending.size >= MAX_PENDING) return Promise.reject(markUnsent(codedError('Codex request limit exceeded', 'TRANSPORT')));
     const id = nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => stop('Codex request timed out', 'TIMEOUT'), optionalTimeoutMs);

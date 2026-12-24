@@ -4046,8 +4046,8 @@ test('idle reuse falls back gracefully when turn/start fails', async () => {
         if (method === 'turn/start') {
           turnStartCount += 1;
           if (turnStartCount === 2) {
-            // Only transport-side failures may fall back to a fresh thread.
-            throw Object.assign(new Error('turn/start failed'), { code: 'TRANSPORT' });
+            // Only an explicit pre-send rejection may fall back to a fresh thread.
+            throw Object.assign(new Error('turn/start failed'), { code: 'TRANSPORT', unsent: true });
           }
           const myTurn = ++turnCount;
           queueMicrotask(() => {
@@ -5267,6 +5267,22 @@ test('idle reuse fails the turn instead of replaying history after a non-recover
     { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
     { role: 'user', content: [{ type: 'text', text: 'continue' }] },
   ];
+
+  // STREAM_CLOSED and TRANSPORT without an explicit pre-send mark may already have been
+  // written. Fail the turn; do not open a fresh thread or replay history.
+  for (const code of ['STREAM_CLOSED', 'TRANSPORT']) {
+    const uncertain = makeAdapter(() => { throw Object.assign(new Error(`Codex transport ${code}`), { code }); });
+    const sessionId = `sess_uncertain_${code}`;
+    await collect(uncertain.adapter.stream(baseOptions({ sessionId })));
+    await assert.rejects(
+      collect(uncertain.adapter.stream(baseOptions({ sessionId, messages: nextMessages }))),
+      err => err.code === code && err.unsent !== true,
+    );
+    assert.equal(uncertain.mocks.length, 1, code);
+    assert.equal(uncertain.mocks[0].requests.filter(r => r.method === 'thread/start').length, 1, code);
+    assert.equal(uncertain.mocks[0].requests.filter(r => r.method === 'turn/start').length, 2, code);
+    assert.equal(uncertain.mocks[0].closeCalls, 1, code);
+  }
 
   // A timeout may already have been accepted server-side: fail, never resend the history.
   const timeoutCase = makeAdapter(() => { throw Object.assign(new Error('Codex request timed out'), { code: 'TIMEOUT' }); });

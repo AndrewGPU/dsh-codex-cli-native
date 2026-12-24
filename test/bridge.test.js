@@ -2115,6 +2115,10 @@ test('bridge trims empty schema bloat, flattens root allOf with a required union
 
 test('bridge surfaces structuredContent beside empty text and marks additionalContexts images without base64', async () => {
   const imagePayload = 'QUJD'.repeat(64);
+  const prose = 'data: 季度说明不是编码载荷';
+  const longB64 = `data:application/octet-stream;base64,${imagePayload}`;
+  const foldedB64 = `data:text/plain;charset=utf-8;base64,\n${imagePayload.slice(0, 76)}\n${imagePayload.slice(76)}  `;
+  const omit = { type: 'text', text: '[resource content omitted]' };
   const binaryResult = Buffer.from([1, 2, 3]);
   binaryResult.additionalContexts = ['binary context'];
   const hiddenSerializerResult = { additionalContexts: ['hidden context'] };
@@ -2190,7 +2194,70 @@ test('bridge surfaces structuredContent beside empty text and marks additionalCo
     { result: { content: [{ type: 'text', text: '' }], structuredContent: { type: 'resource', resource: { uri: 'file:///x', blob: imagePayload, text: '有效文本' } } }, expected: [{ type: 'text', text: '有效文本' }] },
     { result: { content: [{ type: 'resource', resource: { uri: 'file:///x', blob: imagePayload, text: '有效文本' } }] }, expected: [{ type: 'text', text: '有效文本' }] },
     { result: { structuredContent: { type: 'resource', resource: { uri: 'file:///x', blob: imagePayload } } }, expected: [{ type: 'text', text: '[resource content omitted]' }] },
-    { result: { structuredContent: { type: 'resource', resource: { uri: 'file:///x', blob: imagePayload, text: ' \t' } } }, expected: [{ type: 'text', text: '[resource content omitted]' }] },
+    { result: { content: [
+      { type: 'text', text: 'before' },
+      { type: 'resource', resource: { uri: 'file:///x', text: '  中文正文  ' } },
+      { type: 'resource', resource: { text: 'β' } },
+      { type: 'resource', resource: { uri: 'file:///z', blob: imagePayload, text: '仅正文' } },
+      { type: 'resource', resource: { text: ' \t' } },
+      { type: 'resource', resource: { text: prose } },
+      { type: 'resource', resource: { blob: imagePayload, text: prose } },
+      { type: 'resource', resource: { text: `  ${prose}` } },
+      { type: 'resource', resource: { text: 'data: 见下, 详细说明' } },
+      { type: 'resource', resource: { text: 'data:text/plain;base64,YQ==' } },
+      { type: 'resource', resource: { text: '  data:text/plain;base64,YQ==' } },
+      { type: 'resource', resource: { text: 'data:text/plain,hi' } },
+      { type: 'resource', resource: { blob: imagePayload, text: '  data:text/plain;base64,YQ==' } },
+      { type: 'resource', resource: { text: longB64 } },
+      { type: 'resource', resource: { text: foldedB64 } },
+    ] }, expected: [
+      { type: 'text', text: 'before' },
+      { type: 'text', text: '  中文正文  ' },
+      { type: 'text', text: 'β' },
+      { type: 'text', text: '仅正文' },
+      omit,
+      { type: 'text', text: prose },
+      { type: 'text', text: prose },
+      { type: 'text', text: `  ${prose}` },
+      { type: 'text', text: 'data: 见下, 详细说明' },
+      omit, omit, omit, omit, omit, omit,
+    ] },
+    { result: { content: [{ type: 'text', text: 'main' }] }, additionalContexts: [
+      { content: [
+        { type: 'text', text: '可见' },
+        { type: 'resource', resource: { uri: 'file:///x', text: '  中文正文  ' } },
+        { type: 'resource', resource: { blob: imagePayload, text: '仅正文' } },
+        { type: 'file', attachment: { name: 'a.bin', bytes: 3 } },
+        { type: 'resource', resource: { blob: imagePayload, text: prose } },
+        { type: 'resource', resource: { text: '  data:text/plain;base64,YQ==' } },
+        { type: 'text', text: '尾' },
+      ] },
+      { content: [
+        { type: 'resource', resource: { text: ' \t' } },
+        { type: 'resource', resource: { text: longB64 } },
+        { type: 'resource', resource: { blob: imagePayload, text: foldedB64 } },
+      ], text: 'fallback text' },
+      { type: 'resource', resource: { uri: 'file:///bin', blob: imagePayload, text: '直接正文' } },
+      { type: 'resource', resource: { blob: imagePayload, text: prose } },
+      { type: 'resource', resource: { text: foldedB64 } },
+      { type: 'resource', resource: { uri: 'file:///only', blob: imagePayload } },
+    ], expected: [
+      { type: 'text', text: 'main' },
+      { type: 'text', text: `可见\n  中文正文  \n仅正文\n[File "a.bin" (3 bytes)]\n${prose}\n尾` },
+      { type: 'text', text: 'fallback text' },
+      { type: 'text', text: '直接正文' },
+      { type: 'text', text: prose },
+      omit,
+      omit,
+    ] },
+    { result: { content: [{ type: 'text', text: '' }], structuredContent: { type: 'resource', mimeType: 'application/octet-stream', resource: { uri: 'file:///x', text: foldedB64 } } }, expected: [omit] },
+    { result: { type: 'resource', resource: { text: longB64 } }, expected: [omit] },
+    { result: { structuredContent: { type: 'resource', resource: { text: prose } } }, expected: [{ type: 'text', text: JSON.stringify({ type: 'resource', resource: { text: prose } }) }] },
+    { result: { structuredContent: { type: 'resource', resource: { uri: 'file:///x', text: '语'.repeat(130) } } }, expected: [{ type: 'text', text: `{"type":"resource","resource":{"uri":"file:///x","text":"${'语'.repeat(130)}"}}` }] },
+    { result: { structuredContent: { type: 'resource', resource: { text: 'data:text/plain;base64,YQ==' } } }, expected: [{ type: 'text', text: '{"type":"resource","resource":{"text":"data:text/plain;base64,YQ=="}}' }] },
+    { result: { structuredContent: { type: 'resource', note: 'keep-me', resource: { text: `data:application/octet-stream;base64,${'QQQQ'.repeat(80)}` } } }, expected: [{ type: 'text', text: JSON.stringify({ type: 'resource', note: 'keep-me', resource: { text: `data:application/octet-stream;base64,${'QQQQ'.repeat(80)}` } }) }] },
+    { result: { structuredContent: { type: 'resource', resource: { uri: 'file:///x', blob: imagePayload, text: ' \t' } } }, expected: [omit] },
+    { result: { structuredContent: { type: 'resource', resource: { uri: 'file:///x', blob: imagePayload, text: prose } } }, expected: [{ type: 'text', text: prose }] },
   ];
   let idx = 0;
   const liveTools = [{ name: 'empty_text_tool', description: 'Empty', parameters: { type: 'object', properties: {} } }];
