@@ -727,7 +727,33 @@ function requestImageTarget(width, height, maxBytes) {
   };
 }
 
-async function formatMcpContent(result, { attachments, signal, additionalContexts, imageDetail } = {}) {
+// One short marker for a result file or an additional-context image. The host
+// lookup and the execution-environment mapping share one try, and the attachment
+// service stays the receiver. A missing attachment, a blank path, or a failed
+// mapping keeps the original marker. Never read a path off the content block.
+function readonlyAttachmentText(kind, attachment, attachments, mapHostPath) {
+  const file = kind === 'file';
+  const name = attachment?.name || (file ? 'file' : 'image');
+  const label = file
+    ? `File "${name}" (${attachment?.bytes ?? 0} bytes)`
+    : `Image "${name}"`;
+  const read = file ? attachments?.fileHostPath : attachments?.imageHostPath;
+  let located = '';
+  if (attachment && typeof read === 'function' && typeof mapHostPath === 'function') {
+    try {
+      const hostPath = read.call(attachments, attachment);
+      const mapped = typeof hostPath === 'string' && hostPath.trim() ? mapHostPath(hostPath) : '';
+      if (typeof mapped === 'string' && mapped.trim()) {
+        located = `; read-only at ${JSON.stringify(mapped)}`;
+      }
+    } catch {
+      located = '';
+    }
+  }
+  return `[${label}${located}]`;
+}
+
+async function formatMcpContent(result, { attachments, signal, additionalContexts, imageDetail, mapHostPath } = {}) {
   const items = [];
   let imageBytes = 0;
   let omittedDataImage = false;
@@ -747,7 +773,10 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
       if (block.type === 'text' && typeof block.text === 'string') {
         items.push({ type: 'text', text: block.text });
       } else if (block.type === 'file') {
-        items.push({ type: 'text', text: `[File "${block.attachment?.name || 'file'}" (${block.attachment?.bytes ?? 0} bytes)]` });
+        items.push({
+          type: 'text',
+          text: readonlyAttachmentText('file', block.attachment, attachments, mapHostPath),
+        });
       } else if (block.type === 'image') {
         if (block.offloaded === true) {
           const hostPath = block.attachment && typeof attachments?.imageHostPath === 'function'
@@ -862,9 +891,12 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
         const parts = [];
         for (const block of ctxBlock.content) {
           if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text);
-          else if (block?.type === 'file') parts.push(`[File "${block.attachment?.name || 'file'}" (${block.attachment?.bytes ?? 0} bytes)]`);
-          // Mark the image's presence without ever inlining its data (base64 would flood context).
-          else if (block?.type === 'image') parts.push(`[Image "${block.attachment?.name || 'image'}"]`);
+          else if (block?.type === 'file') {
+            parts.push(readonlyAttachmentText('file', block.attachment, attachments, mapHostPath));
+          } else if (block?.type === 'image') {
+            // Mark the image's presence without ever inlining its data (base64 would flood context).
+            parts.push(readonlyAttachmentText('image', block.attachment, attachments, mapHostPath));
+          }
           else if (block?.type === 'resource') {
             // Blank text or a data URL stays absent so an outer text/output/structuredContent
             // fallback keeps its existing priority.
@@ -1126,6 +1158,7 @@ function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
 export function createBridge({
   getTools = () => undefined,
   getAttachments = () => undefined,
+  mapHostPath,
   resolveAgent = () => undefined,
   // Presentation transports a host may present in place of the registry projection (DSH reserves
   // `run_code` for PTC). Extend this list so a renamed or additional transport cannot silently
@@ -1475,6 +1508,7 @@ export function createBridge({
       const isError = attempt.settled?.isError === true;
       const content = await formatMcpContent(attempt.settled, {
         attachments: getAttachments?.(),
+        mapHostPath,
         signal,
         additionalContexts: attempt.additionalContexts,
         imageDetail: route.imageDetail,
@@ -1516,7 +1550,7 @@ export function createBridge({
       const requestId = msg.params?.requestId;
       if (requestId !== undefined) {
         // Stop the in-flight tool execution so a cancelled call cannot keep billing/generating.
-        route.inFlightCalls.get(String(requestId))?.abort();
+        route.inFlightCalls.get(requestId)?.abort();
       }
       return null;
     }
@@ -1543,9 +1577,17 @@ export function createBridge({
       return { jsonrpc: '2.0', id: msg.id, result: { tools: entries } };
     }
     if (method === 'tools/call') {
+      // The Map keeps the raw JSON-RPC id, so 7 and "7" are different calls. A same-type id
+      // that is still in flight is refused before execute and must not replace or cancel it.
+      if (route.inFlightCalls.has(msg.id)) {
+        return {
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32600, message: 'Duplicate in-flight request id' },
+        };
+      }
       const callAbort = new AbortController();
-      const callKey = String(msg.id);
-      route.inFlightCalls.set(callKey, callAbort);
+      route.inFlightCalls.set(msg.id, callAbort);
       try {
         const callSignal = reqAbortSignal
           ? AbortSignal.any([callAbort.signal, reqAbortSignal])
@@ -1553,8 +1595,7 @@ export function createBridge({
         const result = await handleMcpToolCall(route, msg.params, callSignal);
         return { jsonrpc: '2.0', id: msg.id, result };
       } finally {
-        // A duplicate msg.id may have replaced this controller; only remove our own entry.
-        if (route.inFlightCalls.get(callKey) === callAbort) route.inFlightCalls.delete(callKey);
+        if (route.inFlightCalls.get(msg.id) === callAbort) route.inFlightCalls.delete(msg.id);
       }
     }
     if (method === 'resources/list') {

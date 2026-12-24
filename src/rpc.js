@@ -22,6 +22,10 @@ function markUnsent(error) {
   return error;
 }
 
+// Module-level on purpose: it must not retain a transport or session. stop()
+// leaves it on stdin so a backlog write's asynchronous EPIPE is not uncaught.
+function ignoreLateStdinError() {}
+
 // Diagnostics only: bounded, control-stripped stderr tail stashed on the error.
 function sanitizeStderr(text) {
   const cleaned = String(text ?? '')
@@ -92,7 +96,11 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
     try { child.terminate(); } catch { /* provider already stopped */ }
     // Detach only the handlers this transport registered: the streams belong to the
     // provider, and stderr listeners must survive so late output still refreshes the
-    // closed error when stderr diagnostics are attached.
+    // closed error when stderr diagnostics are attached. A backlog write can emit
+    // EPIPE after end()/terminate(); install a non-capturing sink first, then drop
+    // this connection's listener. stop() runs once, so the sink is not stacked, and
+    // a host listener on the same pipe is left in place.
+    child.stdin?.on('error', ignoreLateStdinError);
     child.stdout?.removeListener('error', onStdoutError);
     child.stdout?.removeListener('data', onData);
     child.stdout?.removeListener('end', onStdoutEnd);

@@ -371,7 +371,7 @@ function unitTokens(unit) {
   return unit.items.reduce((total, item) => total + itemTokens(item), 0);
 }
 
-// Caller already confirmed `text` exceeds `ceilingTokens` via `textOverTokens` (ceiling >= 400).
+// Per-item callers pass a ceiling of at least 400. Fair-share may pass 64, which still fits an error prefix, the original-length marker, and a tail.
 function elideTextToTokens(text, ceilingTokens) {
   const len = text.length;
   const room = Math.max(0, ceilingTokens - estimateTokens(elideMarker(len, len)));
@@ -567,6 +567,49 @@ function unitChars(unit) {
   }, 0);
 }
 
+/** When the kept newest unit is a parallel native batch still over budget, elide only outputs that exceed their share. */
+function fairShareNewestBatch(unit, messages, budget) {
+  if (unit?.kind !== 'call-batch') return false;
+  const outputs = [];
+  let fixed = 0;
+  for (const item of unit.items) {
+    if (item.type === 'function_call_output' && typeof item.output === 'string') {
+      outputs.push({ item, tokens: itemTokens(item) });
+    } else fixed += itemTokens(item);
+  }
+  // Each native output is already paired with its call, so two outputs are a parallel batch.
+  if (outputs.length < 2) return false;
+  // Post-ceiling sizes, cached once. Sort is stable, so equal outputs keep their item order.
+  outputs.sort((a, b) => a.tokens - b.tokens);
+  let locked = 0;
+  let index = 0;
+  const room = budget - fixed;
+  for (; index < outputs.length; index += 1) {
+    const { tokens } = outputs[index];
+    const share = Math.floor((room - locked) / (outputs.length - index));
+    if (tokens > share) break;
+    locked += tokens;
+  }
+  if (index >= outputs.length) return false;
+  // Arguments may already fill the budget (room <= 0). Still tighten oversized outputs to the
+  // 64-token floor; short outputs and the arguments themselves stay untouched. The 400-token
+  // per-item ceiling is unchanged, and a share below 64 is not forced under the budget.
+  const target = Math.max(64, Math.floor((room - locked) / (outputs.length - index)));
+  let changed = false;
+  for (let i = index; i < outputs.length; i += 1) {
+    const { item, tokens } = outputs[i];
+    if (tokens <= target) continue;
+    const source = resultMessageIndex.get(item);
+    if (!Number.isInteger(source)) continue;
+    const next = elideTextToTokens(toolOutputText(messages[source]), target);
+    if (next !== item.output) {
+      item.output = next;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 /**
  * Build the replay for a fresh Codex thread.
  *
@@ -631,6 +674,10 @@ export function buildHistoryReplay(messages, {
   }
   const droppedUnits = units.slice(0, cut);
   const keptUnits = units.slice(cut);
+  if (keptTokens > budget && fairShareNewestBatch(keptUnits[keptUnits.length - 1], messages, budget)) {
+    anyElided = true;
+    keptTokens = unitTokens(keptUnits[keptUnits.length - 1]);
+  }
   const droppedChars = droppedUnits.reduce((total, unit) => total + unitChars(unit), 0);
   const items = [];
   if (droppedUnits.length > 0) {

@@ -200,7 +200,13 @@ test('the bounded replay keeps the newest requests and summarizes only dropped m
   assert.equal(kept[0].content[0].text, 'current request about DSH');
 });
 
-test('token estimation is CJK-aware and the budget follows the model window', () => {
+test('token estimation is CJK-aware and the budget follows the model window', t => {
+  const previous = process.env.DSH_CODEX_REPLAY_TOKENS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_CODEX_REPLAY_TOKENS;
+    else process.env.DSH_CODEX_REPLAY_TOKENS = previous;
+  });
+  delete process.env.DSH_CODEX_REPLAY_TOKENS;
   assert.ok(estimateTokens('中文'.repeat(500)) > estimateTokens('ab'.repeat(500)));
   assert.equal(historyBudgetTokens(200_000), 98_000);
   assert.equal(historyBudgetTokens(8_000), 1_000);
@@ -300,4 +306,60 @@ test('oversized CJK failed tool output stays within the 400-token ceiling', () =
   const exact = build(toolResult('c1', exactText));
   assert.equal(exact.anyElided, false);
   assert.equal(exact.items[1].output, exactText);
+});
+
+test('newest parallel batch over the budget is fair-shared from the original outputs', () => {
+  const cjk = n => '测'.repeat(n);
+  const lengths = text => [...text.matchAll(/original length (\d+)/g)].map(match => Number(match[1]));
+  const run = (specs, options) => {
+    const calls = specs.map((spec, i) => call(`c${i}`, 'read', JSON.stringify({ i })));
+    const results = specs.map((spec, i) => (spec.error ? toolError(`c${i}`, spec.text) : toolResult(`c${i}`, spec.text)));
+    const messages = [user('prior'), assistantCalls(...calls), ...results];
+    const before = JSON.stringify(messages);
+    const replay = buildHistoryReplay(messages, options);
+    assert.equal(JSON.stringify(messages), before);
+    const outputs = replay.items.filter(item => item.type === 'function_call_output');
+    assert.deepEqual(outputs.map(item => item.call_id), calls.map(item => item.id));
+    return { replay, outputs };
+  };
+  for (const [count, chars] of [[7, 30_000], [10, 40_000]]) {
+    const { replay, outputs } = run(Array.from({ length: count }, () => ({ text: cjk(chars) })), { budgetTokens: 98_000, contextWindowTokens: 200_000 });
+    assert.equal(replay.anyElided, true);
+    assert.ok(replay.keptTokens <= 98_000 && replay.keptTokens > 90_000);
+    for (const output of outputs) {
+      const marks = lengths(output.output);
+      assert.ok(marks.length >= 1 && marks.every(n => n === chars));
+    }
+  }
+  const phrase = 'characters elided by the replay budget';
+  const marked = `HEAD-MARK${cjk(15_000)}MIDPOINT-ORCHID${cjk(15_000)}TAIL-MARK`;
+  const quoted = `${phrase}\n${cjk(30_000)}`;
+  const { replay, outputs } = run([
+    { text: 'ok-small' },
+    { text: 'fail-small', error: true },
+    { text: '[Image #1: shot.png]\nshort caption' },
+    { text: marked, error: true },
+    { text: quoted },
+    { text: cjk(30_000) },
+    { text: cjk(30_000) },
+  ], { budgetTokens: 98_000, contextWindowTokens: 200_000 });
+  assert.deepEqual(outputs.slice(0, 3).map(item => item.output), [
+    'ok-small',
+    `${TOOL_ERROR_MARKER}\nfail-small`,
+    '[Image #1: shot.png]\nshort caption',
+  ]);
+  const erred = outputs[3].output;
+  const rawError = `${TOOL_ERROR_MARKER}\n${marked}`;
+  assert.ok(erred.startsWith(`${TOOL_ERROR_MARKER}\nHEAD-MARK`));
+  assert.ok(erred.includes('MIDPOINT-ORCHID') && erred.endsWith('TAIL-MARK') && erred.length < rawError.length);
+  const errorMarks = lengths(erred);
+  assert.ok(errorMarks.length >= 1 && errorMarks.every(n => n === rawError.length));
+  assert.ok(outputs[4].output.length < quoted.length);
+  const quotedMarks = lengths(outputs[4].output);
+  assert.ok(quotedMarks.length >= 1 && quotedMarks.every(n => n === quoted.length));
+  assert.ok(replay.keptTokens <= 98_000);
+  const tight = run(Array.from({ length: 7 }, (_, i) => ({ text: cjk(2_000), error: i === 0 })), { budgetTokens: 1_000, contextWindowTokens: 8_000 });
+  assert.ok(tight.replay.keptTokens <= 1_000 && tight.outputs[0].output.startsWith(`${TOOL_ERROR_MARKER}\n`) && tight.outputs[0].output.endsWith('测'));
+  assert.deepEqual(lengths(tight.outputs[0].output), [2_013]);
+  assert.deepEqual(lengths(tight.outputs[1].output), [2_000]);
 });

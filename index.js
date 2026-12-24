@@ -321,6 +321,7 @@ export function apply(ctx, config = {}) {
     const bridge = createBridge({
       getTools: () => ctx.get?.('tools'),
       getAttachments: () => ctx.get?.('attachments'),
+      mapHostPath: path => ctx.get?.('fs')?.processPathFromHostPath?.(path),
       resolveAgent: sid => stepTracker.resolveAgentBySession(sid),
       log: msg => ctx.logger?.debug?.('[codex-cli-native] %s', msg),
     });

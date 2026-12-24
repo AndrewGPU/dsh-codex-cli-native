@@ -908,6 +908,10 @@ test('bridge prefers live tools service schemas when the step has no toolSet', a
 
 test('bridge formats file blocks, remote image URLs, offloaded image paths, and never leaks binary base64', async () => {
   const binaryPayload = 'QUJD'.repeat(2000);
+  const hostFile = '/host/files/notes.txt';
+  const execFile = '/exec/files/notes.txt';
+  const hostImage = '/host/images/extra.png';
+  const execImage = '/exec/images/extra.png';
   const toolsService = {
     schemas: () => [{ name: 'content_tool', description: 'Content', parameters: { type: 'object', properties: {} } }],
     async execute(input) {
@@ -915,8 +919,11 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
         results: [{
           callId: input.callId,
           result: {
+            value: { secret: 'do-not-show' },
             content: [
               { type: 'file', attachment: { name: 'report.pdf', bytes: 2048 } },
+              { type: 'file', attachment: { attachmentId: 'ok', name: 'notes.txt', bytes: 12, path: '/block/notes' } },
+              { type: 'file', attachment: { attachmentId: 'bad', name: 'bad.bin', bytes: 4, path: '/block/bad' } },
               { type: 'image', url: 'https://example.test/pic.png' },
               { type: 'image', attachment: { attachmentId: 'att_known', name: 'shot.png' }, offloaded: true },
               { type: 'image', attachment: { attachmentId: 'att_unknown' }, offloaded: true },
@@ -925,14 +932,33 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
             ],
           },
         }],
+        additionalContexts: [{
+          role: 'user',
+          content: [
+            { type: 'reasoning', text: 'private-reasoning' },
+            { type: 'image', attachment: { attachmentId: 'img', name: 'extra.png', path: '/block/img' }, data: binaryPayload },
+          ],
+        }],
       };
     },
   };
   const attachments = {
-    imageHostPath: ref => (ref?.attachmentId === 'att_known' ? '/tmp/readonly-shot.png' : undefined),
+    hostFiles: { ok: hostFile },
+    hostImages: { att_known: '/tmp/readonly-shot.png', img: hostImage },
+    fileHostPath(ref) {
+      if (ref?.attachmentId === 'bad') throw new Error('bad ref');
+      return this.hostFiles[ref?.attachmentId];
+    },
+    imageHostPath(ref) {
+      return this.hostImages[ref?.attachmentId];
+    },
     async readImageRequest() { throw new Error('must not be called for offloaded images'); },
   };
-  const bridge = createBridge({ getTools: () => toolsService, getAttachments: () => attachments });
+  const bridge = createBridge({
+    getTools: () => toolsService,
+    getAttachments: () => attachments,
+    mapHostPath: hostPath => hostPath === hostFile ? execFile : hostPath === hostImage ? execImage : undefined,
+  });
   try {
     const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
     bridge.bindRoute(route.token, {
@@ -944,14 +970,19 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
     });
     assert.deepEqual(call.json.result.content, [
       { type: 'text', text: '[File "report.pdf" (2048 bytes)]' },
+      { type: 'text', text: `[File "notes.txt" (12 bytes); read-only at ${JSON.stringify(execFile)}]` },
+      { type: 'text', text: '[File "bad.bin" (4 bytes)]' },
       { type: 'text', text: '[Image URL: https://example.test/pic.png]' },
       { type: 'text', text: '[Image "shot.png" offloaded; read-only copy at "/tmp/readonly-shot.png"]' },
       { type: 'text', text: '[image unavailable]' },
       { type: 'text', text: '[audio content omitted]' },
       { type: 'text', text: '[blob content omitted]' },
+      { type: 'text', text: `[Image "extra.png"; read-only at ${JSON.stringify(execImage)}]` },
     ]);
     // A JSON.stringify fallback would push the whole base64 payload into the model context.
     assert.ok(!call.raw.includes('QUJDQUJD'), 'binary payload must not leak into the tool result');
+    assert.ok(!call.raw.includes(hostFile) && !call.raw.includes(hostImage));
+    assert.ok(!call.raw.includes('/block/') && !call.raw.includes('do-not-show') && !call.raw.includes('private-reasoning'));
   } finally {
     await bridge.close();
   }
@@ -997,14 +1028,20 @@ test('bridge fires onToolEnd after unbindStep removes the step mid-call', async 
 });
 
 test('bridge aborts an in-flight tool call on notifications/cancelled', async () => {
-  let startedResolve;
-  const started = new Promise(resolve => { startedResolve = resolve; });
-  let capturedSignal;
+  const signals = [];
+  let started = 0;
+  let markStarted = () => {};
+  const untilStarted = () => new Promise(resolve => { markStarted = resolve; });
+  let gate = untilStarted();
   const toolsService = {
     schemas: () => [{ name: 'slow_tool', description: 'Slow', parameters: { type: 'object', properties: {} } }],
     execute(input) {
-      capturedSignal = input.signal;
-      startedResolve();
+      const index = started++;
+      if (index >= 2) {
+        return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'reused' }] } }] };
+      }
+      signals[index] = input.signal;
+      markStarted();
       return new Promise((resolve, reject) => {
         input.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
       });
@@ -1017,18 +1054,34 @@ test('bridge aborts an in-flight tool call on notifications/cancelled', async ()
       schemas: toolsService.schemas(),
       step: { agent: { id: 'agent_1' }, signal: new AbortController().signal, runInInitiator: fn => fn() },
     });
-    const pending = httpPostJson(route.mcpUrl, {
-      jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'slow_tool', arguments: {} },
+    const call = id => httpPostJson(route.mcpUrl, {
+      jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'slow_tool', arguments: {} },
     });
-    await started;
-    const cancel = await httpPostJson(route.mcpUrl, {
-      jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 7 },
+    const cancel = requestId => httpPostJson(route.mcpUrl, {
+      jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId },
     });
-    assert.equal(cancel.status, 202);
-    const res = await pending;
+    const numeric = call(7);
+    await gate;
+    gate = untilStarted();
+    const textual = call('7');
+    await gate;
+    const duplicate = await call(7);
+    assert.equal(started, 2, 'a same-type in-flight id must not execute again');
+    assert.equal(duplicate.json.error.code, -32600);
+    assert.equal(signals[0].aborted, false);
+    const cancelNumeric = await cancel(7);
+    assert.equal(cancelNumeric.status, 202);
+    const res = await numeric;
     assert.equal(res.json.result.isError, true);
     assert.equal(res.json.result.content[0].text, 'aborted');
-    assert.equal(capturedSignal.aborted, true, 'cancelled call must abort the request-scoped signal');
+    assert.equal(signals[0].aborted, true, 'cancelled call must abort the request-scoped signal');
+    assert.equal(signals[1].aborted, false);
+    assert.equal((await cancel('7')).status, 202);
+    const textualRes = await textual;
+    assert.equal(textualRes.json.id, '7');
+    assert.equal(textualRes.json.result.content[0].text, 'aborted');
+    assert.equal(signals[1].aborted, true);
+    assert.equal((await call(7)).json.result.content[0].text, 'reused');
   } finally {
     await bridge.close();
   }
