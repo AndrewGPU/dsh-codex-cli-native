@@ -77,6 +77,12 @@ const DENIED_ERROR_CODES = new Set([
   'POLICY_DENIED',
   'UNAUTHORIZED',
   'FORBIDDEN',
+  // 0.4 carries these on error.info.code. They outrank deferred wording; unknown codes stay out.
+  'APPROVAL_REJECTED',
+  'APPROVAL_CANCELLED',
+  'APPROVAL_UNAVAILABLE',
+  'ABORTED',
+  'ABORTED_BEFORE_DISPATCH',
 ]);
 const DENIED_ERROR_PATTERNS = [
   /\bpermission\s+denied\b/i,
@@ -519,6 +525,13 @@ function upperString(v) {
   return typeof v === 'string' ? v.trim().toUpperCase() : '';
 }
 
+// 0.4 puts the machine code on error.info.code. info.reason is private and is never consulted.
+function infoCode(node) {
+  const info = node?.info;
+  if (!info || typeof info !== 'object') return '';
+  return upperString(info.code);
+}
+
 function isDeniedError(err, messageText) {
   for (const node of errorChain(err)) {
     if (
@@ -527,6 +540,7 @@ function isDeniedError(err, messageText) {
       || DENIED_ERROR_CODES.has(upperString(node.code))
       || DENIED_ERROR_CODES.has(upperString(node.errorCode))
       || DENIED_ERROR_CODES.has(upperString(node.reason))
+      || DENIED_ERROR_CODES.has(infoCode(node))
     ) {
       return true;
     }
@@ -535,7 +549,9 @@ function isDeniedError(err, messageText) {
 }
 
 function isDeferredError(err, messageText) {
-  if (isDeniedError(err, messageText)) return false;
+  // Denial, approval/abort, and CAPABILITY_NOT_SELECTED win over deferred wording or a nested
+  // TOOL_DEFERRED. A plain deferred tool is unchanged.
+  if (isDeniedError(err, messageText) || isCapabilityNotSelected(err, messageText)) return false;
   for (const node of errorChain(err)) {
     if (
       node.deferred === true
@@ -1420,12 +1436,13 @@ export function createBridge({
     }
   }
 
-  async function handleMcpToolCall(route, params, reqAbortSignal) {
-    if (!route.step) {
-      // Idle resident bridge: Codex may still probe/call tools between DSH turns; never execute
-      // them outside an attributable DSH turn (no lease, no initiator wrapping, no billing signal).
+  async function handleMcpToolCall(route, params, reqAbortSignal, stepAtRequest) {
+    if (stepAtRequest == null || route.step !== stepAtRequest) {
+      // Idle, or this POST's step was replaced before the body or an earlier batch item finished.
+      // Refuse before hooks and before any tool refresh so the replacement turn is not touched.
       return { content: [{ type: 'text', text: 'No active host turn for tool execution.' }], isError: true };
     }
+    const step = stepAtRequest;
     const toolsSvc = getTools?.();
     if (!toolsSvc || typeof toolsSvc.execute !== 'function') {
       return { content: [{ type: 'text', text: 'Host tools service is unavailable.' }], isError: true };
@@ -1469,13 +1486,12 @@ export function createBridge({
     const args = params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
       ? params.arguments
       : {};
-    const step = route.step;
     const agent = step?.agent ?? (route.sessionId ? resolveAgent?.(route.sessionId) : undefined);
     const signal = step?.signal ? AbortSignal.any([reqAbortSignal, step.signal]) : reqAbortSignal;
     stats.mcpCalls++;
-    route.step?.onActivity?.();
+    step?.onActivity?.();
     onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'start' });
-    route.step?.onToolStart?.();
+    step?.onToolStart?.();
 
     const invokeOnce = async (toolName, toolArgs) => {
       const callId = `codex-mcp-${randomUUID()}`;
@@ -1484,6 +1500,9 @@ export function createBridge({
         // Activity hooks and the initiator wrapper may revoke a call before execute runs.
         if (signal.aborted) throw new Error('MCP tool call was cancelled.');
         if (routes.get(route.token) !== route) throw new Error('MCP route is no longer active.');
+        // After runInInitiator, defer activation, and the original retry. Already-entered execute
+        // is not interrupted. Wording stays the existing cancellation text.
+        if (route.step !== step) throw new Error('MCP tool call was cancelled.');
         return toolsSvc.execute(execInput);
       };
       try {
@@ -1519,10 +1538,13 @@ export function createBridge({
       // Discovery/activation can mutate existing schema objects in place, which the shallow
       // snapshot cannot see: always force a digest check for those tools so a changed schema still
       // pushes notifications/tools/list_changed. Ordinary calls keep the cheap fast path.
-      refreshRouteTools(route, {
-        pushIfChanged: true,
-        force: didDeferActivate || dshName === 'ops_discover_tools' || dshName === DEFER_TOOL_NAME,
-      });
+      // A turn change during this POST must not rebuild or announce tools for the replacement step.
+      if (route.step === step) {
+        refreshRouteTools(route, {
+          pushIfChanged: true,
+          force: didDeferActivate || dshName === 'ops_discover_tools' || dshName === DEFER_TOOL_NAME,
+        });
+      }
       step?.onActivity?.();
       onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'end' });
 
@@ -1573,7 +1595,7 @@ export function createBridge({
     }
   }
 
-  async function handleMcpRpcMessage(route, msg, reqAbortSignal) {
+  async function handleMcpRpcMessage(route, msg, reqAbortSignal, stepAtRequest) {
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
       return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
     }
@@ -1625,7 +1647,7 @@ export function createBridge({
         const callSignal = reqAbortSignal
           ? AbortSignal.any([callAbort.signal, reqAbortSignal])
           : callAbort.signal;
-        const result = await handleMcpToolCall(route, msg.params, callSignal);
+        const result = await handleMcpToolCall(route, msg.params, callSignal, stepAtRequest);
         return { jsonrpc: '2.0', id: msg.id, result };
       } finally {
         if (route.inFlightCalls.get(msg.id) === callAbort) route.inFlightCalls.delete(msg.id);
@@ -1677,6 +1699,8 @@ export function createBridge({
       writeJson(res, 405, { error: 'method not allowed' });
       return;
     }
+    // Pin the turn before the body await. Single and batch calls share it; only tools/call enforces it.
+    const stepAtRequest = route.step;
     const { tooLarge, buffer } = await readRequestBody(req, MAX_MCP_BODY_BYTES);
     if (req.aborted || res.destroyed) return;
     if (tooLarge) {
@@ -1705,7 +1729,7 @@ export function createBridge({
           if (abortController.signal.aborted || res.writableEnded || res.destroyed) return;
           // Route deletion stops new dispatches, but the connected client still gets completed replies.
           if (routes.get(route.token) !== route) break;
-          const reply = await handleMcpRpcMessage(route, msg, abortController.signal);
+          const reply = await handleMcpRpcMessage(route, msg, abortController.signal, stepAtRequest);
           if (reply) responses.push(reply);
         }
         if (res.writableEnded || res.destroyed) return; // client disappeared while the call ran
@@ -1717,7 +1741,7 @@ export function createBridge({
         writeJson(res, 200, responses, { 'Mcp-Session-Id': route.token });
         return;
       }
-      const reply = await handleMcpRpcMessage(route, parsed, abortController.signal);
+      const reply = await handleMcpRpcMessage(route, parsed, abortController.signal, stepAtRequest);
       if (res.writableEnded || res.destroyed) return; // write-back after disconnect throws on dead sockets
       if (!reply) {
         res.writeHead(202, { 'Mcp-Session-Id': route.token });

@@ -10,6 +10,7 @@ import {
   buildHistoryUnits,
   elideText,
   estimateTokens,
+  historyBudgetForCurrentTurn,
   historyBudgetTokens,
   splitLeadingInstructions,
 } from '../src/replay.js';
@@ -211,6 +212,29 @@ test('token estimation is CJK-aware and the budget follows the model window', t 
   assert.ok(estimateTokens('中文'.repeat(500)) > estimateTokens('ab'.repeat(500)));
   assert.equal(historyBudgetTokens(200_000), 98_000);
   assert.equal(historyBudgetTokens(8_000), 1_000);
+});
+
+test('history budget for the current turn leaves room for long CJK input without dropping below the floor', t => {
+  const previous = process.env.DSH_CODEX_REPLAY_TOKENS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_CODEX_REPLAY_TOKENS;
+    else process.env.DSH_CODEX_REPLAY_TOKENS = previous;
+  });
+  delete process.env.DSH_CODEX_REPLAY_TOKENS;
+  const short = '请用一句话回答。';
+  assert.equal(historyBudgetForCurrentTurn(200_000, short), historyBudgetTokens(200_000));
+  assert.equal(historyBudgetForCurrentTurn(200_000, short), 98_000);
+  const long = '中'.repeat(100_000);
+  assert.equal(estimateTokens(long), 105_000);
+  assert.equal(historyBudgetForCurrentTurn(200_000, long), 83_000);
+  assert.equal(historyBudgetForCurrentTurn(8_000, long), 1_000);
+
+  process.env.DSH_CODEX_REPLAY_TOKENS = '20000';
+  assert.equal(historyBudgetForCurrentTurn(200_000, short), 20_000);
+  const tighter = '中'.repeat(170_000);
+  assert.equal(estimateTokens(tighter), 178_500);
+  assert.equal(historyBudgetForCurrentTurn(200_000, tighter), 9_500);
+  assert.ok(historyBudgetForCurrentTurn(200_000, tighter) < 20_000);
 });
 
 test('a duplicate call id that repeats across turns never pairs its later result with the stalled call', () => {

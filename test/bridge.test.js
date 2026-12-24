@@ -76,6 +76,43 @@ function httpPostJson(url, body, headers = {}) {
   });
 }
 
+// `ready` resolves on 100 Continue, which this server emits only after the POST handler is waiting
+// in readRequestBody. Rebind after that, then finish(); no timer.
+function httpPostHeld(url, body) {
+  const data = Buffer.from(JSON.stringify(body));
+  const u = new URL(url);
+  let resolve;
+  let reject;
+  const done = new Promise((res, rej) => { resolve = res; reject = rej; });
+  const req = http.request({
+    hostname: u.hostname,
+    port: u.port,
+    path: `${u.pathname}${u.search}`,
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Length': data.length,
+      Expect: '100-continue',
+    },
+  }, res => {
+    const chunks = [];
+    res.on('data', c => chunks.push(c));
+    res.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let json = null;
+      try { json = JSON.parse(raw); } catch { /* non-json */ }
+      resolve({ status: res.statusCode, raw, json });
+    });
+  });
+  const ready = new Promise((res, rej) => {
+    req.on('continue', res);
+    req.on('error', rej);
+  });
+  req.on('error', reject);
+  req.flushHeaders();
+  return { ready, finish() { req.end(data); return done; } };
+}
+
 test('readBiliOriginSync parses JSON proxy-origin, passthrough flag, plain URL, and explicit override', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-bili-origin-'));
   try {
@@ -1040,6 +1077,196 @@ test('bridge fires onToolEnd after unbindStep removes the step mid-call', async 
   }
 });
 
+test('bridge pins tools/call to the step captured before the body and before execute', async () => {
+  const schemas = [
+    { name: 'defer_execute_tool', description: 'Activate', parameters: { type: 'object', properties: { name: { type: 'string' } } } },
+    { name: 'plugin_tool', description: 'Plugin', parameters: { type: 'object', properties: {} } },
+    { name: 'other_tool', description: 'Other', parameters: { type: 'object', properties: {} } },
+  ];
+  const idle = 'No active host turn for tool execution.';
+  const call = (id, name) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: {} } });
+  const makeStep = id => {
+    const events = [];
+    return {
+      agent: { id },
+      signal: new AbortController().signal,
+      events,
+      onToolStart() { events.push('start'); },
+      onToolEnd() { events.push('end'); },
+      runInInitiator: fn => fn(),
+    };
+  };
+  const ok = input => ({ results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'ok' }] } }] });
+
+  {
+    const executed = [];
+    const bridge = createBridge({
+      getTools: () => ({
+        schemas: () => schemas,
+        async execute(input) {
+          executed.push(`${input.name}@${input.agent?.id ?? ''}`);
+          return ok(input);
+        },
+      }),
+    });
+    try {
+      const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+      const oldStep = makeStep('old');
+      const newStep = makeStep('new');
+      bridge.bindRoute(route.token, { schemas, step: oldStep });
+      const held = httpPostHeld(route.mcpUrl, [call(1, 'plugin_tool'), call(2, 'other_tool')]);
+      await held.ready;
+      bridge.bindRoute(route.token, { step: newStep });
+      const rebound = await held.finish();
+      assert.deepEqual(executed, []);
+      assert.deepEqual(rebound.json.map(item => item.result.content[0].text), [idle, idle]);
+      assert.deepEqual(oldStep.events, []);
+      assert.deepEqual(newStep.events, []);
+      const listed = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} });
+      assert.ok(listed.json.result.tools.some(tool => tool.name === 'plugin_tool'));
+
+      const meta = httpPostHeld(route.mcpUrl, call(4, 'plugin_tool'));
+      await meta.ready;
+      assert.equal(bridge.bindRoute(route.token, { model: 'gpt-test' }), true);
+      const kept = await meta.finish();
+      assert.equal(kept.json.result.content[0].text, 'ok');
+      assert.deepEqual(executed, ['plugin_tool@new']);
+      assert.deepEqual(newStep.events, ['start', 'end']);
+
+      bridge.unbindStep(route.token);
+      const idleHeld = httpPostHeld(route.mcpUrl, [
+        call(5, 'plugin_tool'),
+        { jsonrpc: '2.0', id: 6, method: 'tools/list', params: {} },
+      ]);
+      await idleHeld.ready;
+      bridge.bindRoute(route.token, { step: newStep });
+      const fromIdle = await idleHeld.finish();
+      assert.equal(fromIdle.json[0].result.content[0].text, idle);
+      assert.ok(fromIdle.json[1].result.tools.some(tool => tool.name === 'other_tool'));
+      assert.deepEqual(executed, ['plugin_tool@new']);
+      assert.deepEqual(newStep.events, ['start', 'end']);
+    } finally {
+      await bridge.close();
+    }
+  }
+
+  {
+    let release;
+    const released = new Promise(resolve => { release = resolve; });
+    let markStarted;
+    const started = new Promise(resolve => { markStarted = resolve; });
+    const executed = [];
+    const bridge = createBridge({
+      getTools: () => ({
+        schemas: () => schemas,
+        async execute(input) {
+          executed.push(`${input.name}@${input.agent?.id ?? ''}`);
+          if (input.name === 'plugin_tool') {
+            markStarted();
+            await released;
+          }
+          return ok(input);
+        },
+      }),
+    });
+    try {
+      const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+      const oldStep = makeStep('old');
+      const newStep = makeStep('new');
+      bridge.bindRoute(route.token, { schemas, step: oldStep });
+      const pending = httpPostJson(route.mcpUrl, [call(1, 'plugin_tool'), call(2, 'other_tool')]);
+      await started;
+      bridge.bindRoute(route.token, { step: newStep });
+      release();
+      const res = await pending;
+      assert.deepEqual(executed, ['plugin_tool@old']);
+      assert.equal(res.json[0].result.content[0].text, 'ok');
+      assert.equal(res.json[0].result.isError, undefined);
+      assert.equal(res.json[1].result.content[0].text, idle);
+      assert.deepEqual(oldStep.events, ['start', 'end']);
+      assert.deepEqual(newStep.events, []);
+    } finally {
+      await bridge.close();
+    }
+  }
+
+  {
+    let release;
+    const released = new Promise(resolve => { release = resolve; });
+    let markParked;
+    const parked = new Promise(resolve => { markParked = resolve; });
+    const executed = [];
+    const bridge = createBridge({
+      getTools: () => ({
+        schemas: () => schemas,
+        async execute(input) {
+          executed.push(input.name);
+          if (input.name === 'plugin_tool' && executed.length === 1) {
+            return {
+              results: [{
+                callId: input.callId,
+                result: { isError: true, code: 'TOOL_DEFERRED', content: [{ type: 'text', text: 'tool is deferred and not yet loaded' }] },
+              }],
+            };
+          }
+          return ok(input);
+        },
+      }),
+    });
+    try {
+      const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+      const oldStep = makeStep('old');
+      const newStep = makeStep('new');
+      let wraps = 0;
+      oldStep.runInInitiator = fn => {
+        wraps += 1;
+        if (wraps === 1) {
+          markParked();
+          return released.then(() => fn());
+        }
+        return fn();
+      };
+      bridge.bindRoute(route.token, { schemas, step: oldStep });
+      const pending = httpPostJson(route.mcpUrl, call(1, 'plugin_tool'));
+      await parked;
+      bridge.bindRoute(route.token, { step: newStep });
+      release();
+      const res = await pending;
+      assert.deepEqual(executed, []);
+      assert.equal(res.json.result.content[0].text, 'MCP tool call was cancelled.');
+      assert.deepEqual(oldStep.events, ['start', 'end']);
+      assert.deepEqual(newStep.events, []);
+
+      wraps = 0;
+      let markDefer;
+      const deferParked = new Promise(resolve => { markDefer = resolve; });
+      let releaseDefer;
+      const deferReleased = new Promise(resolve => { releaseDefer = resolve; });
+      oldStep.runInInitiator = fn => {
+        wraps += 1;
+        if (wraps === 2) {
+          markDefer();
+          return deferReleased.then(() => fn());
+        }
+        return fn();
+      };
+      bridge.bindRoute(route.token, { schemas, step: oldStep });
+      const deferred = httpPostJson(route.mcpUrl, call(2, 'plugin_tool'));
+      await deferParked;
+      bridge.bindRoute(route.token, { step: newStep });
+      releaseDefer();
+      const deferredRes = await deferred;
+      assert.deepEqual(executed, ['plugin_tool']);
+      assert.equal(deferredRes.json.result.isError, true);
+      assert.match(deferredRes.json.result.content[0].text, /deferred and not yet loaded/);
+      assert.deepEqual(newStep.events, []);
+      assert.ok(oldStep.events.includes('end'));
+    } finally {
+      await bridge.close();
+    }
+  }
+});
+
 test('bridge aborts an in-flight tool call on notifications/cancelled', async () => {
   const signals = [];
   let started = 0;
@@ -1184,6 +1411,83 @@ test('bridge appends a next-turn hint when a tool reports CAPABILITY_NOT_SELECTE
     });
     assert.equal(reasonOnly.json.result.isError, true);
     assert.equal(reasonOnly.json.result.content[0].text, 'not selected');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge does not auto-activate when info.code outranks a deferred signal', async () => {
+  const hint = '(Newly discovered host tools become callable on the next host turn; finish this turn before invoking them.)';
+  const schemas = [
+    { name: 'defer_execute_tool', description: 'Activate', parameters: { type: 'object', properties: { name: { type: 'string' } } } },
+    { name: 'plugin_tool', description: 'Plugin', parameters: { type: 'object', properties: { code: { type: 'string' } } } },
+  ];
+  const calls = [];
+  let armed = false;
+  const bridge = createBridge({
+    getTools: () => ({
+      schemas: () => schemas,
+      async execute(input) {
+        calls.push(input.name);
+        if (input.name === 'defer_execute_tool') {
+          armed = true;
+          return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'activated' }] } }] };
+        }
+        if (armed) {
+          armed = false;
+          return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'loaded' }] } }] };
+        }
+        const code = input.arguments?.code;
+        const info = code === 'reason-only' ? { reason: 'SECRET' }
+          : code === 'plain' ? null
+            : { code, reason: 'SECRET' };
+        return {
+          results: [{
+            callId: input.callId,
+            result: {
+              isError: true,
+              deferred: true,
+              code: 'TOOL_DEFERRED',
+              content: [{ type: 'text', text: 'tool is deferred and not yet loaded' }],
+              error: { code: 'TOOL_DEFERRED', ...(info ? { info } : {}) },
+            },
+          }],
+        };
+      },
+    }),
+  });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas,
+      step: { agent: { id: 'agent_1' }, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const blocking = [
+      'APPROVAL_REJECTED', 'APPROVAL_CANCELLED', 'APPROVAL_UNAVAILABLE',
+      'ABORTED', 'ABORTED_BEFORE_DISPATCH', 'PERMISSION_DENIED', 'CAPABILITY_NOT_SELECTED',
+    ];
+    for (const [index, code] of blocking.entries()) {
+      const before = calls.length;
+      const res = await httpPostJson(route.mcpUrl, {
+        jsonrpc: '2.0', id: index + 1, method: 'tools/call', params: { name: 'plugin_tool', arguments: { code } },
+      });
+      assert.equal(calls.length, before + 1, code);
+      assert.equal(calls.at(-1), 'plugin_tool', code);
+      assert.equal(res.json.result.isError, true, code);
+      assert.equal(res.json.result.content[0].text.includes('tool is deferred and not yet loaded'), true, code);
+      assert.equal(res.raw.includes('SECRET'), false, code);
+      assert.equal(res.json.result.content[0].text.includes(hint), code === 'CAPABILITY_NOT_SELECTED', code);
+    }
+    for (const [offset, code] of ['plain', 'unknown', 'reason-only'].entries()) {
+      const res = await httpPostJson(route.mcpUrl, {
+        jsonrpc: '2.0', id: blocking.length + offset + 1, method: 'tools/call',
+        params: { name: 'plugin_tool', arguments: { code } },
+      });
+      assert.equal(res.json.result.content[0].text, 'loaded', code);
+      assert.equal(res.json.result.isError, undefined, code);
+      assert.equal(res.raw.includes('SECRET'), false, code);
+    }
+    assert.equal(calls.filter(name => name === 'defer_execute_tool').length, 3);
   } finally {
     await bridge.close();
   }

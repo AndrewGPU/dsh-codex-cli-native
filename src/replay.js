@@ -79,6 +79,14 @@ export function historyBudgetTokens(contextWindowTokens) {
   );
 }
 
+/** Bound injected history by the current turn's text so history and request fit the window. */
+export function historyBudgetForCurrentTurn(contextWindowTokens, turnText) {
+  const window = positiveInteger(contextWindowTokens) ?? 200_000;
+  const heuristic = historyBudgetTokens(window);
+  const room = window - RESERVED_TOKENS - estimateTokens(typeof turnText === 'string' ? turnText : '');
+  return clamp(Math.min(heuristic, room), MIN_BUDGET_TOKENS, MAX_BUDGET_TOKENS);
+}
+
 function elideMarker(removed, original) {
   return `\n\n[… ${removed} characters elided by the replay budget; original length ${original} …]\n\n`;
 }

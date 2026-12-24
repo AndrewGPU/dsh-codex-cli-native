@@ -6640,6 +6640,43 @@ async function runReminderCase(messages) {
   };
 }
 
+test('a long current user turn tightens the fresh replay history budget without truncating the turn', async t => {
+  const previous = process.env.DSH_CODEX_REPLAY_TOKENS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_CODEX_REPLAY_TOKENS;
+    else process.env.DSH_CODEX_REPLAY_TOKENS = previous;
+  });
+  delete process.env.DSH_CODEX_REPLAY_TOKENS;
+  const history = Array.from({ length: 30 }, (_, i) => ({
+    role: 'assistant',
+    content: [{ type: 'text', text: `history ${i} ${'中'.repeat(3000)}` }],
+  }));
+  const run = async currentText => {
+    const mock = answeringMockClient();
+    const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client });
+    try {
+      const chunks = await collect(adapter.stream(baseOptions({
+        messages: [...history, { role: 'user', content: [{ type: 'text', text: currentText }] }],
+      })));
+      assert.equal(chunks.at(-1).reason.kind, 'stop');
+      return {
+        injected: mock.requests.filter(r => r.method === 'thread/inject_items').flatMap(r => r.params.items),
+        input: mock.requests.find(r => r.method === 'turn/start').params.input,
+      };
+    } finally {
+      await adapter.dispose();
+    }
+  };
+  const shortText = '请用一句话回答。';
+  const longText = '中'.repeat(100_000);
+  const short = await run(shortText);
+  const long = await run(longText);
+  assert.equal(short.injected.length, 30, 'short input keeps the existing full history replay');
+  assert.ok(long.injected.length < short.injected.length, 'long input leaves less room for history');
+  assert.equal(short.input[0].text, shortText);
+  assert.equal(long.input[0].text, longText, 'the current user text is never truncated');
+});
+
 test('fresh replay keeps an image with trailing standalone system reminders', async () => {
   const reminders = ['agent-instructions', 'runtime-context', 'skill-catalog', 'time-context']
     .map(name => ({ role: 'user', source: { kind: name }, content: [{ type: 'text', text: `<system-reminder>${name}</system-reminder>` }] }));

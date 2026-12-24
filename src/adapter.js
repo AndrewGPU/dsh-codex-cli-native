@@ -11,6 +11,7 @@ import { redactDiagnostic } from './diagnostics.js';
 import {
   buildHistoryReplay,
   elideText,
+  historyBudgetForCurrentTurn,
   imagePlaceholder,
   messageText,
   replayUserMessageSourceIndex,
@@ -946,8 +947,13 @@ async function planFreshReplay({
     // so it must fail loudly rather than be silently truncated.
     throw codedError('Conversation input exceeds the 900,000 character per-turn limit; start a new conversation or shorten the message.', 'CONTEXT_WINDOW_EXCEEDED');
   }
+  const turnText = tailSerialized.input
+    .filter(part => (part?.type === 'text' || part?.type === 'input_text') && typeof part.text === 'string')
+    .map(part => part.text)
+    .join('');
   const replay = buildHistoryReplay(rest.slice(0, tailStart), {
     contextWindowTokens: contextWindow,
+    ...(preserveAll ? {} : { budgetTokens: historyBudgetForCurrentTurn(contextWindow, turnText) }),
     preserveAll,
     measureKeptTokens: false,
   });
