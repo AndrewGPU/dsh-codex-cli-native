@@ -392,6 +392,19 @@ function executionPath(mapHostPath, hostPath) {
   return typeof mapped === 'string' && mapped.trim() ? mapped : undefined;
 }
 
+// Read-only path for a historical file or image marker. Any missing lookup, blank value, or error
+// means "no path", so the host path is never surfaced in its place.
+function attachmentReadonlyPath(block, attachments, mapHostPath) {
+  const read = block?.type === 'image'
+    ? attachments?.imageHostPath
+    : block?.type === 'file' ? attachments?.fileHostPath : undefined;
+  if (typeof read !== 'function') return '';
+  let hostPath;
+  try { hostPath = read.call(attachments, block.attachment); } catch { return ''; }
+  if (typeof hostPath !== 'string' || !hostPath.trim()) return '';
+  return executionPath(mapHostPath, hostPath) ?? '';
+}
+
 // quiet: pricing and a parked resume swallow a lookup error. User input rethrows it unchanged.
 // A lookup that succeeds can still fail inside offloadedImageText for a legacy name/id ref;
 // that render failure drops the path instead of printing the host path or failing the turn.
@@ -448,8 +461,10 @@ function imageDataUrl({ mediaType, data }) {
   return `data:${mediaType};base64,${Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64')}`;
 }
 
-function fileMarkerText(block) {
-  return `[File "${block.attachment?.name || 'file'}" (${block.attachment?.bytes ?? 0} bytes)]`;
+function fileMarkerText(block, attachments, mapHostPath) {
+  const marker = `[File "${block.attachment?.name || 'file'}" (${block.attachment?.bytes ?? 0} bytes)]`;
+  const path = attachmentReadonlyPath(block, attachments, mapHostPath);
+  return path ? `${marker}; read-only at ${JSON.stringify(path)}` : marker;
 }
 
 async function toCodexImageInput(block, { attachments, imageDetail, maxBytes, signal }) {
@@ -525,7 +540,7 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
           break;
         case 'file':
           if (role === 'system') throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
-          parts.push(fileMarkerText(block));
+          parts.push(fileMarkerText(block, attachments, mapHostPath));
           break;
         case 'image':
           if (role === 'system') throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
@@ -904,6 +919,7 @@ async function planFreshReplay({
     throw codedError('Add a message before sending to Codex.', 'CODEX_REQUEST_REJECTED');
   }
   const developerInstructions = replayInstructions({ system, instructionText, hasTools, useMcpTools });
+  const locateAttachment = block => attachmentReadonlyPath(block, attachments, mapHostPath);
   const lastMessage = rest[rest.length - 1];
   if (lastMessage?.role !== 'user') {
     // The conversation ends in a tool/assistant step (for example a plugin restart mid tool loop).
@@ -913,6 +929,7 @@ async function planFreshReplay({
       contextWindowTokens: contextWindow,
       preserveAll,
       measureKeptTokens: false,
+      locateAttachment,
     });
     let lastUserIndex = -1;
     for (let i = 0; i < rest.length; i++) {
@@ -956,6 +973,7 @@ async function planFreshReplay({
     ...(preserveAll ? {} : { budgetTokens: historyBudgetForCurrentTurn(contextWindow, turnText) }),
     preserveAll,
     measureKeptTokens: false,
+    locateAttachment,
   });
   return {
     developerInstructions,
@@ -2240,6 +2258,7 @@ function fingerprintMatches(a, b) {
 
 function canResume(entry, fingerprint, messages, snapshots, reuse) {
   if (!entry || entry.mail.isClosed() || entry.mail.hasFailure()) return null;
+  if (entry.mail?.sawContextCompaction?.()) return null;
   if (!fingerprintMatches(entry.fingerprint, fingerprint)) return null;
   const baseCount = entry.fingerprint.baseMessageCount;
   if (messages.length <= baseCount) return null;
@@ -2284,6 +2303,7 @@ function canResume(entry, fingerprint, messages, snapshots, reuse) {
 // after that point may be new input; anything else means the thread cannot be continued.
 function canContinue(entry, fingerprint, messages, snapshots, reuse) {
   if (!entry || entry.mail.isClosed() || entry.mail.hasFailure()) return null;
+  if (entry.mail?.sawContextCompaction?.()) return null;
   if (!fingerprintMatches(entry.fingerprint, fingerprint)) return null;
   const baseCount = entry.fingerprint.baseMessageCount;
   if (messages.length <= baseCount) return null;
@@ -2315,7 +2335,7 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
       if (block?.type === 'text') {
         if (typeof block.text === 'string') contentItems.push({ type: 'inputText', text: block.text });
       } else if (block?.type === 'file') {
-        contentItems.push({ type: 'inputText', text: fileMarkerText(block) });
+        contentItems.push({ type: 'inputText', text: fileMarkerText(block, attachments, mapHostPath) });
       } else if (block?.type === 'image') {
         if (block.offloaded === true) {
           contentItems.push({ type: 'inputText', text: offloadedVisibleText(block.attachment, attachments, mapHostPath, true) });
@@ -2404,6 +2424,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       codexInfo.upstream?.kind ?? '',
       codexInfo.upstream?.provider ?? '',
       codexInfo.upstream?.baseUrl ?? '',
+      codexInfo.serviceTier ?? '',
       [...(codexInfo.mcpServers ?? [])].sort(),
       toolTimeoutSignature,
     ]);
@@ -2883,11 +2904,13 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               // billion-context x-bili-plugin-conversation header). Metadata re-binds omit this
               // field on normal turns so same-value updates keep the cheap digest path.
               ...(auxiliaryPurpose ? { sessionId: null } : {}),
+              ...(auxiliaryPurpose ? { purpose: auxiliaryPurpose } : {}),
               serviceTier: prefs.speedMode === 'fast' ? 'priority' : null,
               toolTimeoutMs: Math.max(600, Math.round(prefs.idleTimeoutMs / 1000)) * 1000,
             }
           : {
               sessionId: auxiliaryPurpose ? null : sessionId,
+              ...(auxiliaryPurpose ? { purpose: auxiliaryPurpose } : {}),
               model,
               contextWindow,
               maxOutputTokens,
@@ -2941,6 +2964,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         const cachedInfo = cachedModelInfo();
         bridge.bindRoute(routeInfo.token, {
           sessionId: auxiliaryPurpose ? null : sessionId,
+          ...(auxiliaryPurpose ? { purpose: auxiliaryPurpose } : {}),
           model,
           contextWindow: validContextWindow(cachedInfo?.context?.contextWindow) ?? null,
           maxOutputTokens: validContextWindow(cachedInfo?.context?.maxOutputTokens) ?? null,
@@ -3371,7 +3395,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 // With an actually active relay, keep the full structured history: billion-context
                 // folds it on the wire and the originals stay recoverable through its content
                 // store. Without a relay (direct CLI) the token budget must still bound the replay.
-                preserveAll: relayActive,
+                preserveAll: relayActive || auxiliaryPurpose === 'compaction',
                 tail: prepared.replayTail.tail,
                 trailingImages: prepared.replayTail.trailingImages,
                 mapHostPath,

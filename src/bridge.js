@@ -20,7 +20,7 @@ const MAX_SCATTER_RELAY_CHUNKS = 1024;
 const BILI_DISCOVERY_TTL_MS = 5_000;
 const DEFAULT_BILI_HEADERS_TIMEOUT_MS = 10_000;
 const DEFAULT_TOOL_TIMEOUT_MS = 600_000;
-const BILI_UNREACHABLE_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOENT', 'BILI_HEADERS_TIMEOUT']);
+const BILI_UNREACHABLE_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOENT']);
 const MCP_PROTOCOL_FALLBACK = '2025-03-26';
 // Only echo an MCP protocol revision this bridge actually implements; a client asking for a
 // future (unknown) revision gets the fallback instead of an unverifiable version claim.
@@ -927,6 +927,14 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
     const failureMessage = hostFailureMessage(result);
     if (failureMessage !== undefined) items.splice(0, items.length, { type: 'text', text: failureMessage });
   }
+  // An omitted bad image must stay visible beside ordinary text or structuredContent,
+  // without duplicating a placeholder already produced by the empty-content fallback.
+  if (
+    omittedDataImage
+    && !items.some(it => it.type === 'text' && it.text === '[image unavailable]')
+  ) {
+    items.push({ type: 'text', text: '[image unavailable]' });
+  }
   if (Array.isArray(additionalContexts)) {
     for (const ctxBlock of additionalContexts) {
       if (ctxBlock == null) continue;
@@ -1530,10 +1538,15 @@ export function createBridge({
 
     const invokeOnce = async (toolName, toolArgs) => {
       const callId = `codex-mcp-${randomUUID()}`;
-      const execInput = buildToolExecutionInput({ callId, name: toolName, args: toolArgs, signal, step, agent });
+      // A timed-out or cancelled call must abort what it handed to execute, not merely abandon it.
+      const callAbort = new AbortController();
+      const callSignal = signal
+        ? AbortSignal.any([signal, callAbort.signal])
+        : callAbort.signal;
+      const execInput = buildToolExecutionInput({ callId, name: toolName, args: toolArgs, signal: callSignal, step, agent });
       const run = () => {
         // Activity hooks and the initiator wrapper may revoke a call before execute runs.
-        if (signal.aborted) throw new Error('MCP tool call was cancelled.');
+        if (callSignal.aborted) throw new Error('MCP tool call was cancelled.');
         if (routes.get(route.token) !== route) throw new Error('MCP route is no longer active.');
         // After runInInitiator, defer activation, and the original retry. Already-entered execute
         // is not interrupted. Wording stays the existing cancellation text.
@@ -1544,15 +1557,29 @@ export function createBridge({
         ? route.toolTimeoutMs
         : DEFAULT_TOOL_TIMEOUT_MS;
       let timer = null;
+      let onSignalAbort = null;
       try {
         const execution = Promise.resolve(
           typeof step?.runInInitiator === 'function' ? step.runInInitiator(run) : run(),
         );
-        // If the timeout wins, the abandoned call is still running: consume a later rejection so it
-        // cannot surface as an unhandled rejection or alter the MCP result already returned.
+        // If the timeout or cancellation wins, the abandoned call is still running: consume a later
+        // rejection so it cannot surface as an unhandled rejection or alter the MCP result already
+        // returned.
         execution.catch(() => {});
         const timeout = new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('MCP tool call timed out.')), timeoutMs);
+          timer = setTimeout(() => {
+            callAbort.abort();
+            reject(new Error('MCP tool call timed out.'));
+          }, timeoutMs);
+          timer.unref?.();
+          if (signal) {
+            onSignalAbort = () => {
+              callAbort.abort();
+              reject(new Error('MCP tool call was cancelled.'));
+            };
+            signal.addEventListener('abort', onSignalAbort, { once: true });
+            if (signal.aborted) onSignalAbort();
+          }
         });
         const raw = await Promise.race([execution, timeout]);
         return {
@@ -1563,6 +1590,7 @@ export function createBridge({
         return { err };
       } finally {
         if (timer !== null) clearTimeout(timer);
+        if (onSignalAbort && signal) signal.removeEventListener('abort', onSignalAbort);
       }
     };
 
@@ -1886,6 +1914,12 @@ export function createBridge({
         // executes the ACP tools, while refreshRouteTools removes the duplicate DSH copies from
         // this route's MCP surface.
         extra['x-bili-plugin-compression'] = 'proxy';
+      } else {
+        const purpose = asciiHeader(route.purpose);
+        if (purpose && purpose !== 'conversation') {
+          extra['x-bili-plugin'] = CODEX_CLIENT_NAME;
+          extra['x-bili-plugin-purpose'] = purpose;
+        }
       }
       const model = asciiHeader(route.model);
       if (model) extra['x-bili-plugin-model'] = model;
@@ -1993,7 +2027,7 @@ export function createBridge({
         const code = err?.code;
         // Keep known failure classes useful without returning raw URL/socket error details.
         const reason = code === 'RELAY_UNSUPPORTED_PROTOCOL' ? 'Unsupported upstream protocol'
-          : BILI_UNREACHABLE_CODES.has(code) ? code : '';
+          : BILI_UNREACHABLE_CODES.has(code) || code === 'BILI_HEADERS_TIMEOUT' ? code : '';
         writeJson(res, 502, { error: reason ? `Relay request failed: ${reason}` : 'Relay request failed' });
       } else if (!res.writableEnded) {
         res.end();

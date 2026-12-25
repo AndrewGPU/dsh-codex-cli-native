@@ -123,12 +123,23 @@ function fileMarker(block) {
   return `[File "${block?.attachment?.name || 'file'}" (${block?.attachment?.bytes ?? 0} bytes)]`;
 }
 
+// A located attachment keeps its existing placeholder and gains the same read-only suffix the
+// bridge uses. Missing, blank, or throwing lookups leave the marker byte-identical.
+function withReadonlyPath(marker, block, locateAttachment) {
+  if (typeof locateAttachment !== 'function') return marker;
+  let path;
+  try { path = locateAttachment(block); } catch { return marker; }
+  return typeof path === 'string' && path.trim()
+    ? `${marker}; read-only at ${JSON.stringify(path)}`
+    : marker;
+}
+
 /**
  * Flatten one DSH message's non-tool-call content into display text. Images and files become
  * markers: replaying inline base64 through `thread/inject_items` would multiply the outbound body
  * for every historical turn and defeat the budget for no benefit.
  */
-export function messageText(message) {
+export function messageText(message, locateAttachment) {
   const parts = [];
   let imageIndex = 0;
   const content = Array.isArray(message?.content) ? message.content : [];
@@ -138,11 +149,15 @@ export function messageText(message) {
         if (typeof block.text === 'string') parts.push(block.text);
         break;
       case 'file':
-        parts.push(fileMarker(block));
+        parts.push(withReadonlyPath(fileMarker(block), block, locateAttachment));
         break;
       case 'image':
         imageIndex += 1;
-        parts.push(block.offloaded === true ? `[Image #${imageIndex} offloaded]` : imageMarker(block, imageIndex));
+        parts.push(withReadonlyPath(
+          block.offloaded === true ? `[Image #${imageIndex} offloaded]` : imageMarker(block, imageIndex),
+          block,
+          locateAttachment,
+        ));
         break;
       // Tool calls become native function_call items; tool metadata and private reasoning vanish.
       default:
@@ -157,8 +172,8 @@ export function messageText(message) {
  * a failed one (`message.isError === true`) gains the stable `[Tool error]` prefix because the
  * native `function_call_output` item has no error field of its own.
  */
-export function toolOutputText(message) {
-  const body = messageText(message);
+export function toolOutputText(message, locateAttachment) {
+  const body = messageText(message, locateAttachment);
   return message?.isError === true ? `${TOOL_ERROR_MARKER}\n${body}` : body;
 }
 
@@ -267,7 +282,7 @@ function validCall(block) {
  * by adjacency), and an unpaired call is degraded to marked user text so it can never reach the
  * wire as a `function_call` without its `function_call_output` (or vice versa).
  */
-export function buildHistoryUnits(messages) {
+export function buildHistoryUnits(messages, { locateAttachment } = {}) {
   const units = [];
   /** @type {Map<string, { unit: any, item: any }>} */
   const pending = new Map();
@@ -308,7 +323,9 @@ export function buildHistoryUnits(messages) {
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i];
     const role = message?.role;
-    const body = role === 'tool' ? toolOutputText(message) : messageText(message);
+    const body = role === 'tool'
+      ? toolOutputText(message, locateAttachment)
+      : messageText(message, locateAttachment);
     if (role === 'system' || role === 'developer') {
       if (!body.trim()) continue;
       batch = null;
@@ -587,7 +604,7 @@ function unitChars(unit) {
 }
 
 /** When the kept newest unit is a parallel native batch still over budget, elide only outputs that exceed their share. */
-function fairShareNewestBatch(unit, messages, budget) {
+function fairShareNewestBatch(unit, messages, budget, locateAttachment) {
   if (unit?.kind !== 'call-batch') return false;
   const outputs = [];
   let fixed = 0;
@@ -620,7 +637,7 @@ function fairShareNewestBatch(unit, messages, budget) {
     if (tokens <= target) continue;
     const source = resultMessageIndex.get(item);
     if (!Number.isInteger(source)) continue;
-    const next = elideTextToTokens(toolOutputText(messages[source]), target);
+    const next = elideTextToTokens(toolOutputText(messages[source], locateAttachment), target);
     if (next !== item.output) {
       item.output = next;
       changed = true;
@@ -648,9 +665,10 @@ export function buildHistoryReplay(messages, {
   preserveAll = false,
   maxChars = MAX_REPLAY_CHARS,
   measureKeptTokens = true,
+  locateAttachment,
 } = {}) {
   const windowTokens = positiveInteger(contextWindowTokens) ?? 200_000;
-  const units = buildHistoryUnits(messages);
+  const units = buildHistoryUnits(messages, { locateAttachment });
   const totalChars = units.reduce((total, unit) => total + unitChars(unit), 0);
   // A relay folds on the wire, so local lossy trimming is only a last resort for payloads that
   // could not be transported at all (the 8 M char ceiling sits well below the 24 MiB RPC line).
@@ -682,21 +700,73 @@ export function buildHistoryReplay(messages, {
     // A unit over the ceiling only in aggregate never triggered elision either.
     anyElided = trimOversizedUnit(unit, ceiling) || anyElided;
   }
+  // A trailing call-batch is the newest turn's tool activity; the user message(s) immediately
+  // before it are the request that produced those tools. Protect that suffix from being dropped
+  // just because the batch alone exceeds the budget. Any other ending keeps the old retention.
+  let protectFrom = units.length;
+  const newestUnit = units[units.length - 1];
+  if (newestUnit?.kind === 'call-batch') {
+    let start = units.length - 1;
+    while (start > 0 && units[start - 1].kind === 'call-batch') start -= 1;
+    while (
+      start > 0
+      && units[start - 1].kind === 'message'
+      && units[start - 1].role === 'user'
+    ) start -= 1;
+    protectFrom = start;
+  }
+  if (protectFrom < units.length) {
+    // Reserve what the newest batch cannot shed: its fixed items plus the 64-token floor
+    // fairShareNewestBatch applies per output. Shrink protected user text in place so its
+    // userMessageSourceIndex item identity survives, and only down to that same 64-token floor.
+    let batchFloor = 0;
+    let outputCount = 0;
+    for (const item of newestUnit.items) {
+      if (item.type === 'function_call_output') {
+        outputCount += 1;
+        batchFloor += Math.min(itemTokens(item), 64);
+      } else batchFloor += itemTokens(item);
+    }
+    if (outputCount < 2) batchFloor = unitTokens(newestUnit);
+    let otherTokens = 0;
+    for (let i = protectFrom; i < units.length - 1; i++) otherTokens += unitTokens(units[i]);
+    let excess = otherTokens - Math.max(0, budget - batchFloor);
+    for (let i = protectFrom; i < units.length - 1 && excess > 0; i++) {
+      const unit = units[i];
+      if (unit.kind !== 'message' || unit.role !== 'user') continue;
+      const before = unitTokens(unit);
+      const ceilingForUser = Math.max(64, before - excess);
+      capUnitText(unit, ceilingForUser);
+      const saved = before - unitTokens(unit);
+      if (saved > 0) excess -= saved;
+    }
+  }
   let cut = units.length;
   let keptTokens = 0;
-  // Keep the newest units; keep at least the newest unit even when it alone exceeds the budget.
+  // Keep the protected suffix unconditionally, then the newest remaining units as before.
+  // At least the newest unit is kept even when it alone exceeds the budget.
   for (let i = units.length - 1; i >= 0; i--) {
     const tokens = unitTokens(units[i]);
+    if (i >= protectFrom) {
+      keptTokens += tokens;
+      cut = i;
+      continue;
+    }
     if (keptTokens + tokens > budget && i < units.length - 1) break;
     keptTokens += tokens;
     cut = i;
   }
   const droppedUnits = units.slice(0, cut);
   const keptUnits = units.slice(cut);
-  if (keptTokens > budget && fairShareNewestBatch(keptUnits[keptUnits.length - 1], messages, budget)) {
+  let protectedOtherTokens = 0;
+  for (let i = protectFrom; i < units.length - 1; i++) protectedOtherTokens += unitTokens(units[i]);
+  if (
+    keptTokens > budget
+    && fairShareNewestBatch(keptUnits[keptUnits.length - 1], messages, budget - protectedOtherTokens, locateAttachment)
+  ) {
     anyElided = true;
-    keptTokens = unitTokens(keptUnits[keptUnits.length - 1]);
   }
+  keptTokens = keptUnits.reduce((total, unit) => total + unitTokens(unit), 0);
   const droppedChars = droppedUnits.reduce((total, unit) => total + unitChars(unit), 0);
   const items = [];
   if (droppedUnits.length > 0) {

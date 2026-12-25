@@ -12,6 +12,8 @@ import {
   estimateTokens,
   historyBudgetForCurrentTurn,
   historyBudgetTokens,
+  imagePlaceholder,
+  messageText,
   splitLeadingInstructions,
 } from '../src/replay.js';
 
@@ -389,6 +391,50 @@ test('newest parallel batch over the budget is fair-shared from the original out
   assert.deepEqual(lengths(tight.outputs[1].output), [2_000]);
 });
 
+test('a current user message before an over-budget parallel batch is kept and the batch fits', () => {
+  const request = 'CURRENT-USER-MESSAGE-KEEP';
+  const outputText = 'x'.repeat(30_000);
+  const messages = [
+    user(request),
+    assistantCalls(call('c0'), call('c1'), call('c2')),
+    toolResult('c0', outputText),
+    toolResult('c1', outputText),
+    toolResult('c2', outputText),
+  ];
+  const before = JSON.stringify(messages);
+  const replay = buildHistoryReplay(messages, { budgetTokens: 1_000 });
+  assert.equal(JSON.stringify(messages), before);
+  assert.equal(replay.compacted, false);
+  assert.equal(replay.items[0].role, 'user');
+  assert.ok(replay.items[0].content[0].text.includes(request));
+  const outputs = replay.items.filter(item => item.type === 'function_call_output');
+  assert.equal(outputs.length, 3);
+  assert.ok(outputs.every(item => item.output.length < outputText.length));
+  assert.ok(replay.keptTokens <= 1_000);
+});
+
+test('a protected current user message survives a tight budget and stays out of the digest', () => {
+  const earlier = 'EARLIER-USER-TURN-MARK';
+  const current = 'CURRENT-USER-PLEASE-KEEP';
+  const messages = [
+    user(earlier),
+    assistantText('earlier assistant reply'),
+    user(current),
+    assistantCalls(...Array.from({ length: 7 }, (_, i) => call(`c${i}`, 'read', JSON.stringify({ i })))),
+    ...Array.from({ length: 7 }, (_, i) => toolResult(`c${i}`, '中'.repeat(2_000))),
+  ];
+  const replay = buildHistoryReplay(messages, { budgetTokens: 1_000 });
+  const digest = replay.items[0].content[0].text;
+  assert.match(digest, /^\[Replay digest\]/);
+  assert.match(digest, /EARLIER-USER-TURN-MARK/);
+  assert.equal(digest.includes(current), false);
+  const keptUsers = replay.items.slice(1).filter(item => item.type === 'message' && item.role === 'user');
+  assert.equal(keptUsers.length, 1);
+  assert.equal(keptUsers[0].content[0].text, current);
+  assert.equal(replay.items.filter(item => item.type === 'function_call_output').length, 7);
+  assert.ok(replay.keptTokens <= 1_000);
+});
+
 test('elideText and degraded argument clips retreat one unit off a split surrogate', () => {
   const emoji = '😀';
   const sample = at => 'A'.repeat(at) + emoji + 'A'.repeat(498 - at);
@@ -417,4 +463,36 @@ test('elideText and degraded argument clips retreat one unit off a split surroga
     toolResult('n', 'ok'),
   ])).find(item => item.type === 'function_call');
   assert.equal(nativeCall.arguments, native);
+});
+
+test('history attachment markers gain a located read-only path without changing imagePlaceholder', () => {
+  const image = { type: 'image', attachment: { name: 'shot.png' } };
+  const offloaded = { type: 'image', offloaded: true, attachment: { name: 'gone.png' } };
+  const file = { type: 'file', attachment: { name: 'notes.txt', bytes: 12 } };
+  const message = { role: 'user', content: [image, offloaded, file, { type: 'text', text: 'caption' }] };
+  const plain = '[Image #1: shot.png]\n[Image #2 offloaded]\n[File "notes.txt" (12 bytes)]\ncaption';
+
+  // Without a locator, or when it yields nothing or throws, the markers stay byte-identical.
+  assert.equal(messageText(message), plain);
+  assert.equal(buildHistoryReplay([message]).items[0].content[0].text, plain);
+  assert.equal(buildHistoryReplay([message], { locateAttachment: () => '' }).items[0].content[0].text, plain);
+  assert.equal(buildHistoryReplay([message], { locateAttachment: () => { throw new Error('gone'); } }).items[0].content[0].text, plain);
+
+  const mapped = block => `/exec/${block.attachment.name}`;
+  const located = buildHistoryReplay([message], { locateAttachment: mapped }).items[0].content[0].text;
+  assert.equal(
+    located,
+    [
+      `[Image #1: shot.png]; read-only at ${JSON.stringify('/exec/shot.png')}`,
+      `[Image #2 offloaded]; read-only at ${JSON.stringify('/exec/gone.png')}`,
+      `[File "notes.txt" (12 bytes)]; read-only at ${JSON.stringify('/exec/notes.txt')}`,
+      'caption',
+    ].join('\n'),
+  );
+  // The current-turn image matcher relies on the bare placeholder still being a substring.
+  const placeholder = imagePlaceholder(image, 1);
+  assert.equal(placeholder, '[Image #1: shot.png]');
+  assert.equal(placeholder.includes('read-only'), false);
+  assert.ok(located.includes(placeholder));
+  assert.ok(located.includes(`${imagePlaceholder(offloaded, 2)}; read-only at `));
 });

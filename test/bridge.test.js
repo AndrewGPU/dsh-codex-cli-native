@@ -1313,13 +1313,13 @@ test('bridge aborts an in-flight tool call on notifications/cancelled', async ()
     assert.equal(cancelNumeric.status, 202);
     const res = await numeric;
     assert.equal(res.json.result.isError, true);
-    assert.equal(res.json.result.content[0].text, 'aborted');
+    assert.equal(res.json.result.content[0].text, 'MCP tool call was cancelled.');
     assert.equal(signals[0].aborted, true, 'cancelled call must abort the request-scoped signal');
     assert.equal(signals[1].aborted, false);
     assert.equal((await cancel('7')).status, 202);
     const textualRes = await textual;
     assert.equal(textualRes.json.id, '7');
-    assert.equal(textualRes.json.result.content[0].text, 'aborted');
+    assert.equal(textualRes.json.result.content[0].text, 'MCP tool call was cancelled.');
     assert.equal(signals[1].aborted, true);
     assert.equal((await call(7)).json.result.content[0].text, 'reused');
   } finally {
@@ -2561,14 +2561,14 @@ test('bridge surfaces structuredContent beside empty text and marks additionalCo
     { direct: true, result: binaryResult, expected: [{ type: 'text', text: '[binary content omitted]' }, { type: 'text', text: 'binary context' }] },
     { direct: true, result: hiddenSerializerResult, expected: [{ type: 'text', text: '{"ok":"hidden serializer"}' }, { type: 'text', text: 'hidden context' }] },
     { result: { content: [{ type: 'image', url: `data:image/svg+xml,<svg>${imagePayload}</svg>` }] }, expected: [{ type: 'text', text: '[image unavailable]' }] },
-    { result: { content: [{ type: 'text', text: 'kept' }, { type: 'image', url: `data:image/png;base64,` }] }, expected: [{ type: 'text', text: 'kept' }] },
-    { result: { content: [{ type: 'text', text: '' }, { type: 'image', url: `  data:text/plain;base64,${imagePayload}` }], structuredContent: { ok: 2 } }, expected: [{ type: 'text', text: '{"ok":2}' }] },
-    { result: { content: [{ type: 'image', url: 'data:image/png;base64,' }], output: 'fallback output' }, expected: [{ type: 'text', text: 'fallback output' }] },
+    { result: { content: [{ type: 'text', text: 'kept' }, { type: 'image', url: `data:image/png;base64,` }] }, expected: [{ type: 'text', text: 'kept' }, { type: 'text', text: '[image unavailable]' }] },
+    { result: { content: [{ type: 'text', text: '' }, { type: 'image', url: `  data:text/plain;base64,${imagePayload}` }], structuredContent: { ok: 2 } }, expected: [{ type: 'text', text: '{"ok":2}' }, { type: 'text', text: '[image unavailable]' }] },
+    { result: { content: [{ type: 'image', url: 'data:image/png;base64,' }], output: 'fallback output' }, expected: [{ type: 'text', text: 'fallback output' }, { type: 'text', text: '[image unavailable]' }] },
     { result: 'plain "quoted"\nline', expected: [{ type: 'text', text: 'plain "quoted"\nline' }] },
     { result: Buffer.from('QUJDQUJD'), additionalContexts: [new Uint8Array([1, 2, 3])], expected: [{ type: 'text', text: '[binary content omitted]' }, { type: 'text', text: '[binary content omitted]' }] },
     { result: new Uint8Array([1, 2, 3]), additionalContexts: [{ type: 'resource', url: `data:application/octet-stream;base64,${imagePayload}` }, { type: 'blob', blob: new Uint8Array([4, 5]) }], expected: [{ type: 'text', text: '[binary content omitted]' }, { type: 'text', text: '[resource content omitted]' }, { type: 'text', text: '[blob content omitted]' }] },
     { result: { content: [{ type: 'image', data: Buffer.from([1, 2, 3]) }] }, expected: [{ type: 'text', text: '[image unavailable]' }] },
-    { result: { content: [{ type: 'image', data: new Uint8Array([1, 2, 3]) }], structuredContent: { ok: 3, data: 'ordinary-value' } }, expected: [{ type: 'text', text: '{"ok":3,"data":"ordinary-value"}' }] },
+    { result: { content: [{ type: 'image', data: new Uint8Array([1, 2, 3]) }], structuredContent: { ok: 3, data: 'ordinary-value' } }, expected: [{ type: 'text', text: '{"ok":3,"data":"ordinary-value"}' }, { type: 'text', text: '[image unavailable]' }] },
     { result: { content: [{ type: 'text', text: '' }], structuredContent: Buffer.from([1, 2, 3]) }, expected: [{ type: 'text', text: '[binary content omitted]' }] },
     { result: { content: [], structuredContent: { type: 'image', data: imagePayload, attachment: { name: 'main.png' } } }, expected: [{ type: 'text', text: '[Image "main.png"]' }] },
     { result: { content: [{ type: 'text', text: 'kept text' }], structuredContent: { type: 'image', data: imagePayload } }, expected: [{ type: 'text', text: 'kept text' }] },
@@ -3248,10 +3248,14 @@ test('bridge keeps only original root declarations, including run_code, on one r
 
 test('bridge bounds a hung MCP tool call by route toolTimeoutMs and swallows its late rejection', async () => {
   let rejectExecute;
+  let execSignal;
   const hangTool = { name: 'hang_tool', description: 'Hang', parameters: { type: 'object', properties: {} } };
   const toolsService = {
     schemas: () => [hangTool],
-    execute: () => new Promise((_, reject) => { rejectExecute = reject; }),
+    execute: input => {
+      execSignal = input.signal;
+      return new Promise((_, reject) => { rejectExecute = reject; });
+    },
   };
   const bridge = createBridge({ getTools: () => toolsService });
   const unhandled = [];
@@ -3282,6 +3286,7 @@ test('bridge bounds a hung MCP tool call by route toolTimeoutMs and swallows its
     assert.equal(res.json.result.isError, true);
     assert.match(res.json.result.content[0].text, /timed out/);
     assert.equal(toolEnds, 1, 'onToolEnd fires once for the timed-out call');
+    assert.equal(execSignal?.aborted, true, 'timeout must abort the signal passed to execute');
 
     assert.equal(typeof rejectExecute, 'function', 'the host execute call must have started');
     rejectExecute(new Error('late failure after timeout'));
@@ -3294,7 +3299,54 @@ test('bridge bounds a hung MCP tool call by route toolTimeoutMs and swallows its
   }
 });
 
-test('bridge bili-relay falls back to direct upstream when the proxy accepts but never sends response headers', async () => {
+test('bridge cancels a hung MCP tool call as soon as the step signal aborts', async () => {
+  let markStarted;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  let execSignal;
+  const hangTool = { name: 'hang_tool', description: 'Hang', parameters: { type: 'object', properties: {} } };
+  const toolsService = {
+    schemas: () => [hangTool],
+    execute: input => {
+      execSignal = input.signal;
+      markStarted();
+      return new Promise(() => {});
+    },
+  };
+  const bridge = createBridge({ getTools: () => toolsService });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    const stepAbort = new AbortController();
+    bridge.bindRoute(route.token, {
+      sessionId: 'sess-tool-cancel',
+      schemas: [hangTool],
+      toolTimeoutMs: 60000,
+      step: {
+        agent: { id: 'agent_tool_cancel' },
+        signal: stepAbort.signal,
+        onToolEnd: () => {},
+      },
+    });
+
+    const startAt = Date.now();
+    const pending = httpPostJson(route.mcpUrl, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'hang_tool', arguments: {} },
+    });
+    await started;
+    stepAbort.abort();
+    const res = await pending;
+    assert.ok(Date.now() - startAt < 2000, 'cancellation must not wait for toolTimeoutMs');
+    assert.equal(res.json.result.isError, true);
+    assert.match(res.json.result.content[0].text, /cancelled/);
+    assert.equal(execSignal?.aborted, true, 'aborting the step signal must abort the signal passed to execute');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge bili-relay turns a response headers timeout into a 502 without replaying the POST directly', async () => {
   let biliConnections = 0;
   const biliSockets = new Set();
   const biliServer = net.createServer(socket => {
@@ -3324,9 +3376,14 @@ test('bridge bili-relay falls back to direct upstream when the proxy accepts but
   const biliPort = biliServer.address().port;
   const directPort = directServer.address().port;
   const logs = [];
+  const acpSchemas = [
+    { name: 'compress', description: 'Compress', parameters: { type: 'object', properties: {} } },
+    { name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } },
+  ];
   const bridge = createBridge({
     discoverBiliOrigin: () => `http://127.0.0.1:${biliPort}`,
     biliHeadersTimeoutMs: 40,
+    getTools: () => ({ schemas: () => acpSchemas }),
     log: message => logs.push(message),
   });
   try {
@@ -3334,34 +3391,71 @@ test('bridge bili-relay falls back to direct upstream when the proxy accepts but
       upstreamBaseUrl: `http://127.0.0.1:${directPort}/v1`,
       useBili: true,
     });
-    bridge.bindRoute(route.token, { sessionId: 'sess-bili-headers-timeout', model: 'gpt-test' });
+    bridge.bindRoute(route.token, { sessionId: 'sess-bili-headers-timeout', model: 'gpt-test', schemas: acpSchemas });
 
     const started = Date.now();
     const res = await httpPostJson(`${route.relayBaseUrl}/responses`, { model: 'gpt-test', input: [] });
     const elapsed = Date.now() - started;
-    assert.ok(elapsed < 2000, `fallback must not wait for the default 10s headers timeout (took ${elapsed}ms)`);
-    assert.equal(res.status, 200);
-    assert.deepEqual(res.json, { direct: true });
+    assert.ok(elapsed < 2000, `timeout must not wait for the default 10s headers timeout (took ${elapsed}ms)`);
+    assert.equal(res.status, 502);
+    assert.notDeepEqual(res.json, { direct: true });
+    assert.match(res.json.error ?? '', /BILI_HEADERS_TIMEOUT/);
     assert.equal(res.headers['x-dsh-codex-bili-routed'], undefined);
-    assert.equal(directReceived.length, 1);
-    assert.equal(directReceived[0].url, '/v1/responses');
+    assert.equal(directReceived.length, 0, 'a response-header timeout must not replay the POST to direct upstream');
     assert.equal(bridge.status().stats.biliRequests, 0);
-    assert.equal(bridge.status().stats.biliFallbacks, 1);
-    assert.equal(bridge.status().stats.directRequests, 1);
-    assert.match(logs[0] ?? '', /BILI_HEADERS_TIMEOUT/);
+    assert.equal(bridge.status().stats.biliFallbacks, 0);
+    assert.equal(bridge.status().stats.directRequests, 0);
+    assert.equal(logs.length, 0, 'a slow proxy is not a fallback');
+    const listed = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    assert.deepEqual(listed.json.result.tools.map(t => t.name), ['read'], 'a slow proxy must not refresh the tool surface');
 
-    // No circuit breaker: the next request still probes the proxy and falls back again.
+    // No circuit breaker: the next request still tries Bili and is not replayed directly either.
     const second = await httpPostJson(`${route.relayBaseUrl}/responses`, { model: 'gpt-test', input: [] });
-    assert.equal(second.status, 200);
-    assert.deepEqual(second.json, { direct: true });
+    assert.equal(second.status, 502);
+    assert.notDeepEqual(second.json, { direct: true });
     assert.equal(biliConnections, 2);
-    assert.equal(bridge.status().stats.biliFallbacks, 2);
-    assert.equal(bridge.status().stats.directRequests, 2);
+    assert.equal(directReceived.length, 0);
+    assert.equal(bridge.status().stats.biliFallbacks, 0);
+    assert.equal(bridge.status().stats.directRequests, 0);
   } finally {
     for (const socket of biliSockets) socket.destroy();
     await bridge.close();
     await new Promise(resolve => biliServer.close(resolve));
     directServer.closeAllConnections?.();
     await new Promise(resolve => directServer.close(resolve));
+  }
+});
+
+test('bridge bili-relay sends the plugin purpose for sessionless compaction requests', async () => {
+  const received = [];
+  const biliServer = http.createServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => {
+      received.push(req.headers);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  await new Promise(r => biliServer.listen(0, '127.0.0.1', r));
+  const bridge = createBridge({ discoverBiliOrigin: () => `http://127.0.0.1:${biliServer.address().port}` });
+  try {
+    const compactionRoute = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: true });
+    bridge.bindRoute(compactionRoute.token, { purpose: 'compaction' });
+    const compacted = await httpPostJson(`${compactionRoute.relayBaseUrl}/responses`, { model: 'gpt-test', input: [] });
+    assert.equal(compacted.status, 200);
+    assert.equal(received[0]['x-bili-plugin'], 'Codex Desktop');
+    assert.equal(received[0]['x-bili-plugin-purpose'], 'compaction');
+    assert.equal(received[0]['x-bili-plugin-conversation'], undefined);
+
+    const normalRoute = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: true });
+    bridge.bindRoute(normalRoute.token, { sessionId: 'sess-purpose-check', purpose: 'conversation' });
+    const normal = await httpPostJson(`${normalRoute.relayBaseUrl}/responses`, { model: 'gpt-test', input: [] });
+    assert.equal(normal.status, 200);
+    assert.equal(received[1]['x-bili-plugin-conversation'], 'sess-purpose-check');
+    assert.equal(received[1]['x-bili-plugin-purpose'], 'conversation');
+  } finally {
+    await bridge.close();
+    biliServer.closeAllConnections?.();
+    await new Promise(r => biliServer.close(r));
   }
 });
