@@ -6,11 +6,11 @@
 
 ## 公开发布信息
 
-- **维护者**：andrew <freegpu1@gmail.com>；包名 `dsh-codex-cli-native`，当前版本 `0.2.34`；`v0.2.6` 保留为首个正式 GitHub Release。
+- **维护者**：andrew <freegpu1@gmail.com>；包名 `dsh-codex-cli-native`，当前版本 `0.2.35`；`v0.2.6` 保留为首个正式 GitHub Release。
 - **分发方式**：npm registry + GitHub 源码 / Release 归档 + awesome-dsh-plugin 社区收录。公开包名为 `dsh-codex-cli-native`，npm 是否已可用以 registry 的实际版本为准；npm / GitHub 发布不会自动通过社区审核。
 - **许可证**：本插件自有代码采用 [MIT](LICENSE)，允许使用、修改及分发，须保留版权和许可声明。参考来源、宿主依赖与外部程序的边界见 [第三方声明](THIRD_PARTY_NOTICES.md) 和 [依赖许可审计](docs/licensing.md)；根许可证不重新授权 DSH、React、Codex、ChatGPT.app 或其他外部软件，也不授予账号、服务或商标使用权。
 - **仓库信息**：[AndrewGPU/dsh-codex-cli-native](https://github.com/AndrewGPU/dsh-codex-cli-native)、[Issues](https://github.com/AndrewGPU/dsh-codex-cli-native/issues)；正式版本、固定源码及归档摘要见 [GitHub Releases](https://github.com/AndrewGPU/dsh-codex-cli-native/releases)。
-- **作者发布材料**：[发布与收录指南](docs/releasing.md)、[社区投稿 YAML 模板](docs/market-entry.yml.example)、[0.2.34 发布说明](docs/release-notes-0.2.34.md)、[0.2.33 发布说明](docs/release-notes-0.2.33.md)、[0.2.32 发布说明](docs/release-notes-0.2.32.md)、[0.2.31 发布说明](docs/release-notes-0.2.31.md)、[0.2.30 发布说明](docs/release-notes-0.2.30.md)、[0.2.29 发布说明](docs/release-notes-0.2.29.md)、[0.2.28 发布说明](docs/release-notes-0.2.28.md)、[0.2.27 发布说明](docs/release-notes-0.2.27.md)、[0.2.26 发布说明](docs/release-notes-0.2.26.md)、[0.2.25 发布说明](docs/release-notes-0.2.25.md)、[0.2.24 发布说明](docs/release-notes-0.2.24.md)、[0.2.23 发布说明](docs/release-notes-0.2.23.md)、[0.2.22 发布说明](docs/release-notes-0.2.22.md)、[0.2.21 发布说明](docs/release-notes-0.2.21.md)、[0.2.20 发布说明](docs/release-notes-0.2.20.md)、[0.2.19 发布说明](docs/release-notes-0.2.19.md)、[0.2.18 发布说明](docs/release-notes-0.2.18.md)、[0.2.17 发布说明](docs/release-notes-0.2.17.md)、[0.2.16 发布说明](docs/release-notes-0.2.16.md)、[0.2.15 发布说明](docs/release-notes-0.2.15.md)、[0.2.14 发布说明](docs/release-notes-0.2.14.md)、[0.2.13 发布说明](docs/release-notes-0.2.13.md)、[0.2.12 发布说明](docs/release-notes-0.2.12.md)、[0.2.11 发布说明](docs/release-notes-0.2.11.md)、[0.2.9 发布说明](docs/release-notes-0.2.9.md)、[0.2.8 发布说明](docs/release-notes-0.2.8.md)、[0.2.7 发布说明](docs/release-notes-0.2.7.md)、[0.2.6 首发说明](docs/release-notes-0.2.6.md)。插件自有代码为 MIT；第三方声明随归档保留。Release 与社区收录相互独立，审核和市场同步状态须另行核对。
+- **作者发布材料**：[发布与收录指南](docs/releasing.md)、[社区投稿 YAML 模板](docs/market-entry.yml.example)、[0.2.35 发布说明](docs/release-notes-0.2.35.md)、[0.2.34 发布说明](docs/release-notes-0.2.34.md)、[0.2.33 发布说明](docs/release-notes-0.2.33.md)、[0.2.32 发布说明](docs/release-notes-0.2.32.md)、[0.2.31 发布说明](docs/release-notes-0.2.31.md)、[0.2.30 发布说明](docs/release-notes-0.2.30.md)、[0.2.29 发布说明](docs/release-notes-0.2.29.md)、[0.2.28 发布说明](docs/release-notes-0.2.28.md)、[0.2.27 发布说明](docs/release-notes-0.2.27.md)、[0.2.26 发布说明](docs/release-notes-0.2.26.md)、[0.2.25 发布说明](docs/release-notes-0.2.25.md)、[0.2.24 发布说明](docs/release-notes-0.2.24.md)、[0.2.23 发布说明](docs/release-notes-0.2.23.md)、[0.2.22 发布说明](docs/release-notes-0.2.22.md)、[0.2.21 发布说明](docs/release-notes-0.2.21.md)、[0.2.20 发布说明](docs/release-notes-0.2.20.md)、[0.2.19 发布说明](docs/release-notes-0.2.19.md)、[0.2.18 发布说明](docs/release-notes-0.2.18.md)、[0.2.17 发布说明](docs/release-notes-0.2.17.md)、[0.2.16 发布说明](docs/release-notes-0.2.16.md)、[0.2.15 发布说明](docs/release-notes-0.2.15.md)、[0.2.14 发布说明](docs/release-notes-0.2.14.md)、[0.2.13 发布说明](docs/release-notes-0.2.13.md)、[0.2.12 发布说明](docs/release-notes-0.2.12.md)、[0.2.11 发布说明](docs/release-notes-0.2.11.md)、[0.2.9 发布说明](docs/release-notes-0.2.9.md)、[0.2.8 发布说明](docs/release-notes-0.2.8.md)、[0.2.7 发布说明](docs/release-notes-0.2.7.md)、[0.2.6 首发说明](docs/release-notes-0.2.6.md)。插件自有代码为 MIT；第三方声明随归档保留。Release 与社区收录相互独立，审核和市场同步状态须另行核对。
 
 ## 可选集成出处
 
@@ -22,7 +22,7 @@
 - **DSH 工具调用与反向 MCP 桥接**：默认启用本地回环 Streamable HTTP MCP 桥（`host_tools`，仿 `dsh-agy-link`），将整个工具循环留在 Codex 单次 turn 内完成并通过 `notifications/tools/list_changed` 动态同步 `dsh-ops` 激活的工具，不再因步间宿主注入消息或工具集变更销毁线程；关闭 `mcpBridge` 时仍保留 `dynamicTools` 兼容路径，并在 `canResume` 中通过 `turn/steer` 容忍工具结果后的宿主注入消息。`ops_discover_tools` 仍受宿主 step/toolSet 门控：被发现不等于当前 MCP 轮次立即可用，也不承诺对所有未来插件生效。DSH `0.4.0-alpha.1` 的 MCP 只发布已请求授权、本步已声明且仍为原定义的工具；本步新加或替换的待下一步。PTC 不展开底层工具。旧版仍走原有 `schemas` / `toolSet` 路径。
 - **`billion-context` 统计与无损压缩中继**：默认自动发现本机运行中的 `billion-context`（`~/.local/state/billion-context/proxy-origin`），通过本地回环中继将 Codex CLI 的 Responses API 流量经 `bili-proxy` 转发，并附带中继会话、压缩、模型和窗口参数（同时关闭 provider WebSocket 以保证完整历史压缩兼容；`transport=websocket` 时不经过本中继）；代理未运行时自动降级直连。中继来源标记同步为 `Codex Desktop`（`x-bili-plugin`），`billion-context` 0.1.219 部分依赖原宿主名的压缩后状态恢复、辅助请求识别和输出预算处理可能不同。
 - **模型与控制项**：自动发现 CLI 模型目录与 `config.toml` 默认模型，支持推理档位（effort）与推理摘要、加速模式（`fast` / `priority`，含输入框闪电快捷按钮）、输出详略度、图片细节度、空闲超时，以及 `/codex-cli-status` 状态/额度检查与模型刷新。
-- **跨轮线程复用**：同一 DSH 会话在同一 CLI 子进程内复用同一个 `thread/start` 的 ephemeral 线程（`ephemeral: true`），后续轮只发送新增消息而不重放整段历史；模型/速度档/详略度/推理摘要/系统提示/工具集（`dynamicTools` 模式）/历史前缀发生变化，或发前已确认线程不可用时，回退到新线程并重放完整历史；尝试投递后回执不明则只报错、不自动重发。推理档位（effort）随 `turn/start` 逐轮覆盖，不因此重建线程。线程闲置超时或被淘汰（最多 8 个）后不再复用，需新开；插件不发送 `thread/delete`。带 `options.purpose` 的辅助调用（如 DSH 0.3 的 session-title / compaction）不读取或改写主会话 parked 线程，仍可复用 warm pool，并且不会把辅助请求绑定到主会话的 billion-context 会话头。
+- **跨轮线程复用**：同一 DSH 会话在同一 CLI 子进程内复用同一个 `thread/start` 的 ephemeral 线程（`ephemeral: true`），后续轮只发送新增消息而不重放整段历史；模型/速度档/详略度/推理摘要/系统提示/工具集（`dynamicTools` 模式）/历史前缀发生变化，或发前已确认线程不可用时，回退到新线程并重放完整历史；尝试投递后回执不明则只报错、不自动重发。推理档位（effort）随 `turn/start` 逐轮覆盖，不因此重建线程。线程闲置超时或被淘汰（最多 8 个）后不再复用，需新开；插件不发送 `thread/delete`。观察到 Codex 原生 `contextCompaction` 或 `thread/compacted` 后不再复用该线程。带 `options.purpose` 的辅助调用（如 DSH 0.3 的 session-title / compaction）不读取或改写主会话 parked 线程，仍可复用 warm pool，并且不会把辅助请求绑定到主会话的 billion-context 会话头。
 
 ## 安装前置
 
@@ -37,7 +37,7 @@
 npm registry 出现该版本后，可用公开包名安装（不是 GitHub 仓库地址）：
 
 ```bash
-npm install dsh-codex-cli-native@0.2.34
+npm install dsh-codex-cli-native@0.2.35
 ```
 
 包页面：[dsh-codex-cli-native](https://www.npmjs.com/package/dsh-codex-cli-native)。也可用 `npm view dsh-codex-cli-native version` 查询 registry 当前版本。包中只有插件代码、声明和资源，不安装 CLI、宿主或用户配置。

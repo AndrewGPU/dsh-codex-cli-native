@@ -1360,6 +1360,24 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
   // so a step missing its per-step breakdown can be recovered from the total's move.
   let settledCounts;
   let stepController, stepSignal, onActivity, onCloseCallback;
+  // Codex native compaction cannot be rebuilt from the DSH log, so a later turn must not resume it.
+  let contextCompacted = false;
+  const noteContextCompaction = event => {
+    const method = event.method;
+    const params = event.params;
+    if (method === 'thread/compacted') {
+      contextCompacted = true;
+      return;
+    }
+    if ((method === 'item/started' || method === 'item/completed') && params?.item?.type === 'contextCompaction') {
+      contextCompacted = true;
+      return;
+    }
+    if ((method === 'turn/started' || method === 'turn/completed') && Array.isArray(params?.turn?.items)
+      && params.turn.items.some(item => item?.type === 'contextCompaction')) {
+      contextCompacted = true;
+    }
+  };
   const notify = () => { wake?.(); wake = undefined; };
   const fail = error => {
     failure ??= error;
@@ -1397,6 +1415,8 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     if (method === 'account/updated' && params?.authMode == null && (!expectedProvider || expectedProvider === 'openai')) return fail(codedError(loginMessage, 'AUTH'));
     if (method === 'mcpServer/startupStatus/updated') { onActivity?.(); return; }
     if (params?.threadId !== threadId) return;
+    // thread/compacted often has no turnId and returns below before the event is queued.
+    noteContextCompaction(event);
     if (method === 'thread/closed') return fail(codedError('Codex closed the thread before completion.', 'CODEX_THREAD_CLOSED'));
     if (hasTurn(event) == null) { guard(event); return; }
     if (turnId && hasTurn(event) !== turnId) return;
@@ -1506,6 +1526,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     setClosedCallback(cb) { onCloseCallback = cb; },
     isClosed() { return closed; },
     hasFailure() { return Boolean(failure); },
+    sawContextCompaction() { return contextCompacted; },
     pushBack(event) {
       const size = eventByteSize(event);
       pending.unshift([event, size]);
@@ -3459,7 +3480,8 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         await releaseStepLease(outcome?.kind === 'tool-calls');
         signal.throwIfAborted();
 
-        if (outcome?.kind === 'stop' && sessionId && !auxiliaryPurpose && !signal.aborted && !disposed && !mail?.isClosed() && !mail?.hasFailure()) {
+        // Native compaction state cannot be reconstructed from the DSH log, so do not reuse this thread.
+        if (outcome?.kind === 'stop' && sessionId && !auxiliaryPurpose && !signal.aborted && !disposed && !mail?.isClosed() && !mail?.hasFailure() && !mail?.sawContextCompaction()) {
           // Keep the thread alive (and its client) so the next turn only sends the delta.
           mail.detachStep();
           mail.resetTurn();
@@ -3496,7 +3518,8 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
 
         if (outcome?.kind === 'tool-calls') {
           clearIdle();
-          if (sessionId && !auxiliaryPurpose && !disposed && !mail.isClosed() && !mail.hasFailure()) {
+          // Native compaction state cannot be reconstructed from the DSH log, so do not reuse this thread.
+          if (sessionId && !auxiliaryPurpose && !disposed && !mail.isClosed() && !mail.hasFailure() && !mail.sawContextCompaction()) {
             mail.detachStep();
             if (onWarmAbort) { signal.removeEventListener('abort', onWarmAbort); onWarmAbort = null; }
             warmClient = null;

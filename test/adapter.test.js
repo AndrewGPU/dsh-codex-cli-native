@@ -1324,6 +1324,103 @@ test('stream tolerates plan updates and context compaction, and still blocks dif
   await assert.rejects(collect(diffAdapter.stream(baseOptions())), /notification "turn\/diff\/updated"/);
 });
 
+test('stream does not reuse a thread after native context compaction or thread/compacted', async () => {
+  const mocks = [];
+  let nextCompact = 'none';
+  const open = async () => {
+    const compactMode = nextCompact;
+    nextCompact = 'none';
+    let turnCount = 0;
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        const myTurn = ++turnCount;
+        const turnId = `turn_${myTurn}`;
+        queueMicrotask(() => {
+          if (compactMode === 'item') {
+            mock.emit({ method: 'item/started', params: { threadId: 'thr_1', turnId, item: { id: 'compact_1', type: 'contextCompaction' } } });
+            mock.emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId, item: { id: 'compact_1', type: 'contextCompaction' } } });
+          } else if (compactMode === 'thread') {
+            // No turnId: this notification returns before it can be queued.
+            mock.emit({ method: 'thread/compacted', params: { threadId: 'thr_1' } });
+          }
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId, itemId: `m_${myTurn}`, delta: 'answer' } });
+          mock.emit({
+            method: 'turn/completed',
+            params: {
+              threadId: 'thr_1',
+              turn: { id: turnId, status: 'completed', items: [{ id: `m_${myTurn}`, type: 'agentMessage', text: 'answer', phase: 'final_answer' }] },
+            },
+          });
+        });
+        return { turn: { id: turnId, status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const follow = extra => [
+    ...baseOptions().messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'answer' }] },
+    { role: 'user', content: [{ type: 'text', text: extra }] },
+  ];
+
+  const plain1 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_plain' })));
+  assert.equal(plain1.find(chunk => chunk.type === 'text-delta').text, 'answer');
+  assert.equal(mocks[0].closeCalls, 0);
+  assert.equal(mocks[0].requests.filter(request => request.method === 'thread/start').length, 1);
+
+  const plain2 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_plain', messages: follow('second') })));
+  assert.equal(plain2.find(chunk => chunk.type === 'text-delta').text, 'answer');
+  assert.equal(mocks.length, 1, 'a turn without compaction must reuse the parked client');
+  assert.equal(mocks[0].requests.filter(request => request.method === 'thread/start').length, 1);
+  assert.equal(mocks[0].requests.filter(request => request.method === 'turn/start').length, 2);
+  assert.deepEqual(
+    mocks[0].requests.filter(request => request.method === 'turn/start')[1].params.input,
+    [{ type: 'text', text: 'second', text_elements: [] }],
+  );
+  assert.equal(mocks[0].closeCalls, 0);
+
+  nextCompact = 'item';
+  const compact1 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_compact' })));
+  assert.equal(compact1.find(chunk => chunk.type === 'text-delta').text, 'answer');
+  assert.equal(compact1.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 2);
+  assert.equal(mocks[1].closeCalls, 1, 'a contextCompaction client must be closed, not parked');
+  assert.equal(mocks[1].requests.filter(request => request.method === 'thread/start').length, 1);
+  assert.equal(mocks[1].requests.filter(request => request.method === 'turn/start').length, 1);
+
+  const compact2 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_compact', messages: follow('after compact') })));
+  assert.equal(compact2.find(chunk => chunk.type === 'text-delta').text, 'answer');
+  assert.equal(mocks.length, 3, 'the follow-up must open a new client');
+  assert.equal(mocks[1].closeCalls, 1);
+  assert.equal(mocks[1].requests.filter(request => request.method === 'turn/start').length, 1, 'must not send an incremental turn/start on the compacted client');
+  assert.equal(mocks[2].requests.filter(request => request.method === 'thread/start').length, 1);
+  assert.equal(mocks[2].requests.filter(request => request.method === 'turn/start').length, 1);
+
+  nextCompact = 'thread';
+  const thread1 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_thread_compacted' })));
+  assert.equal(thread1.find(chunk => chunk.type === 'text-delta').text, 'answer');
+  assert.equal(thread1.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 4);
+  assert.equal(mocks[3].closeCalls, 1, 'a thread/compacted client must be closed, not parked');
+  assert.equal(mocks[3].requests.filter(request => request.method === 'turn/start').length, 1);
+
+  const thread2 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_thread_compacted', messages: follow('after thread compacted') })));
+  assert.equal(thread2.find(chunk => chunk.type === 'text-delta').text, 'answer');
+  assert.equal(mocks.length, 5, 'thread/compacted alone must not reuse the parked client');
+  assert.equal(mocks[3].closeCalls, 1);
+  assert.equal(mocks[3].requests.filter(request => request.method === 'turn/start').length, 1, 'must not send an incremental turn/start after thread/compacted');
+  assert.equal(mocks[4].requests.filter(request => request.method === 'thread/start').length, 1);
+  assert.equal(mocks[4].requests.filter(request => request.method === 'turn/start').length, 1);
+
+  await adapter.dispose();
+  assert.equal(mocks[0].closeCalls, 1);
+  assert.equal(mocks[1].closeCalls, 1);
+  assert.equal(mocks[3].closeCalls, 1);
+});
+
 test('native-action failures report the triggering detail and a stable code', async () => {
   const mock = mockClient({
     async onRequest(method) {
