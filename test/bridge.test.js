@@ -3245,3 +3245,123 @@ test('bridge keeps only original root declarations, including run_code, on one r
     await bridge.close();
   }
 });
+
+test('bridge bounds a hung MCP tool call by route toolTimeoutMs and swallows its late rejection', async () => {
+  let rejectExecute;
+  const hangTool = { name: 'hang_tool', description: 'Hang', parameters: { type: 'object', properties: {} } };
+  const toolsService = {
+    schemas: () => [hangTool],
+    execute: () => new Promise((_, reject) => { rejectExecute = reject; }),
+  };
+  const bridge = createBridge({ getTools: () => toolsService });
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    let toolEnds = 0;
+    bridge.bindRoute(route.token, {
+      sessionId: 'sess-tool-timeout',
+      schemas: [hangTool],
+      toolTimeoutMs: 40,
+      step: {
+        agent: { id: 'agent_tool_timeout' },
+        signal: new AbortController().signal,
+        onToolEnd: () => { toolEnds++; },
+      },
+    });
+
+    const started = Date.now();
+    const res = await httpPostJson(route.mcpUrl, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'hang_tool', arguments: {} },
+    });
+    assert.ok(Date.now() - started < 2000, 'the timeout must not wait for the 600s default');
+    assert.equal(res.json.result.isError, true);
+    assert.match(res.json.result.content[0].text, /timed out/);
+    assert.equal(toolEnds, 1, 'onToolEnd fires once for the timed-out call');
+
+    assert.equal(typeof rejectExecute, 'function', 'the host execute call must have started');
+    rejectExecute(new Error('late failure after timeout'));
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(unhandled, [], 'a late rejection from the abandoned execute must not go unhandled');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    await bridge.close();
+  }
+});
+
+test('bridge bili-relay falls back to direct upstream when the proxy accepts but never sends response headers', async () => {
+  let biliConnections = 0;
+  const biliSockets = new Set();
+  const biliServer = net.createServer(socket => {
+    biliConnections++;
+    biliSockets.add(socket);
+    socket.on('error', () => {});
+    socket.on('close', () => biliSockets.delete(socket));
+    // Accept the request and read it, but never write response headers.
+    socket.resume();
+  });
+  const directReceived = [];
+  const directServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      directReceived.push({
+        url: req.url,
+        headers: req.headers,
+        body: Buffer.concat(chunks).toString('utf8'),
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ direct: true }));
+    });
+  });
+  await new Promise(resolve => biliServer.listen(0, '127.0.0.1', resolve));
+  await new Promise(resolve => directServer.listen(0, '127.0.0.1', resolve));
+  const biliPort = biliServer.address().port;
+  const directPort = directServer.address().port;
+  const logs = [];
+  const bridge = createBridge({
+    discoverBiliOrigin: () => `http://127.0.0.1:${biliPort}`,
+    biliHeadersTimeoutMs: 40,
+    log: message => logs.push(message),
+  });
+  try {
+    const route = await bridge.createRoute({
+      upstreamBaseUrl: `http://127.0.0.1:${directPort}/v1`,
+      useBili: true,
+    });
+    bridge.bindRoute(route.token, { sessionId: 'sess-bili-headers-timeout', model: 'gpt-test' });
+
+    const started = Date.now();
+    const res = await httpPostJson(`${route.relayBaseUrl}/responses`, { model: 'gpt-test', input: [] });
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 2000, `fallback must not wait for the default 10s headers timeout (took ${elapsed}ms)`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json, { direct: true });
+    assert.equal(res.headers['x-dsh-codex-bili-routed'], undefined);
+    assert.equal(directReceived.length, 1);
+    assert.equal(directReceived[0].url, '/v1/responses');
+    assert.equal(bridge.status().stats.biliRequests, 0);
+    assert.equal(bridge.status().stats.biliFallbacks, 1);
+    assert.equal(bridge.status().stats.directRequests, 1);
+    assert.match(logs[0] ?? '', /BILI_HEADERS_TIMEOUT/);
+
+    // No circuit breaker: the next request still probes the proxy and falls back again.
+    const second = await httpPostJson(`${route.relayBaseUrl}/responses`, { model: 'gpt-test', input: [] });
+    assert.equal(second.status, 200);
+    assert.deepEqual(second.json, { direct: true });
+    assert.equal(biliConnections, 2);
+    assert.equal(bridge.status().stats.biliFallbacks, 2);
+    assert.equal(bridge.status().stats.directRequests, 2);
+  } finally {
+    for (const socket of biliSockets) socket.destroy();
+    await bridge.close();
+    await new Promise(resolve => biliServer.close(resolve));
+    directServer.closeAllConnections?.();
+    await new Promise(resolve => directServer.close(resolve));
+  }
+});

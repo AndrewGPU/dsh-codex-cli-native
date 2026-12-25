@@ -18,7 +18,9 @@ const MAX_RELAY_BODY_BYTES = 32 * 1024 * 1024;
 const MIN_SCATTER_RELAY_BYTES = 256 * 1024;
 const MAX_SCATTER_RELAY_CHUNKS = 1024;
 const BILI_DISCOVERY_TTL_MS = 5_000;
-const BILI_UNREACHABLE_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOENT']);
+const DEFAULT_BILI_HEADERS_TIMEOUT_MS = 10_000;
+const DEFAULT_TOOL_TIMEOUT_MS = 600_000;
+const BILI_UNREACHABLE_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOENT', 'BILI_HEADERS_TIMEOUT']);
 const MCP_PROTOCOL_FALLBACK = '2025-03-26';
 // Only echo an MCP protocol revision this bridge actually implements; a client asking for a
 // future (unknown) revision gets the fallback instead of an unverifiable version claim.
@@ -1147,7 +1149,7 @@ function withoutBodyDigestHeaders(headers) {
   return Object.fromEntries(Object.entries(headers).filter(([k]) => !BODY_DIGEST_HEADERS.has(k.toLowerCase())));
 }
 
-function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
+function forwardHttpRequest({ targetUrl, method, headers, body, signal, headersTimeoutMs }) {
   return new Promise((resolve, reject) => {
     const url = new URL(targetUrl);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') {
@@ -1168,11 +1170,31 @@ function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
       headers: reqHeaders,
       agent: isHttps ? relayHttpsAgent : relayHttpAgent,
     });
-    req.on('socket', socket => { socket.setNoDelay?.(true); });
+    let headersTimer = null;
+    let settled = false;
     const onAbort = () => req.destroy(new Error('Client aborted relay request'));
-    req.once('error', err => {
+    const cleanup = () => {
+      if (headersTimer !== null) {
+        clearTimeout(headersTimer);
+        headersTimer = null;
+      }
       signal?.removeEventListener('abort', onAbort);
+    };
+    const rejectOnce = err => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(err);
+    };
+    const resolveOnce = upstreamRes => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(upstreamRes);
+    };
+    req.on('socket', socket => { socket.setNoDelay?.(true); });
+    req.once('error', err => {
+      rejectOnce(err);
     });
     if (signal) {
       if (signal.aborted) {
@@ -1183,9 +1205,18 @@ function forwardHttpRequest({ targetUrl, method, headers, body, signal }) {
       }
       signal.addEventListener('abort', onAbort, { once: true });
     }
+    if (Number.isSafeInteger(headersTimeoutMs) && headersTimeoutMs > 0) {
+      // Bound only the wait for response headers. Once `response` arrives the timer is cleared
+      // above, so a long-lived SSE body is never cut off by this timeout.
+      headersTimer = setTimeout(() => {
+        headersTimer = null;
+        const err = Object.assign(new Error('Upstream response headers timed out'), { code: 'BILI_HEADERS_TIMEOUT' });
+        req.destroy(err);
+        rejectOnce(err);
+      }, headersTimeoutMs);
+    }
     req.once('response', upstreamRes => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve(upstreamRes);
+      resolveOnce(upstreamRes);
     });
     if (!body || !body.length) req.end();
     else if (Buffer.isBuffer(body)) req.end(body);
@@ -1214,9 +1245,13 @@ export function createBridge({
   // reintroduce the deadlock.
   presentationTransportTools = ['run_code'],
   discoverBiliOrigin,
+  biliHeadersTimeoutMs = DEFAULT_BILI_HEADERS_TIMEOUT_MS,
   onToolActivity,
   log,
 } = {}) {
+  const relayHeadersTimeoutMs = Number.isSafeInteger(biliHeadersTimeoutMs) && biliHeadersTimeoutMs > 0
+    ? biliHeadersTimeoutMs
+    : DEFAULT_BILI_HEADERS_TIMEOUT_MS;
   let server = null;
   let port = 0;
   let listeningPromise = null;
@@ -1505,14 +1540,29 @@ export function createBridge({
         if (route.step !== step) throw new Error('MCP tool call was cancelled.');
         return toolsSvc.execute(execInput);
       };
+      const timeoutMs = Number.isSafeInteger(route.toolTimeoutMs) && route.toolTimeoutMs > 0
+        ? route.toolTimeoutMs
+        : DEFAULT_TOOL_TIMEOUT_MS;
+      let timer = null;
       try {
-        const raw = await (typeof step?.runInInitiator === 'function' ? step.runInInitiator(run) : run());
+        const execution = Promise.resolve(
+          typeof step?.runInInitiator === 'function' ? step.runInInitiator(run) : run(),
+        );
+        // If the timeout wins, the abandoned call is still running: consume a later rejection so it
+        // cannot surface as an unhandled rejection or alter the MCP result already returned.
+        execution.catch(() => {});
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('MCP tool call timed out.')), timeoutMs);
+        });
+        const raw = await Promise.race([execution, timeout]);
         return {
           settled: extractSettledResult(raw, callId),
           additionalContexts: Array.isArray(raw?.additionalContexts) ? raw.additionalContexts : [],
         };
       } catch (err) {
         return { err };
+      } finally {
+        if (timer !== null) clearTimeout(timer);
       }
     };
 
@@ -1867,6 +1917,7 @@ export function createBridge({
             headers,
             body: biliBody,
             signal: abortController.signal,
+            headersTimeoutMs: relayHeadersTimeoutMs,
           });
           usedBili = true;
           stats.biliRequests++;
@@ -2097,6 +2148,9 @@ export function createBridge({
     if (patch.maxOutputTokens !== undefined) route.maxOutputTokens = patch.maxOutputTokens ?? null;
     if (patch.purpose !== undefined) route.purpose = patch.purpose || 'conversation';
     if (patch.imageDetail !== undefined) route.imageDetail = patch.imageDetail || 'auto';
+    if (Number.isSafeInteger(patch.toolTimeoutMs) && patch.toolTimeoutMs > 0) {
+      route.toolTimeoutMs = patch.toolTimeoutMs;
+    }
     if (patch.schemas !== undefined) route.schemas = Array.isArray(patch.schemas) ? patch.schemas : [];
     if (patch.step !== undefined) route.step = patch.step;
     // A fresh face/step bind starts a new narrowing window: the stale-bind fallback applies only

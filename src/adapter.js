@@ -2884,6 +2884,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               // field on normal turns so same-value updates keep the cheap digest path.
               ...(auxiliaryPurpose ? { sessionId: null } : {}),
               serviceTier: prefs.speedMode === 'fast' ? 'priority' : null,
+              toolTimeoutMs: Math.max(600, Math.round(prefs.idleTimeoutMs / 1000)) * 1000,
             }
           : {
               sessionId: auxiliaryPurpose ? null : sessionId,
@@ -2896,6 +2897,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               biliOriginOverride: bridgePrefs.billionContextOrigin,
               imageDetail: prefs.imageDetail,
               serviceTier: prefs.speedMode === 'fast' ? 'priority' : null,
+              toolTimeoutMs: Math.max(600, Math.round(prefs.idleTimeoutMs / 1000)) * 1000,
             });
       };
 
@@ -2948,6 +2950,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           biliOriginOverride: bridgePrefs.billionContextOrigin,
           imageDetail: prefs.imageDetail,
           serviceTier: prefs.speedMode === 'fast' ? 'priority' : null,
+          toolTimeoutMs: Math.max(600, Math.round(prefs.idleTimeoutMs / 1000)) * 1000,
         });
         const mergedOpts = {
           ...(openOpts || {}),
