@@ -278,6 +278,44 @@ test('configured model contextWindow only applies to the configured model', asyn
   assert.deepEqual(configured.context, { contextWindow: 400000 });
 });
 
+test('resolveModel backfills missing live contextWindow from models_cache.json without overriding live values', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-cache-'));
+  try {
+    await writeFile(join(dir, 'models_cache.json'), JSON.stringify({
+      models: [
+        { slug: 'grok-4.7', display_name: 'Grok 4.7 Cached', description: 'cached description', context_window: 256000 },
+        { slug: 'has-live', display_name: 'Has Live Cached', context_window: 111 },
+      ],
+    }));
+    const open = async () => mockClient({
+      pages: [{
+        data: [
+          { model: 'grok-4.7', displayName: 'Grok 4.7', inputModalities: ['text'] },
+          { model: 'has-live', displayName: 'Has Live', inputModalities: ['text'], contextWindow: 272000 },
+          { model: 'no-window', displayName: 'No Window', inputModalities: ['text'] },
+        ],
+        nextCursor: null,
+      }],
+    }).client;
+    open.codexHome = () => dir;
+    const adapter = createAdapter(FakeLlmAdapter, { open });
+
+    const grok = await adapter.resolveModel(PROVIDER, 'grok-4.7');
+    assert.deepEqual(grok.context, { contextWindow: 256000 });
+    assert.equal(grok.name, 'Grok 4.7');
+    assert.equal('description' in grok, false);
+    const live = await adapter.resolveModel(PROVIDER, 'has-live');
+    assert.deepEqual(live.context, { contextWindow: 272000 });
+    const noWindow = await adapter.resolveModel(PROVIDER, 'no-window');
+    assert.equal('context' in noWindow, false);
+    const list = await adapter.listModels();
+    assert.equal(list.length, 3);
+    assert.equal(list.some(model => 'context' in model), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('custom provider only degrades on CODEX_REQUEST_REJECTED and rethrows other errors', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-cache-'));
   try {

@@ -265,6 +265,16 @@ async function readModels(client, config, fallbackModels, codexHome = '', fallba
   if (configuredModel && !models.has(configuredModel)) {
     models.set(configuredModel, fallbackModel(configuredModel, config));
   }
+  if (text(codexHome) && [...models.values()].some(model => !model.context)) {
+    const cached = await readCodexModelsCache(codexHome);
+    if (cached) {
+      for (const [id, model] of models) {
+        if (model.context) continue;
+        const cw = validContextWindow(cached.get(id)?.context?.contextWindow);
+        if (cw) models.set(id, { ...model, context: { contextWindow: cw } });
+      }
+    }
+  }
   return { models, config, degraded };
 }
 
