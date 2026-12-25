@@ -8025,3 +8025,112 @@ test('inject latch follows the prepared snapshot, catalog epoch, and one cache k
   assert.match(lastTurnText(keyed), /NOW_EMPTY2/);
   await keyedAdapter.dispose();
 });
+
+test('compaction purpose drops host tools from the MCP bridge and thread start', async () => {
+  const mocks = [];
+  const routes = [];
+  const bound = [];
+  const openOpts = [];
+  const fakeBridge = {
+    hasTools: () => true,
+    resolveBiliOrigin: () => 'http://127.0.0.1:18787',
+    async createRoute(opts) {
+      const token = `rt_compact_${routes.length + 1}`;
+      routes.push({ token, opts });
+      return {
+        token,
+        mcpUrl: `http://127.0.0.1:50000/mcp/${token}`,
+        relayBaseUrl: `http://127.0.0.1:50000/bili-relay/${token}`,
+      };
+    },
+    bindRoute(token, patch) { bound.push({ token, patch }); },
+    unbindStep() {},
+    deleteRoute() {},
+  };
+  const open = async (_signal, opts) => {
+    openOpts.push(opts);
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'compacted' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  open.bridgePreferences = () => ({ mcpBridge: true, billionContext: true, billionContextOrigin: '' });
+  open.inspectCodexHome = async () => ({
+    upstream: { kind: 'provider', provider: 'openai', baseUrl: 'https://up.example/v1' },
+    mcpServers: [],
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open, bridge: fakeBridge });
+  const chunks = await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_compaction',
+    purpose: 'compaction',
+    tools: [toolSchema('read_file')],
+  })));
+  assert.equal(chunks.find(chunk => chunk.type === 'text-delta').text, 'compacted');
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+  assert.equal(openOpts.length, 1);
+  assert.equal(openOpts[0].mcpBridgeUrl, undefined, 'compaction must not attach an MCP tool bridge');
+  assert.ok(openOpts[0].biliRelayUrl, 'billion-context relay remains enabled');
+  assert.equal(routes.length, 1, 'only the billion-context relay route is created');
+  assert.ok(bound.length > 0);
+  assert.ok(bound.every(entry => entry.patch.schemas === undefined), 'the relay route must not bind host tool schemas');
+  const threadStart = mocks[0].requests.find(request => request.method === 'thread/start');
+  assert.equal(threadStart.params.dynamicTools, undefined);
+  assert.equal(mocks[0].closeCalls, 1, 'auxiliary compaction client is closed, never parked');
+  await adapter.dispose();
+});
+
+test('parked thread reuse rejects a changed inspected upstream config', async () => {
+  const mocks = [];
+  let baseUrl = 'https://up-a.example/v1';
+  let turnSeq = 0;
+  const open = async () => {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        const myTurn = ++turnSeq;
+        queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, itemId: `m_${myTurn}`, delta: `answer ${myTurn}` } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: `turn_${myTurn}`, status: 'completed', items: [] } } });
+        });
+        return { turn: { id: `turn_${myTurn}`, status: 'inProgress', items: [] } };
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
+  open.inspectCodexHome = async () => ({
+    upstream: { kind: 'provider', provider: 'sub2api', baseUrl },
+    mcpServers: [],
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+
+  const first = await collect(adapter.stream(baseOptions({ sessionId: 'sess_config' })));
+  assert.equal(first.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 1);
+  assert.equal(mocks[0].closeCalls, 0, 'the first turn parks its client');
+
+  baseUrl = 'https://up-b.example/v1';
+  const second = await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_config',
+    messages: [
+      ...baseOptions().messages,
+      { role: 'assistant', content: [{ type: 'text', text: 'answer 1' }] },
+      { role: 'user', content: [{ type: 'text', text: 'again' }] },
+    ],
+  })));
+  assert.equal(second.find(chunk => chunk.type === 'text-delta').text, 'answer 2');
+  assert.equal(second.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 2, 'a changed upstream config opens a new client');
+  assert.equal(mocks[0].closeCalls, 1, 'the parked client from the old config must be closed');
+  await adapter.dispose();
+});

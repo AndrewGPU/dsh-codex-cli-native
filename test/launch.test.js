@@ -641,15 +641,21 @@ test('parseCodexTomlSummary tolerates trailing comments on table headers and ins
     assert.equal(first.upstream.baseUrl, 'https://a.example/v1');
     assert.equal(first.hasApiKey, true);
 
-    // Same size and mtime: the cached summary is reused instead of re-reading the file.
-    await writeFile(configPath, toml.replace('https://a.example/v1', 'https://b.example/v1'));
-    await utimes(configPath, fixed, fixed);
+    // An unchanged file is served from the cache on the next call.
     const cached = await inspectCodexHome(root);
     assert.equal(cached.upstream.baseUrl, 'https://a.example/v1');
+    assert.equal(cached.hasApiKey, true);
+    assert.deepEqual(cached.mcpServers, ['notes']);
 
-    // A new mtime invalidates the cache.
-    const bumped = new Date(fixed.getTime() + 5000);
-    await utimes(configPath, bumped, bumped);
+    // Same size and restored mtime: writeFile still advances ctime (utimes cannot set it),
+    // so the signature changes and the new base URL is returned.
+    const before = await stat(configPath);
+    await writeFile(configPath, toml.replace('https://a.example/v1', 'https://b.example/v1'));
+    await utimes(configPath, fixed, fixed);
+    const after = await stat(configPath);
+    assert.equal(after.size, before.size);
+    assert.equal(after.mtimeMs, before.mtimeMs);
+    assert.ok(after.ctimeMs !== before.ctimeMs || after.ino !== before.ino);
     const fresh = await inspectCodexHome(root);
     assert.equal(fresh.upstream.baseUrl, 'https://b.example/v1');
     assert.deepEqual(fresh.mcpServers, ['notes']);

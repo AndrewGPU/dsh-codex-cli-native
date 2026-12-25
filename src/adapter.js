@@ -1422,6 +1422,9 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     if (turnId && hasTurn(event) !== turnId) return;
     if (turnId) guard(event);
     if (failure) return;
+    // A retry notice is validated above but is not turn activity: enqueue() refreshes the idle
+    // timer through onActivity(), so retry heartbeats must not keep a stalled turn alive.
+    if (method === 'error' && params?.willRetry === true) return;
     // Native hidden reasoning and MCP progress updates are neither retained nor sent to DSH.
     if (method.startsWith('item/reasoning/') || method.startsWith('rawResponse') || method === 'item/mcpToolCall/progress') { onActivity?.(); return; }
     // MCP tool-call items were validated by guard() (post-ack) or will be validated by
@@ -2225,7 +2228,8 @@ function fingerprintMatches(a, b) {
     || a.toolMode !== b.toolMode
     || (a.transport ?? 'sse') !== (b.transport ?? 'sse')
     || a.useBiliRelay !== b.useBiliRelay
-    || (a.biliOrigin ?? '') !== (b.biliOrigin ?? '')) {
+    || (a.biliOrigin ?? '') !== (b.biliOrigin ?? '')
+    || (a.configSignature ?? '') !== (b.configSignature ?? '')) {
     return false;
   }
   // In MCP bridge mode, tools are synced dynamically over Streamable HTTP MCP
@@ -2390,6 +2394,22 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
   function buildWarmKey(cacheKey, outputVerbosity, experimentalApi, toolMode = 'none', useBiliRelay = false, biliOrigin = '', configSignature = '', transport = 'sse') {
     return `${cacheKey}\0${outputVerbosity}\0${experimentalApi ? '1' : '0'}\0${toolMode}\0${useBiliRelay ? '1' : '0'}\0${biliOrigin}\0${configSignature}\0${transport}`;
   }
+  // The inspected config.toml inputs are baked into spawned CLI argv, so both the warm pool
+  // key and parked-thread fingerprint must compare the same signature.
+  function buildConfigSignature(codexInfo, toolMode, idleTimeoutMs) {
+    if (!codexInfo) return '';
+    const toolTimeoutSignature = toolMode === 'mcp' ? Math.max(600, Math.round(idleTimeoutMs / 1000)) : '';
+    return JSON.stringify([
+      codexInfo.modelProvider ?? '',
+      codexInfo.upstream?.kind ?? '',
+      codexInfo.upstream?.provider ?? '',
+      codexInfo.upstream?.baseUrl ?? '',
+      [...(codexInfo.mcpServers ?? [])].sort(),
+      toolTimeoutSignature,
+    ]);
+  }
+  // Successful signatures are '' or a JSON array; this value can never collide with one.
+  const CONFIG_SIGNATURE_UNKNOWN = '\0config-inspect-failed';
 
   // Warm client pool for ephemeral turns. Keys include open.cacheKey(), outputVerbosity,
   // and the experimentalApi flag (which affects spawn args and dynamic-tools capability);
@@ -2699,7 +2719,10 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       const bridgePrefs = pinnedSnapshot?.bridgePrefs ?? (bridge && typeof open.bridgePreferences === 'function'
         ? open.bridgePreferences()
         : { mcpBridge: Boolean(bridge), billionContext: Boolean(bridge), billionContextOrigin: '' });
-      const hasTools = Array.isArray(options.tools) && options.tools.some(t => text(t?.name));
+      const auxiliaryPurpose = text(options.purpose) ? options.purpose : null;
+      // Compaction calls never carry host tools, even when the caller supplies a tool list.
+      const hasTools = auxiliaryPurpose !== 'compaction'
+        && Array.isArray(options.tools) && options.tools.some(t => text(t?.name));
       const useMcpBridge = Boolean(bridge && bridge.hasTools?.() !== false && bridgePrefs.mcpBridge && hasTools);
       // Explicit WebSocket is direct: never activate the Bili lane (its headers, tool filtering,
       // lossless-history policy or marker hiding) or the Fast HTTP relay for this turn.
@@ -2715,12 +2738,22 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         ? buildDynamicTools(options.tools)
         : { tools: [], wireToDsh: null };
       const allowedToolNames = new Set(dynamicTools.map(t => t.name));
+      const routeSchemas = auxiliaryPurpose === 'compaction' ? undefined : options.tools;
       const sessionId = text(options.sessionId) ? options.sessionId : null;
-      const auxiliaryPurpose = text(options.purpose) ? options.purpose : null;
       const warmPath = typeof open.cacheKey === 'function';
       let fingerprint = null;
       const snapshots = snapshotSlots();
       if (hasTools || sessionId) {
+        let configSignature = '';
+        if (typeof open.inspectCodexHome === 'function') {
+          try {
+            const codexInfo = await raceAbort(Promise.resolve().then(() => open.inspectCodexHome()), options.signal);
+            configSignature = buildConfigSignature(codexInfo, toolMode, prefs.idleTimeoutMs);
+          } catch {
+            options.signal?.throwIfAborted?.();
+            configSignature = CONFIG_SIGNATURE_UNKNOWN;
+          }
+        }
         fingerprint = {
           cacheKey: currentKey(),
           model,
@@ -2732,6 +2765,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           transport: prefs.transport,
           useBiliRelay,
           biliOrigin,
+          configSignature,
           toolsDigest: useMcpBridge ? null : digestJson(dynamicTools),
           baseMessageCount: options.messages.length,
         };
@@ -2856,7 +2890,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               model,
               contextWindow,
               maxOutputTokens,
-              schemas: options.tools,
+              schemas: routeSchemas,
               step: makeStepCallbacks(),
               useBili: routeBili,
               biliOriginOverride: bridgePrefs.billionContextOrigin,
@@ -2908,7 +2942,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           model,
           contextWindow: validContextWindow(cachedInfo?.context?.contextWindow) ?? null,
           maxOutputTokens: validContextWindow(cachedInfo?.context?.maxOutputTokens) ?? null,
-          schemas: options.tools,
+          schemas: routeSchemas,
           step: makeStepCallbacks(),
           useBili: biliRelay,
           biliOriginOverride: bridgePrefs.billionContextOrigin,
@@ -3167,17 +3201,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 // editing config.toml could keep hitting a warm CLI with stale argv for 90 s.
                 const warmCodexInfo = typeof open.inspectCodexHome === 'function' ? await open.inspectCodexHome() : undefined;
                 acquireSignal.throwIfAborted();
-                const toolTimeoutSignature = toolMode === 'mcp' ? Math.max(600, Math.round(prefs.idleTimeoutMs / 1000)) : '';
-                const configSignature = warmCodexInfo
-                  ? JSON.stringify([
-                    warmCodexInfo.modelProvider ?? '',
-                    warmCodexInfo.upstream?.kind ?? '',
-                    warmCodexInfo.upstream?.provider ?? '',
-                    warmCodexInfo.upstream?.baseUrl ?? '',
-                    [...(warmCodexInfo.mcpServers ?? [])].sort(),
-                    toolTimeoutSignature,
-                  ])
-                  : '';
+                const configSignature = buildConfigSignature(warmCodexInfo, toolMode, prefs.idleTimeoutMs);
                 // A relay route changes the spawned CLI argv, so warm clients with and without a
                 // relay must never be pooled under the same key.
                 const useWarmRelay = Boolean(bridge) && shouldRelayUpstream(warmCodexInfo, useBiliRelay, prefs.speedMode, prefs.transport);

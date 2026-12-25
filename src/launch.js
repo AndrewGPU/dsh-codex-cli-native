@@ -496,6 +496,20 @@ const INSPECT_CACHE_TTL_MS = 60_000;
 const CATALOG_PROBE_CACHE_TTL_MS = 60_000;
 const inspectCache = new Map(); // codexHome -> { signature, until, info }
 
+// Size and mtime alone miss same-size atomic replacements within the mtime tick; inode and
+// ctime (plus nanosecond mtime when the stat exposes it) make those edits visible.
+function inspectFileSignature(fileStat) {
+  if (!fileStat) return 'missing';
+  const fields = [
+    fileStat.size ?? -1,
+    fileStat.mtimeMs ?? -1,
+    fileStat.ino ?? -1,
+    fileStat.ctimeMs ?? -1,
+  ];
+  if (fileStat.mtimeNs !== undefined) fields.push(`mtimeNs=${String(fileStat.mtimeNs)}`);
+  return fields.join(',');
+}
+
 function copyInspected(info) {
   return {
     ...info,
@@ -507,34 +521,47 @@ function copyInspected(info) {
 }
 
 /**
- * Reads config.toml and auth.json once per (mtimeMs, size) state and caches the parsed summary.
+ * Reads config.toml and auth.json once per file-signature state and caches the parsed summary.
  */
 export async function inspectCodexHome(codexHome) {
   const configPath = join(codexHome, 'config.toml');
   const authPath = join(codexHome, 'auth.json');
-  const [tomlStat, authStat] = await Promise.all([
-    stat(configPath).catch(() => null),
-    stat(authPath).catch(() => null),
-  ]);
-  const signature = [
-    tomlStat?.mtimeMs ?? -1, tomlStat?.size ?? -1,
-    authStat?.mtimeMs ?? -1, authStat?.size ?? -1,
-  ].join('|');
+  const statFiles = async () => {
+    const [tomlStat, authStat] = await Promise.all([
+      stat(configPath).catch(() => null),
+      stat(authPath).catch(() => null),
+    ]);
+    return {
+      signature: `${inspectFileSignature(tomlStat)}|${inspectFileSignature(authStat)}`,
+    };
+  };
+  const readFiles = async () => {
+    let tomlRaw = '';
+    try { tomlRaw = await readFile(configPath, 'utf8'); } catch { /* absent */ }
+    const summary = parseCodexTomlSummary(tomlRaw);
+    let hasApiKey = false;
+    let usesChatGPT = false;
+    try {
+      const auth = JSON.parse(await readFile(authPath, 'utf8'));
+      hasApiKey = typeof auth?.OPENAI_API_KEY === 'string' && auth.OPENAI_API_KEY.trim().length > 0;
+      const mode = typeof auth?.auth_mode === 'string' ? auth.auth_mode.trim().toLowerCase() : '';
+      usesChatGPT = mode === 'chatgpt' || (!mode && !hasApiKey && Boolean(auth?.tokens));
+    } catch { /* absent or keyring */ }
+    return { summary, hasApiKey, usesChatGPT };
+  };
+  let { signature } = await statFiles();
   const cached = inspectCache.get(codexHome);
   if (cached && cached.signature === signature && cached.until > Date.now()) {
     return copyInspected(cached.info);
   }
-  let tomlRaw = '';
-  try { tomlRaw = await readFile(configPath, 'utf8'); } catch { /* absent */ }
-  const summary = parseCodexTomlSummary(tomlRaw);
-  let hasApiKey = false;
-  let usesChatGPT = false;
-  try {
-    const auth = JSON.parse(await readFile(authPath, 'utf8'));
-    hasApiKey = typeof auth?.OPENAI_API_KEY === 'string' && auth.OPENAI_API_KEY.trim().length > 0;
-    const mode = typeof auth?.auth_mode === 'string' ? auth.auth_mode.trim().toLowerCase() : '';
-    usesChatGPT = mode === 'chatgpt' || (!mode && !hasApiKey && Boolean(auth?.tokens));
-  } catch { /* absent or keyring */ }
+  let { summary, hasApiKey, usesChatGPT } = await readFiles();
+  // A write racing the read changes the signature; re-read once and cache under the newer
+  // signature, without a retry loop.
+  const afterRead = await statFiles();
+  if (afterRead.signature !== signature) {
+    signature = afterRead.signature;
+    ({ summary, hasApiKey, usesChatGPT } = await readFiles());
+  }
   let upstream = null;
   const configuredProvider = summary.modelProvider || (summary.providers.openai?.baseUrl ? 'openai' : null);
   if (configuredProvider && summary.providers[configuredProvider]?.baseUrl) {
