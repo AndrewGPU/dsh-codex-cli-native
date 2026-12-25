@@ -804,6 +804,8 @@ export function createOpen(subprocess, config, lifetime) {
     const disableMcpServers = Array.isArray(options?.disableMcpServers) ? options.disableMcpServers : [];
     const buildArgs = (disableNames) => [path, 'app-server', '--listen', 'stdio://',
       '-c', 'web_search="disabled"',
+      // Raise native auto-compaction above any real window so DSH compaction happens first; the parked-thread path still drops a thread if compaction is observed.
+      '-c', 'model_auto_compact_token_limit=9007199254740991',
       '-c', 'analytics.enabled=false',
       '-c', 'include_permissions_instructions=false',
       '-c', 'include_apps_instructions=false',

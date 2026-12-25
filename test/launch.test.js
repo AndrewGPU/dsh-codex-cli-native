@@ -173,6 +173,7 @@ test('createOpen rejects missing/non-directory home, invalid config, cleans up c
     assert.ok(!spec.argv.includes('model_provider="openai"'));
     assert.ok(spec.argv.includes('features.apps=false'));
     for (const flag of [
+      'model_auto_compact_token_limit=9007199254740991',
       'features.sleep_tool=false', 'features.goals=false', 'features.plugin_sharing=false',
       'features.remote_plugin=false', 'features.tool_suggest=false', 'features.skill_search=false',
       'features.browser_use_external=false', 'features.browser_use_full_cdp_access=false',
