@@ -27,7 +27,7 @@
 ## 安装前置
 
 - **先准备 DSH 和 Codex CLI**：本插件是适配器，不附带 Codex 可执行文件，也不会替你下载 CLI、登录 ChatGPT 或配置 API Key。请先通过可信官方渠道安装 Codex CLI，并在其自身环境中完成鉴权或自定义 Provider 配置，确认 `codex app-server` 可启动。已对 macOS `ChatGPT.app` 内 `codex-cli 0.177.4` 完成隔离初始化 / 无登录验收（临时 `CODEX_HOME`、文件凭据存储），未读取现有账号、未发模型请求；这不等于实际账户聊天或所有模型均已实测，也不承诺 Windows 支持。
-- **宿主兼容性**：保留既有 DSH `0.2.3-alpha.4` 验收基线，并已复验 DSH `0.3.0-rc.2` macOS arm64 构建的插件接口和全套回归；该构建由宿主提供 `@deepseek-ai/dsh-llm` `0.3.0-rc.2` 与 `@deepseek-ai/schemastery` `3.20.0`。现行兼容在原范围上追加 DSH 与同版 `@deepseek-ai/dsh-llm` 的精确版本 `0.4.0-alpha.1`，以及 `@deepseek-ai/schemastery` 的精确版本 `3.20.2-alpha.3`，完整范围以 `package.json` 为准。**声明范围不等于范围内所有版本均已实测**；`0.2.9` 当时验收的是 `0.3.0-rc.2` 与 `codex-cli 0.177.4`，旧代际继续走缺失能力回退，实际安装以包的声明及宿主检查为准。
+- **宿主兼容性**：保留既有 DSH `0.2.3-alpha.4` 验收基线，并已复验 DSH `0.3.0-rc.2` macOS arm64 构建的插件接口和全套回归；该构建由宿主提供 `@deepseek-ai/dsh-llm` `0.3.0-rc.2` 与 `@deepseek-ai/schemastery` `3.20.0`。现行兼容在原范围上追加 DSH 与同版 `@deepseek-ai/dsh-llm` 的精确版本 `0.4.0-alpha.1` 和 `0.4.0-alpha.2`，以及 `@deepseek-ai/schemastery` 的精确版本 `3.20.2-alpha.3` 和 `3.20.2-alpha.4`，完整范围以 `package.json` 为准。**声明范围不等于范围内所有版本均已实测**；`0.2.9` 当时验收的是 `0.3.0-rc.2` 与 `codex-cli 0.177.4`，旧代际继续走缺失能力回退，实际安装以包的声明及宿主检查为准。
 - **依赖边界**：插件没有 npm runtime `dependencies`，官方 host peers 由 DSH 提供；安装器层面将这两项 peer 标为 optional，避免 npm 在空目录自动复制一套宿主。这不表示运行时可缺少 DSH / peer API；兼容版本范围见上项，optional 只控制安装器行为。`billion-context` 是可选增强，不是安装前置，未运行时自动直连。
 
 ## 安装入口（终端用户）
