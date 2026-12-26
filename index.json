@@ -1,0 +1,32 @@
+{
+  "format": 1,
+  "title": "dsh-codex-cli-native releases",
+  "description": "Author-maintained backup index for the dsh-codex-cli-native npm releases.",
+  "plugins": [
+    {
+      "name": "dsh-codex-cli-native",
+      "title": "dsh-codex-cli-native",
+      "description": {
+        "en": "Use the local official Codex CLI for a separate DSH chat route.",
+        "zh": "让 DSH 通过本地官方 Codex CLI 使用独立对话路由。"
+      },
+      "author": "andrew",
+      "homepage": "https://github.com/AndrewGPU/dsh-codex-cli-native",
+      "repository": {
+        "url": "https://github.com/AndrewGPU/dsh-codex-cli-native"
+      },
+      "versions": [
+        {
+          "version": "0.2.41",
+          "publishTimestamp": 1798268197,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3 || >=0.3.0-rc.1 <0.4.0-0 || 0.4.0-alpha.1"
+          }
+        }
+      ]
+    }
+  ]
+}
