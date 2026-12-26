@@ -4,7 +4,7 @@ import { createAdapter, isAccountReady, PROVIDER, readAccount } from './src/adap
 import { createBridge } from './src/bridge.js';
 import { watchFollowUps } from './src/followup.js';
 import { createOpen } from './src/launch.js';
-import { publishLiveUsage } from './src/live-meter.js';
+import { inspectLiveUsageEndpoint, publishLiveUsage } from './src/live-meter.js';
 
 export const name = 'codex-cli-native';
 export const inject = ['llm', 'subprocess'];
@@ -16,7 +16,7 @@ export const Config = Schema.object({
   reasoningSummary: Schema.union([Schema.const('auto'), Schema.const('concise'), Schema.const('detailed'), Schema.const('none')]).default('auto').volatile().description('推理摘要：auto（自动）、concise（精简）、detailed（详细）或 none（无）。'),
   imageDetail: Schema.union([Schema.const('auto'), Schema.const('low'), Schema.const('high'), Schema.const('original')]).default('auto').volatile().description('图片细节等级：auto（自动）、low（低）、high（高）或 original（原图）。'),
   transport: Schema.union([Schema.const('auto'), Schema.const('sse'), Schema.const('websocket')]).default('auto').volatile().description('传输协议偏好：auto（默认，遵循 CLI 与既有中继策略）、sse（显式 SSE）或 websocket（显式直连，绕过 billion-context 与 Fast HTTP 补写；Fast 仅请求原生 priority serviceTier，是否采用取决于服务端）。'),
-  followUpMode: Schema.union([Schema.const('queue'), Schema.const('steer')]).default('queue').volatile().description('后续消息处理偏好：queue（默认，排队等待下一轮）或 steer（当前轮可用时注入，失败时保留）。'),
+  followUpMode: Schema.union([Schema.const('queue'), Schema.const('steer')]).default('queue').volatile().description('后续消息处理偏好：queue（默认，排队等待下一轮）或 steer（当前步骤首个可见输出前注入，之后留到下一步，失败时保留）。'),
   idleTimeoutSec: Schema.number().min(30).max(3600).step(1).default(600).volatile().description('空闲超时时间（秒，30–3600，默认 600）。'),
   toolUsageWaitMs: Schema.number().min(300).max(1500).step(1).default(1500).volatile().description('工具步骤等待 Codex 用量回执的最长时间（毫秒，300–1500，默认 1500）。仅在关闭反向 MCP 桥接（mcpBridge=false，使用 dynamicTools）后生效；Codex 的用量通知可能晚于工具调用返回，延长等待不能保证回执提前到达，最坏情况下工具调用会延迟该时长。'),
   mcpBridge: Schema.boolean().default(true).volatile().description('启用反向 Streamable HTTP MCP 桥接整轮托管（仿 dsh-agy-link），避免步间毁线程及 dsh-ops 动态工具变更导致缓存失效。'),
@@ -31,6 +31,23 @@ function windowText(label, value) {
   const date = new Date(Number.isSafeInteger(value.resetsAt) && value.resetsAt > 0 ? value.resetsAt * 1000 : NaN);
   const reset = Number.isFinite(date.valueOf()) ? `；重置：${date.toISOString()}` : '';
   return `${label}${window}：已用 ${value.usedPercent}%${reset}`;
+}
+
+function receiptTimeText(ms) {
+  const date = new Date(ms);
+  return Number.isFinite(date.valueOf()) ? date.toISOString() : null;
+}
+
+async function liveReceiverText() {
+  let state;
+  try { state = (await inspectLiveUsageEndpoint())?.state; } catch { state = 'unreadable'; }
+  const label = '可选实时视图私有接收端';
+  if (state === 'found') return `${label}：已检测到本机端点（仅表示路径存在，不确认回执送达或入账）；请在 Token Monitor 展示 token-monitor-codex-live 视图`;
+  if (state === 'unsupported') return `${label}：当前平台不支持或路径过长`;
+  const view = '请确认已启用并在 Token Monitor 展示 token-monitor-codex-live 视图';
+  if (state === 'missing') return `${label}：未检测到；${view}（不影响本插件统计与已结算数据）`;
+  if (state === 'invalid') return `${label}：本机端点非当前用户私有 socket，不会发送；${view}`;
+  return `${label}：无法检测，不会发送；${view}`;
 }
 
 function authSummary(account, config) {
@@ -66,7 +83,7 @@ async function status(open, signal, refreshModels, bridge) {
     lines.push(transport === 'websocket'
       ? '传输协议：WebSocket 直连，绕过 billion-context 与 Fast HTTP 补写，失败不回退 SSE；仍保留原生 Fast / priority serviceTier 与反向 MCP 工具桥接'
       : `传输协议：${transport === 'auto' ? '自动' : 'SSE'}（配置偏好，非已运行连接的实际结果）`);
-    lines.push(`后续消息处理：${followUpMode === 'steer' ? '引导插话（当前轮可用时注入，失败时保留）' : '排队'}（配置偏好，非运行中消息的实际投递结果）`);
+    lines.push(`后续消息处理：${followUpMode === 'steer' ? '引导插话（当前步骤首个可见输出前注入，之后留到下一步，失败时保留）' : '排队'}（配置偏好，非运行中消息的实际投递结果）`);
     const bridgePrefs = open.bridgePreferences?.();
     if (bridge && bridgePrefs) {
       const st = bridge.status(bridgePrefs.billionContextOrigin);
@@ -112,6 +129,9 @@ function createStepTracker(ctx) {
   // The last admitted step's notice-only input, keyed weakly by Agent. Each
   // step overwrites or clears it, so a lease can only use its own step's record.
   const noticeSteps = new WeakMap();
+  // Stable ids of the real user messages admitted by this step's pre-step result, keyed by
+  // Agent. Only ids are kept (never message bodies); a lease uses it only for its own signal.
+  const admissionSteps = new WeakMap();
 
   const noticeStep = (messages, signal, modelSelection) => {
     // Only runtime-context and time-context snapshots are not input. Settled notices
@@ -168,13 +188,35 @@ function createStepTracker(ctx) {
   const disposePreStepListener = typeof ctx.on === 'function'
     ? ctx.on('agent/pre-step', async ({ agent, signal, modelSelection, turn }, next) => {
         const tracked = agent && (typeof agent === 'object' || typeof agent === 'function');
+        const previousAdmission = tracked ? admissionSteps.get(agent) : undefined;
         // Clear before awaiting so a step still in flight never reuses an older notice.
-        if (tracked) noticeSteps.delete(agent);
+        if (tracked) {
+          noticeSteps.delete(agent);
+          admissionSteps.delete(agent);
+        }
         const result = typeof next === 'function' ? await next() : undefined;
         // Only the host's actual admitted input counts; denials and empty results stay cleared.
         if (tracked && result?.kind === 'enter' && Array.isArray(result.messages)) {
           const record = noticeStep(result.messages, signal, modelSelection);
           if (record) noticeSteps.set(agent, record);
+          if (modelSelection?.provider === PROVIDER && !signal?.aborted) {
+            const ids = result.messages
+              .filter(message => message?.role === 'user' && message.source?.kind === 'user'
+                && typeof message.id === 'string' && message.id)
+              .map(message => message.id);
+            if (ids.length > 0) {
+              admissionSteps.set(agent, { signal, turn, ids });
+            } else if (turn !== undefined && previousAdmission
+              && previousAdmission.turn === turn && previousAdmission.signal === signal) {
+              // A tool-continuation step often admits only reminders or an empty batch. Carry the
+              // same turn/signal batch ids so a forced fresh replay can still protect them; the
+              // adapter extends only when the last id matches the current unfinished round.
+              admissionSteps.set(agent, previousAdmission);
+            } else {
+              // Keep an empty current-step record so a later confirmed follow-up can join it.
+              admissionSteps.set(agent, { signal, turn, ids: [] });
+            }
+          }
         }
         if (tracked && result?.kind === 'enter' && modelSelection?.provider === PROVIDER && !signal?.aborted) {
           const previous = meters.get(agent);
@@ -184,7 +226,7 @@ function createStepTracker(ctx) {
             previous.signal = signal;
           } else {
             // A new turn starts a fresh measurement.
-            meters.set(agent, { turn, signal, startedAt: performance.now(), total: 0, output: 0, cacheRead: 0, latestAt: null, lastPrompt: null });
+            meters.set(agent, { turn, signal, startedAt: performance.now(), total: 0, output: 0, cacheRead: 0, latestAt: null, receiptAt: null, lastPrompt: null });
           }
         }
         return result;
@@ -215,10 +257,21 @@ function createStepTracker(ctx) {
     }
     const notice = agent ? noticeSteps.get(agent) : undefined;
     const currentNotice = notice && stepSignal && notice.signal === stepSignal ? notice : undefined;
+    const admission = agent ? admissionSteps.get(agent) : undefined;
+    const currentAdmission = admission && stepSignal && admission.signal === stepSignal && !options?.purpose ? admission : undefined;
+    const admissionLease = currentAdmission ? {} : undefined;
+    if (currentAdmission) currentAdmission.lease = admissionLease;
+    const admitFollowUp = id => {
+      if (!agent || !admissionLease || typeof id !== 'string' || !id || !stepSignal || stepSignal.aborted) return;
+      const current = admissionSteps.get(agent);
+      if (current !== currentAdmission || current.lease !== admissionLease
+        || current.signal !== stepSignal) return;
+      if (!current.ids.includes(id)) current.ids.push(id);
+    };
     let followUps;
     if (agent && !options?.purpose) {
       try {
-        followUps = watchFollowUps(ctx, { agent, signal, mode: followUpMode });
+        followUps = watchFollowUps(ctx, { agent, signal, mode: followUpMode, onAdmitted: admitFollowUp });
       } catch { /* follow-up watching is best-effort; the native route still streams */ }
     }
     const meter = agent && !options?.purpose ? meters.get(agent) : undefined;
@@ -229,10 +282,15 @@ function createStepTracker(ctx) {
     return {
       agent,
       signal,
+      ...(currentAdmission ? { admittedUserIds: currentAdmission.ids } : {}),
       ...(validCaptured?.toolSet ? { toolSet: validCaptured.toolSet } : {}),
       ...(validCaptured?.toolStep ? { toolStep: validCaptured.toolStep } : {}),
       ...(runInInitiator ? { runInInitiator } : {}),
-      ...(followUps ? { bindSteer: (...args) => followUps.bind(...args) } : {}),
+      ...(followUps ? {
+        bindSteer: (...args) => followUps.bind(...args),
+        // Seal only this DSH step's live steer before its first visible block.
+        sealSteer: () => followUps.seal(),
+      } : {}),
       ...(activeMeter ? {
         recordUsage(usage, lastPrompt) {
           if (meters.get(agent) !== activeMeter || activeMeter.signal !== meterSignal) return;
@@ -252,14 +310,16 @@ function createStepTracker(ctx) {
             ? before.cacheRead + stepRead
             : null;
           const latestAt = performance.now();
+          const receiptAt = Date.now();
           activeMeter.latestAt = latestAt;
+          activeMeter.receiptAt = receiptAt;
           const elapsedMs = latestAt - activeMeter.startedAt;
           const header = agent.session?.header;
           if (leaseActive && !options?.purpose && header && header.origin !== 'subagent' && header.origin !== 'side'
             && !(header.delegationDepth > 0) && Number.isFinite(elapsedMs) && elapsedMs > 0
             && activeMeter.total > 0 && Number.isSafeInteger(activeMeter.total) && activeMeter.output >= 0 && activeMeter.output <= activeMeter.total && Number.isSafeInteger(activeMeter.output)) {
             publishLiveUsage({
-              at: Date.now(),
+              at: receiptAt,
               elapsedMs,
               outputTokens: activeMeter.output,
               totalTokens: activeMeter.total,
@@ -319,7 +379,9 @@ function createStepTracker(ctx) {
       ? ` · 输入缓存读取 ${meter.cacheRead} token（命中 ${(meter.cacheRead / input * 100).toFixed(1)}%）`
       : '';
     const single = Number.isSafeInteger(meter.lastPrompt) ? ` · 最近单次请求输入（含缓存）${meter.lastPrompt} token` : '';
-    return `最近原生轮次实测：合计 ${meter.total} token · 输出 ${meter.output} token · 均速 ${(meter.output / elapsed).toFixed(1)} tok/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率）${cache}${single}`;
+    const receipt = receiptTimeText(meter.receiptAt);
+    const at = receipt ? ` · 最近真实回执：${receipt}` : '';
+    return `最近原生轮次实测：合计 ${meter.total} token · 输出 ${meter.output} token · 均速 ${(meter.output / elapsed).toFixed(1)} tok/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率）${at}${cache}${single}`;
   }
 
   return {
@@ -367,7 +429,13 @@ function sessionProjectionText(agent, ctx) {
 export function apply(ctx, config = {}) {
   ctx.effect(() => {
     const lifetime = new AbortController();
-    const open = createOpen(ctx.subprocess, config, lifetime.signal);
+    const fiber = ctx.fiber;
+    const fiberSignal = fiber?.signal;
+    // Unload aborts the fiber before disposers run; compose that with manual rollback.
+    const signal = fiberSignal && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([lifetime.signal, fiberSignal])
+      : lifetime.signal;
+    const open = createOpen(ctx.subprocess, config, signal);
     const stepTracker = createStepTracker(ctx);
     const mapHostPath = path => ctx.get?.('fs')?.processPathFromHostPath?.(path);
     const bridge = createBridge({
@@ -383,10 +451,30 @@ export function apply(ctx, config = {}) {
       bridge,
       enterStep: stepTracker.enterStep,
       mapHostPath,
+      onModelsUpdated: () => ctx.emit?.('llm/models-updated', PROVIDER),
     });
     const disposeAdapter = ctx.llm.registerAdapter([PROVIDER], adapter);
     const disposeToolsChange = typeof ctx.on === 'function'
       ? ctx.on('tools/change', () => bridge.notifyAllToolsChanged?.())
+      : null;
+    const disposeSession = sessionId => {
+      // During unload, leave parked sessions for adapter.dispose(), which is awaited by the effect.
+      if (fiberSignal?.aborted) return;
+      const closing = () => adapter.disposeSession(sessionId).catch(() => {});
+      if (typeof fiber?.task === 'function') {
+        try {
+          void fiber.task(closing).catch(() => {});
+          return;
+        } catch { /* Inactive fiber: fall back to the ordinary listener path. */ }
+      }
+      if (!fiberSignal?.aborted) void closing();
+    };
+    const disposeSessionListener = typeof ctx.on === 'function'
+      ? ctx.on('session/disposed', session => {
+          const sessionId = session?.id;
+          if (typeof sessionId !== 'string' || !sessionId) return;
+          disposeSession(sessionId);
+        })
       : null;
     const refreshModels = async (client, account) => {
       try { await adapter.refreshCatalog?.(client, account); } catch { /* 刷新失败不影响状态命令 */ }
@@ -403,6 +491,8 @@ export function apply(ctx, config = {}) {
           if (meter) result.text += `\n${meter}`;
           const projection = sessionProjectionText(agent, ctx);
           if (projection) result.text += `\n${projection}`;
+          const receiver = await liveReceiverText();
+          if (receiver) result.text += `\n${receiver}`;
         }
         return result;
       },
@@ -410,6 +500,7 @@ export function apply(ctx, config = {}) {
     const rollback = error => {
       try { lifetime.abort(); } catch { /* ignore */ }
       try { disposeToolsChange?.(); } catch { /* ignore */ }
+      try { disposeSessionListener?.(); } catch { /* ignore */ }
       try { stepTracker.dispose(); } catch { /* ignore */ }
       void bridge.close().catch(() => {});
       // Rollback must not mask the registration error: contain a synchronous throw.
@@ -440,6 +531,7 @@ export function apply(ctx, config = {}) {
       try { lifetime.abort(); } catch { /* ignore */ }
       try { disposingCommand = commandFiber?.dispose?.(); } catch { /* ignore */ }
       try { disposeToolsChange?.(); } catch { /* ignore */ }
+      try { disposeSessionListener?.(); } catch { /* ignore */ }
       try { stepTracker.dispose(); } catch { /* ignore */ }
       try { disposeCommand?.(); } catch { /* ignore */ }
       try { disposeAdapter(); } catch { /* ignore */ }

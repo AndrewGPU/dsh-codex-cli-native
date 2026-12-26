@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createAdapter, PROVIDER, readAccount, readCodexModelsCache } from '../src/adapter.js';
+import { imageResizeNotice } from '../src/image-coord.js';
 import { createOpen } from '../src/launch.js';
 
 class FakeLlmAdapter {}
@@ -206,11 +207,12 @@ test('listModels paginates, preserves image modality, strips reasoning/fastTier/
   assert.equal(openCalls, 1);
   assert.deepEqual(a, b);
   assert.deepEqual(a, [
-    { provider: PROVIDER, id: 'gpt-5-codex', name: 'GPT-5 Codex', inputModalities: ['text', 'image'] },
-    { provider: PROVIDER, id: 'gpt-5-mini', name: 'gpt-5-mini', inputModalities: ['text'] },
+    { provider: PROVIDER, id: 'gpt-5-codex', name: 'GPT-5 Codex', inputModalities: ['text', 'image'], badge: { tone: 'neutral', text: { zh: '窗口 256k', en: 'Window 256k' } } },
+    { provider: PROVIDER, id: 'gpt-5-mini', name: 'gpt-5-mini', inputModalities: ['text'], badge: { tone: 'neutral', text: { zh: '窗口 128k', en: 'Window 128k' } } },
   ]);
   assert.equal('reasoning' in a[0], false);
   assert.equal('context' in a[0], false);
+  assert.equal('badge' in (await adapter.resolveModel(PROVIDER, 'gpt-5-codex')), false);
 
   const cached = await adapter.listModels();
   assert.equal(openCalls, 1);
@@ -244,7 +246,7 @@ test('listModels paginates, preserves image modality, strips reasoning/fastTier/
     },
   });
   assert.deepEqual(await sub2apiAdapter.listModels(), [
-    { provider: PROVIDER, id: 'gpt-5.4-custom', name: 'gpt-5.4-custom', inputModalities: ['text', 'image'] },
+    { provider: PROVIDER, id: 'gpt-5.4-custom', name: 'gpt-5.4-custom', inputModalities: ['text', 'image'], badge: { tone: 'neutral', text: { zh: '窗口 400k', en: 'Window 400k' } } },
   ]);
   const resolvedCustom = await sub2apiAdapter.resolveModel(PROVIDER, 'gpt-5.4-custom');
   assert.deepEqual(resolvedCustom.context, { contextWindow: 400000 });
@@ -1101,6 +1103,29 @@ test('falls back to fresh thread on stateless calls, mismatches, or closed parke
   for (let i = 1; i < 9; i++) assert.equal(mocks[baseIdx + i].closeCalls, 1);
 });
 
+test('disposeSession leaves an active turn alone and closes only its own parked thread', async () => {
+  const mocks = [];
+  const adapter = createAdapter(FakeLlmAdapter, { async open() {
+    const mock = answeringMockClient({ uniqueTurnIds: true });
+    mocks.push(mock);
+    return mock.client;
+  } });
+  const active = adapter.stream(baseOptions({ sessionId: 'sess_active' }));
+  await active.next();
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_parked' })));
+  await adapter.disposeSession('sess_active');
+  let last;
+  for await (const chunk of active) last = chunk;
+  assert.deepEqual({ kind: last.reason.kind, closed: mocks.map(m => m.closeCalls) }, { kind: 'stop', closed: [0, 0] });
+  await adapter.disposeSession('sess_active');
+  await adapter.disposeSession('sess_active');
+  assert.deepEqual(mocks.map(m => m.closeCalls), [1, 0]);
+  const messages = [...baseOptions().messages, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }, { role: 'user', content: [{ type: 'text', text: 'next' }] }];
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_parked', messages })));
+  assert.equal(mocks.length, 2);
+  await adapter.dispose();
+});
+
 test('security fail-closed: unregistered tool, wrong threadId/turnId, and native actions fail closed even with dynamicTools active', async () => {
   // A hostile server name proves the MCP diagnostic is bounded and escaped, not reflected raw.
   const hostileServer = `bad\nname\u0000${'x'.repeat(60)}`;
@@ -1584,6 +1609,255 @@ test('confirmed user steer during an empty completion fails EMPTY_RESPONSE', asy
   assert.deepEqual(steers[0].params, { threadId: 'thr_1', expectedTurnId: 'turn_1', input: [{ type: 'text', text: 'steer now', text_elements: [] }] });
   assert.equal(await steer({ role: 'user', content: [{ type: 'text', text: 'after close' }] }), false);
   assert.equal(mock.requests.filter(r => r.method === 'turn/steer').length, 1);
+});
+
+function steerStart(emit) {
+  return mock => {
+    queueMicrotask(() => emit(mock));
+    return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+  };
+}
+
+function answerDelta(text = 'Hello.') {
+  return { method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: text } };
+}
+
+function answerCompleted(text = 'Hello.', items) {
+  const turn = {
+    id: 'turn_1',
+    status: 'completed',
+    items: items ?? [{ id: 'm1', type: 'agentMessage', text, phase: 'final_answer' }],
+  };
+  return { method: 'turn/completed', params: { threadId: 'thr_1', turn } };
+}
+
+function answerTurn(text = 'Hello.', before = []) {
+  return steerStart(mock => {
+    for (const event of before) mock.emit(event);
+    mock.emit(answerDelta(text));
+    mock.emit(answerCompleted(text));
+  });
+}
+
+function steerHarness({ message, start = answerTurn(), steer, attachments, current = () => true, afterBind } = {}) {
+  const fx = { pending: undefined, seals: 0, usages: [] };
+  fx.sealed = new Promise(resolve => { fx.reachedSeal = resolve; });
+  fx.closing = new Promise(resolve => { fx.closeStarted = resolve; });
+  fx.mock = mockClient({
+    async onRequest(method, params) {
+      if (method === 'turn/steer') return await (steer ? steer(fx, params) : { turnId: 'turn_1' });
+      if (method === 'turn/start') return await start(fx.mock, fx, params);
+    },
+  });
+  const open = async () => fx.mock.client;
+  open.preferences = () => ({ followUpMode: 'steer' });
+  fx.adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    ...(attachments ? { getAttachments: attachments } : {}),
+    enterStep: () => ({
+      bindSteer(fn) {
+        fx.pending = fn(message ?? { role: 'user', content: [{ type: 'text', text: 'steer now' }] }, value => current(value));
+        afterBind?.(fx);
+      },
+      sealSteer() { fx.seals++; fx.reachedSeal(); return fx.pending; },
+      recordUsage(usage) { fx.usages.push(usage); },
+      async close() { fx.closeStarted(); await fx.pending; },
+    }),
+  });
+  return fx;
+}
+
+test('steer: first reasoning/text block seals; a steer still serializing is cancelled and never sends an RPC', { timeout: 1000 }, async () => {
+  const image = Promise.withResolvers();
+  const fx = steerHarness({
+    message: { role: 'user', content: [
+      { type: 'text', text: 'look' },
+      { type: 'image', attachment: { attachmentId: 'img', mediaType: 'image/png' } },
+    ] },
+    attachments: () => ({ async readImageRequest() { return await image.promise; } }),
+    start: answerTurn('Answer.', [{
+      method: 'item/completed',
+      params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'r1', type: 'reasoning', summary: ['Thinking'] } },
+    }]),
+  });
+  const iterator = fx.adapter.stream(baseOptions({ sessionId: 'sess_seal' }))[Symbol.asyncIterator]();
+  const first = iterator.next();
+  await fx.sealed;
+  assert.equal(fx.seals, 1);
+  assert.deepEqual((await first).value, { type: 'block-start', index: 0, blockType: 'reasoning' });
+  image.resolve({ mediaType: 'image/png', data: new Uint8Array([1]) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fx.mock.requests.some(r => r.method === 'turn/steer'), false, 'sealed steer never reaches RPC');
+  const rest = await collect(iterator);
+  assert.deepEqual(rest.map(chunk => chunk.type), ['reasoning-delta', 'block-start', 'text-delta', 'block-end', 'block-end', 'finish']);
+  assert.deepEqual(rest.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  assert.equal(fx.seals, 1);
+  await fx.adapter.dispose();
+});
+
+test('steer: a first tool block seals after its in-flight receipt', async () => {
+  const receipt = Promise.withResolvers();
+  const fx = steerHarness({
+    start: steerStart(mock => mock.emitToolCall({
+      id: 'req_1',
+      params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_1', tool: 'read_file', arguments: { path: 'a.txt' } },
+    })),
+    steer: () => receipt.promise,
+  });
+  const iterator = fx.adapter.stream(baseOptions({ sessionId: 'sess_seal_tool', tools: [toolSchema('read_file')] }))[Symbol.asyncIterator]();
+  const first = iterator.next();
+  let firstSettled = false;
+  first.then(() => { firstSettled = true; });
+  await fx.sealed;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(firstSettled, false, 'tool block is held for the in-flight receipt');
+  receipt.resolve({ turnId: 'turn_1' });
+  assert.deepEqual((await first).value, { type: 'block-start', index: 0, blockType: 'tool-call' });
+  const rest = await collect(iterator);
+  assert.deepEqual(rest.map(chunk => chunk.type), ['tool-call-delta', 'block-end', 'finish']);
+  assert.deepEqual(rest.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
+  assert.equal(fx.seals, 1);
+  assert.equal(fx.mock.requests.filter(r => r.method === 'turn/steer').length, 1);
+  assert.equal(fx.mock.requests.find(r => r.method === 'turn/steer').params.input[0].text, 'steer now');
+  await fx.adapter.dispose();
+});
+
+test('steer: input no longer current after preparation is not sent', { timeout: 1000 }, async () => {
+  let current = true;
+  const fx = steerHarness({
+    message: { role: 'user', content: [{ type: 'text', text: 'old' }] },
+    current: () => current,
+    afterBind: () => { current = false; }, // host edited or withdrew it while preparation awaited
+  });
+  const chunks = await collect(fx.adapter.stream(baseOptions({ sessionId: 'sess_guard' })));
+  assert.equal(fx.mock.requests.some(r => r.method === 'turn/steer'), false, 'stale input never reaches the RPC');
+  assert.equal(fx.seals, 1);
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  await fx.adapter.dispose();
+});
+
+test('steer: usage is recorded before a late receipt while visible output waits', { timeout: 1000 }, async () => {
+  const receipt = Promise.withResolvers();
+  const fx = steerHarness({
+    start: steerStart(mock => {
+      mock.emit(answerDelta());
+      mock.emit({
+        method: 'thread/tokenUsage/updated',
+        params: {
+          threadId: 'thr_1',
+          turnId: 'turn_1',
+          tokenUsage: { total: { inputTokens: 10, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 5, reasoningOutputTokens: 0, totalTokens: 15 } },
+        },
+      });
+    }),
+    steer: () => receipt.promise,
+  });
+  const iterator = fx.adapter.stream(baseOptions({ sessionId: 'sess_usage' }))[Symbol.asyncIterator]();
+  const first = await iterator.next();
+  assert.equal(first.value.type, 'usage', 'usage reaches the consumer while the receipt is pending');
+  assert.equal(fx.usages.length, 1);
+  let visible = false;
+  const held = iterator.next().then(result => { visible = true; return result; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(visible, false, 'the first visible block still waits for the receipt');
+  receipt.resolve({ turnId: 'turn_1' });
+  assert.deepEqual((await held).value, { type: 'block-start', index: 0, blockType: 'text' });
+  fx.mock.emit(answerCompleted());
+  const rest = await collect(iterator);
+  assert.deepEqual(rest.map(chunk => chunk.type), ['text-delta', 'block-end', 'finish']);
+  assert.equal(fx.usages.length, 1, 'usage is neither lost nor recorded twice');
+  await fx.adapter.dispose();
+});
+
+test('steer: returning after the first held block with no further frames does not hang', { timeout: 1000 }, async () => {
+  const receipt = Promise.withResolvers();
+  const fx = steerHarness({
+    start: steerStart(mock => mock.emit(answerDelta())),
+    steer: () => receipt.promise,
+  });
+  const iterator = fx.adapter.stream(baseOptions({ sessionId: 'sess_return' }))[Symbol.asyncIterator]();
+  const first = iterator.next();
+  await new Promise(resolve => setImmediate(resolve));
+  receipt.resolve({ turnId: 'turn_1' });
+  assert.deepEqual((await first).value, { type: 'block-start', index: 0, blockType: 'text' });
+  assert.deepEqual(await iterator.return(), { value: undefined, done: true });
+  assert.equal(fx.mock.closeCalls, 1);
+  await fx.adapter.dispose();
+});
+
+test('steer: cancellation does not wait for an unanswered receipt or lease close', { timeout: 1000 }, async () => {
+  const ac = new AbortController();
+  const fx = steerHarness({
+    start: steerStart(mock => mock.emit(answerDelta())),
+    steer: () => new Promise(() => {}),
+  });
+  const iterator = fx.adapter.stream(baseOptions({ sessionId: 'sess_cancel', signal: ac.signal }))[Symbol.asyncIterator]();
+  const first = iterator.next();
+  await new Promise(resolve => setImmediate(resolve));
+  ac.abort();
+  await assert.rejects(first, { code: 'CODEX_TURN_INTERRUPTED' });
+  assert.equal(fx.mock.closeCalls, 1);
+  await fx.adapter.dispose();
+});
+
+test('steer: uncertain receipts and failures do not retry; unsent and explicit rejection keep the normal path', { timeout: 1000 }, async () => {
+  for (const [label, steer, expectedCode] of [
+    ['empty receipt', () => ({}), 'CODEX_STEER_UNCONFIRMED'],
+    ['mismatched receipt', () => ({ turnId: 'turn_other' }), 'CODEX_STEER_UNCONFIRMED'],
+    ['after-write transport failure', () => Promise.reject(Object.assign(new Error('Codex transport closed'), { code: 'STREAM_CLOSED' })), 'CODEX_STEER_UNCONFIRMED'],
+    ['unsent', () => Promise.reject(Object.assign(new Error('Codex transport is closed'), { code: 'STREAM_CLOSED', unsent: true }))],
+    ['explicit rejection', () => Promise.reject(Object.assign(new Error('Codex RPC failed'), { code: 'CODEX_REQUEST_REJECTED', rpcCode: -32600 }))],
+  ]) {
+    const fx = steerHarness({ steer });
+    const run = collect(fx.adapter.stream(baseOptions({ sessionId: 'sess_outcome' })));
+    if (expectedCode) {
+      await assert.rejects(run, error => {
+        assert.equal(error.code, expectedCode, label);
+        assert.match(error.message, /did not confirm delivery.*attachments remain pending.*pending input and tool results.*without retrying the steer/s, label);
+        return true;
+      });
+      assert.equal(fx.mock.closeCalls, 1, label);
+    } else {
+      const chunks = await run;
+      assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } }, label);
+    }
+    assert.equal(fx.mock.requests.filter(r => r.method === 'turn/steer').length, 1, label);
+    await fx.adapter.dispose();
+  }
+});
+
+test('steer: an unconfirmed receipt still fails explicitly when empty completion starts finalizing', { timeout: 1000 }, async () => {
+  const steerSent = Promise.withResolvers(), receipt = Promise.withResolvers();
+  const fx = steerHarness({
+    steer: () => { steerSent.resolve(); return receipt.promise; },
+    start: steerStart(() => {}),
+  });
+  const run = collect(fx.adapter.stream(baseOptions({ sessionId: 'sess_finalizing' })));
+  await steerSent.promise;
+  fx.mock.emit(answerCompleted('', []));
+  await fx.closing;
+  assert.equal(fx.mock.closeCalls, 0, 'the lease is closing while the steer receipt is still pending');
+  receipt.resolve({ turnId: 'turn_other' });
+  await assert.rejects(run, { code: 'CODEX_STEER_UNCONFIRMED' });
+  assert.equal(fx.mock.closeCalls, 1);
+  await fx.adapter.dispose();
+});
+
+test('steer: an uncertain result after the message is no longer current keeps normal completion', { timeout: 1000 }, async () => {
+  const steerSent = Promise.withResolvers(), receipt = Promise.withResolvers();
+  let current = true;
+  const fx = steerHarness({
+    current: () => current,
+    steer: () => { steerSent.resolve(); return receipt.promise; },
+  });
+  const run = collect(fx.adapter.stream(baseOptions({ sessionId: 'sess_replaced' })));
+  await steerSent.promise;
+  current = false; // the host edited or withdrew the message while the steer RPC was in flight
+  receipt.resolve({ turnId: 'turn_other' });
+  const chunks = await run;
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  assert.equal(fx.mock.requests.filter(r => r.method === 'turn/steer').length, 1);
+  await fx.adapter.dispose();
 });
 
 test('stream rejects empty or commentary-only completion', async () => {
@@ -2557,6 +2831,68 @@ test('toCodexImageInput falls back to imageHostPath on non-abort readImageReques
   assert.deepEqual(seenImageTargets[0], { maxBytes: 120_000, maxImageBytes: 120_000, imageTargetBytes: 120_000 });
 });
 
+test('imageResizeNotice ignores invalid dimensions and non-differing coordinate spaces', () => {
+  const ref = imageRef({ name: 'private "/host/photo.png"', coordinateSpace: { width: 1440, height: 900 } });
+  for (const dimensions of [[0, 1006], [1610, 0], [1.5, 1006], [Number.MAX_SAFE_INTEGER + 1, 1006], ['1610', 1006]]) {
+    assert.equal(imageResizeNotice(ref, ...dimensions), '');
+  }
+  assert.equal(imageResizeNotice({ ...ref, coordinateSpace: undefined }, 1610, 1006), '');
+  assert.equal(imageResizeNotice({ ...ref, coordinateSpace: { width: 1610, height: 1006 } }, 1610, 1006), '');
+  for (const space of [{ width: 0, height: 900 }, { width: 1440, height: -1 }, { width: 1.5, height: 900 }, { width: '1440', height: 900 }]) {
+    assert.equal(imageResizeNotice({ ...ref, coordinateSpace: space }, 1610, 1006), '');
+  }
+});
+
+test('inline resize notices bind per image occurrence when the active SDK emits them', async () => {
+  const sharedId = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const left = imageRef({ attachmentId: sharedId, name: 'private-left.png', width: 4096, height: 3072, coordinateSpace: { width: 1440, height: 900 } });
+  const middle = imageRef({ attachmentId: 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', name: 'private-middle.png', width: 4096, height: 3072 });
+  const right = imageRef({ attachmentId: sharedId, name: 'private-right.png', width: 4096, height: 3072, coordinateSpace: { width: 2000, height: 1200 } });
+  const blocks = [left, middle, right].map(ref => imageBlock(ref));
+  const preview = { width: 1610, height: 1006 };
+  const notice = (space, width, height) => `<image_resize_notice>Coordinate space ${space.width}x${space.height}. Convert preview pixels once using x = imageX * ${space.width} / ${width}, y = imageY * ${space.height} / ${height}.</image_resize_notice>`;
+  const { requestImageHandleText } = await import('@deepseek-ai/dsh-llm');
+  const sdkNotice = typeof requestImageHandleText === 'function' ? requestImageHandleText(left, preview) : '';
+  const expectsNotice = sdkNotice.includes('<image_resize_notice>');
+  const leftNotice = notice(left.coordinateSpace, preview.width, preview.height);
+  const rightNotice = notice(right.coordinateSpace, preview.width, preview.height);
+  if (expectsNotice) assert.ok(sdkNotice.endsWith(leftNotice));
+  const reads = [];
+  const mock = answeringMockClient();
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open: async () => mock.client,
+    getAttachments: () => ({
+      async readImageRequest(ref) {
+        reads.push(ref);
+        return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]), ...preview };
+      },
+    }),
+  });
+
+  const pricing = adapter.imageRequestPricing(PROVIDER, 'gpt-5-codex').priceImages(blocks);
+  for (const item of pricing) assert.match(item.text, /request preview 2048x1536px/);
+  assert.equal(pricing[0].text.includes(notice(left.coordinateSpace, 2048, 1536)), expectsNotice);
+  assert.equal(pricing[1].text.includes('image_resize_notice'), false);
+  assert.equal(pricing[2].text.includes(notice(right.coordinateSpace, 2048, 1536)), expectsNotice);
+
+  await collect(adapter.stream(baseOptions({
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'inspect' }, ...blocks] }],
+  })));
+  assert.equal(reads.length, 3);
+  assert.deepEqual(reads.map(ref => ref.coordinateSpace), [left.coordinateSpace, undefined, right.coordinateSpace]);
+  const input = mock.requests.find(r => r.method === 'turn/start').params.input;
+  assert.equal(input[0].text, 'inspect\n[Image #1: private-left.png]\n[Image #2: private-middle.png]\n[Image #3: private-right.png]');
+  const image = { type: 'image', url: 'data:image/png;base64,AQID' };
+  assert.deepEqual(input.slice(1), expectsNotice ? [
+    { type: 'text', text: leftNotice, text_elements: [] },
+    image,
+    image,
+    { type: 'text', text: rightNotice, text_elements: [] },
+    image,
+  ] : [image, image, image]);
+  await adapter.dispose();
+});
+
 test('canResume rejects mid-loop system, tool schema, or prefix history edits and parkSession eviction race with dispose() leaks nothing', async () => {
   // 1. Fingerprint rejects system prompt change, tool schema change (same name), and prefix history edit
   const mocks = [];
@@ -2746,7 +3082,7 @@ test('hidden models stay resolvable, custom provider allows unlisted models with
   // Even when model/list fails on refresh or model is unlisted, sub2api resolves and streams cleanly.
   const unlisted = await subAdapter.resolveModel(PROVIDER, 'gpt-5.3-codex');
   assert.equal(unlisted.id, 'gpt-5.3-codex');
-  assert.deepEqual(unlisted.context, { contextWindow: 272000 });
+  assert.equal('context' in unlisted, false, 'config window only applies to the configured model');
   assert.ok(unlisted.reasoning.efforts.some(e => e.id === 'max'));
   // Healthy cached list was NOT wiped by the degraded refresh.
   assert.deepEqual((await subAdapter.listModels()).map(m => m.id), ['gpt-6.2-sol', 'gpt-5.4']);
@@ -3386,6 +3722,7 @@ test('readCodexModelsCache parses the CLI catalog cache', async () => {
       inputModalities: ['text', 'image'],
       fastTier: 'priority',
       context: { contextWindow: 400000 },
+      badge: { tone: 'neutral', text: { zh: '窗口 400k', en: 'Window 400k' } },
       reasoning: {
         efforts: [
           { id: 'low', name: 'low', description: 'Fast' },
@@ -3446,6 +3783,123 @@ test('builtin provider keeps the live catalog without the CLI cache', async () =
     const adapter = createAdapter(FakeLlmAdapter, { open });
     const ids = (await adapter.listModels()).map(m => m.id);
     assert.deepEqual(ids, ['gpt-5-codex']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('cache badges are display-only and same-model; raw context and live/receipt values stay unchanged', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-window-'));
+  try {
+    const row = (slug, context_window, max_context_window, effective_context_window_percent) =>
+      ({ slug, display_name: slug, input_modalities: ['text'], visibility: 'list', context_window, max_context_window, effective_context_window_percent });
+    const rows = [
+      ['gpt-6.3-astra', 272000, 872000, 95], ['gpt-6.2-sol', 500000, 872000, 95],
+      ['clamped', 1000000, 872000, 95], ['only-max', undefined, 872000, 95],
+      ['bad-ratio', 128000, 500000, 0], ['no-ratio', 256000, 500000],
+      ['override-me', 272000, 872000, 95], ['live-cfg', 272000, 300000, 95], ['unknown-window'],
+    ];
+    await writeFile(join(dir, 'models_cache.json'), JSON.stringify({ models: rows.map(args => row(...args)) }));
+    const cached = await readCodexModelsCache(dir);
+    assert.deepEqual(Object.fromEntries([...cached].map(([id, m]) => [id, [m.context?.contextWindow, m.badge?.text?.zh]])), {
+      'gpt-6.3-astra': [272000, '可用 258.4k'], 'gpt-6.2-sol': [500000, '可用 475k'],
+      clamped: [1000000, '可用 828.4k'], 'only-max': [872000, '可用 828.4k'],
+      'bad-ratio': [128000, '窗口 128k'], 'no-ratio': [256000, '窗口 256k'],
+      'override-me': [272000, '可用 258.4k'], 'live-cfg': [272000, '可用 258.4k'], 'unknown-window': [undefined, undefined],
+    });
+
+    let config, catalog;
+    const open = async () => mockClient({
+      config,
+      onRequest(method) {
+        if (method !== 'model/list') return;
+        if (catalog) return { data: catalog, nextCursor: null };
+        throw Object.assign(new Error('rejected'), { code: 'CODEX_REQUEST_REJECTED' });
+      },
+    }).client;
+    open.codexHome = () => dir;
+    const make = () => createAdapter(FakeLlmAdapter, { open });
+
+    // Builtin cache is trusted for display; context keeps baseline live/config/cache priority.
+    config = { modelProvider: 'openai', model: 'live-cfg', modelContextWindow: 900000 };
+    catalog = [
+      { model: 'live-plain', inputModalities: ['text'], contextWindow: 500000, effective_context_window_percent: 50 },
+      { model: 'live-cfg', displayName: 'Live Config', inputModalities: ['text'] },
+      { model: 'gpt-6.3-astra', displayName: 'Astra', inputModalities: ['text'] },
+      { model: 'gpt-6.2-sol', displayName: 'Sol', inputModalities: ['text'] },
+      { model: 'unknown-window', displayName: 'Unknown', inputModalities: ['text'] },
+    ];
+    const official = make();
+    const badges = async adapter => Object.fromEntries((await adapter.listModels())
+      .filter(m => m.badge).map(m => [m.id, m.badge.text.zh]));
+    const contextOf = async (adapter, id) => (await adapter.resolveModel(PROVIDER, id)).context?.contextWindow;
+    assert.deepEqual(await badges(official), {
+      'live-plain': '窗口 500k', 'live-cfg': '可用 285k', 'gpt-6.3-astra': '可用 258.4k', 'gpt-6.2-sol': '可用 475k',
+    });
+    assert.equal('badge' in (await official.listModels()).find(m => m.id === 'unknown-window'), false);
+    assert.deepEqual(await Promise.all(['live-plain', 'live-cfg', 'gpt-6.3-astra', 'gpt-6.2-sol', 'unknown-window']
+      .map(id => contextOf(official, id))), [500000, 900000, 272000, 500000, undefined]);
+    assert.equal('badge' in await official.resolveModel(PROVIDER, 'gpt-6.3-astra'), false);
+    await official.dispose();
+
+    // Returning to trusted openai may use its own disk cache even when a custom provider had the same slug.
+    config = { modelProvider: 'provider-x', model: 'x-model' };
+    catalog = [{ model: 'gpt-6.3-astra', displayName: 'Astra', inputModalities: ['text'], contextWindow: 700000 }];
+    const returned = make();
+    assert.equal(await contextOf(returned, 'gpt-6.3-astra'), 700000);
+    config = { modelProvider: 'openai', model: 'other-model' };
+    catalog = [{ model: 'gpt-6.3-astra', displayName: 'Astra', inputModalities: ['text'] }];
+    returned.invalidateCatalog();
+    assert.deepEqual(await badges(returned), { 'gpt-6.3-astra': '可用 258.4k' });
+    assert.equal(await contextOf(returned, 'gpt-6.3-astra'), 272000);
+    await returned.dispose();
+
+    // Cold-start custom cache cannot lend badges; only current same-model config labels itself.
+    config = { modelProvider: 'sub2api', model: 'override-me', modelContextWindow: 900000 };
+    catalog = null;
+    const custom = make();
+    assert.deepEqual(await badges(custom), { 'override-me': '窗口 900k' });
+    assert.equal('badge' in (await custom.listModels()).find(m => m.id === 'gpt-6.3-astra'), false);
+    assert.equal(await contextOf(custom, 'override-me'), 272000);
+    config = { modelProvider: 'sub2api', model: 'live-cfg', modelContextWindow: 900000 };
+    custom.invalidateCatalog();
+    assert.deepEqual(await badges(custom), { 'live-cfg': '窗口 900k' });
+    assert.deepEqual(await Promise.all(['override-me', 'live-cfg'].map(id => contextOf(custom, id))), [272000, 272000]);
+    await custom.dispose();
+
+    // Same-provider model change strips old context/badge but keeps Fast tier.
+    config = { modelProvider: 'provider-c', model: 'c1' };
+    catalog = [{ model: 'shared-fast', displayName: 'Fast', inputModalities: ['text'], contextWindow: 400000, serviceTiers: [{ id: 'fast', name: 'Fast' }] }];
+    const same = make();
+    await same.listModels();
+    config = { modelProvider: 'provider-c', model: 'c2' };
+    catalog = null;
+    same.invalidateCatalog();
+    await same.listModels();
+    assert.equal((await same.catalog()).models.get('shared-fast').fastTier, 'fast');
+    assert.equal('context' in (await same.catalog()).models.get('shared-fast'), false);
+    await same.dispose();
+
+    // Foreign provider fallback keeps no old context/badge and is not cache-backfilled.
+    config = { modelProvider: 'provider-a', model: 'a-model' };
+    catalog = [{ model: 'shared-model', displayName: 'Shared', inputModalities: ['text'], contextWindow: 400000 }];
+    const foreign = make();
+    assert.deepEqual((await foreign.resolveModel(PROVIDER, 'shared-model')).context, { contextWindow: 400000 });
+    config = { modelProvider: 'provider-b', model: 'b-model', modelContextWindow: 300000 };
+    catalog = null;
+    foreign.invalidateCatalog();
+    const foreignList = await foreign.listModels();
+    assert.equal('badge' in foreignList.find(m => m.id === 'shared-model'), false);
+    assert.equal(foreignList.find(m => m.id === 'b-model').badge.text.zh, '窗口 300k');
+    assert.equal('context' in await foreign.resolveModel(PROVIDER, 'shared-model'), false);
+    assert.deepEqual((await foreign.resolveModel(PROVIDER, 'b-model')).context, { contextWindow: 300000 });
+    assert.equal('context' in await foreign.resolveModel(PROVIDER, 'private-unlisted'), false);
+    config = { modelProvider: 'provider-a', model: 'a-model' };
+    catalog = [{ model: 'shared-model', displayName: 'Shared', inputModalities: ['text'], contextWindow: 400000 }];
+    foreign.invalidateCatalog();
+    assert.deepEqual((await foreign.resolveModel(PROVIDER, 'shared-model')).context, { contextWindow: 400000 });
+    assert.equal((await foreign.listModels()).find(m => m.id === 'shared-model').badge.text.zh, '窗口 400k');
+    await foreign.dispose();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -6923,10 +7377,9 @@ test('standalone reminders do not revive an older image across a normal user bou
   ]);
   assert.deepEqual(reads, []);
   assert.equal(input.length, 1);
-  assert.equal(input[0].text, '<system-reminder>current</system-reminder>');
-  assert.equal(injected.length, 2);
+  assert.equal(input[0].text, 'new request\n\n<system-reminder>current</system-reminder>');
+  assert.equal(injected.length, 1);
   assert.equal(injected[0].content[0].text, 'old request\n[Image #1: old.png]');
-  assert.equal(injected[1].content[0].text, 'new request');
 });
 
 test('a replied-to image remains historical before a later reminder', async () => {
@@ -6940,18 +7393,25 @@ test('a replied-to image remains historical before a later reminder', async () =
   assert.equal(injected[0].content[0].text, '[Image #1: old.png]');
 });
 
-test('text-only and offloaded requests keep the former reminder split', async () => {
-  for (const content of [
-    [{ type: 'text', text: 'plain request' }],
-    [{ type: 'image', offloaded: true, attachment: { attachmentId: 'old', name: 'old.png' } }],
+test('text-only and offloaded current requests stay with their reminders in turn/start', async () => {
+  for (const [content, expected] of [
+    [[{ type: 'text', text: 'plain request' }], 'plain request\n\n<system-reminder>context</system-reminder>'],
+    [[{ type: 'image', offloaded: true, attachment: { attachmentId: 'old', name: 'old.png' } }], null],
   ]) {
     const { reads, input, injected } = await runReminderCase([
       { role: 'user', source: { kind: 'user' }, content },
       { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: '<system-reminder>context</system-reminder>' }] },
     ]);
     assert.deepEqual(reads, []);
-    assert.equal(input[0].text, '<system-reminder>context</system-reminder>');
-    assert.equal(injected.length, 1);
+    assert.equal(input.length, 1);
+    assert.equal(input[0].type, 'text');
+    if (expected) {
+      assert.equal(input[0].text, expected);
+    } else {
+      assert.ok(input[0].text.endsWith('<system-reminder>context</system-reminder>'));
+      assert.ok(input[0].text.length > '<system-reminder>context</system-reminder>'.length, 'the offloaded request text is retained');
+    }
+    assert.deepEqual(injected, []);
   }
 });
 
@@ -6976,6 +7436,71 @@ test('a tool continuation keeps the preceding screenshot with standalone reminde
   assert.equal(user.content[1].type, 'input_image');
   assert.equal(injected.filter(item => item.type === 'message' && item.role === 'user' && item.content[0].text.includes('<system-reminder>')).length, 1);
   assert.equal(input.length, 1);
+});
+
+test('trailing reminders keep unfinished tool rounds and never revive an answered user or image', async () => {
+  const body = '请仔细查看这张图。' + '中'.repeat(100_000);
+  const note = (kind, text = kind) => ({ role: 'user', source: { kind }, content: [{ type: 'text', text: `<system-reminder>${text}</system-reminder>` }] });
+  const { reads, input, injected } = await runReminderCase([
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: body }, { type: 'image', attachment: { attachmentId: 'current', name: 'current.png' } }] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'captured' }, { type: 'image', attachment: { attachmentId: 'toolimg', name: 'tool.png' } }] },
+    note('runtime-context'), note('time-context'),
+  ]);
+  assert.deepEqual([reads, injected.map(item => item.type)], [['current', 'toolimg'], ['message', 'function_call', 'function_call_output', 'message', 'message']]);
+  const [current, call, output, runtime, time] = injected;
+  assert.deepEqual([current.content[0].text, current.content[1].type, call.call_id, output.call_id, output.output[0].text, output.output[1].type, runtime.content[0].text, time.content[0].text], [
+    `${body}\n[Image #1: current.png]`, 'input_image', 'c1', 'c1', 'captured\n[Image #1: tool.png]', 'input_image',
+    '<system-reminder>runtime-context</system-reminder>', '<system-reminder>time-context</system-reminder>',
+  ]);
+  assert.equal(injected.filter(item => JSON.stringify(item).includes('<system-reminder>')).length, 2, 'reminders appear once each, in order');
+  assert.deepEqual(input, [{ type: 'text', text: 'Continue the conversation from the replayed history above.', text_elements: [] }]);
+
+  const answered = await runReminderCase([
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'old request' }, { type: 'image', attachment: { attachmentId: 'old', name: 'old.png' } }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'answered' }] },
+    note('runtime-context', 'mid'),
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'done' }] },
+    note('runtime-context', 'tail'),
+  ]);
+  assert.deepEqual([answered.reads, answered.input[0].text], [[], '<system-reminder>tail</system-reminder>']);
+  const serialized = JSON.stringify(answered.injected);
+  assert.ok(answered.injected.some(item => item.type === 'function_call_output') && !serialized.includes('input_image') && serialized.includes('old request\\n[Image #1: old.png]'));
+});
+
+test('a small model window still delivers fitting current requests and tool rounds intact', async () => {
+  const reminder = '<system-reminder>context</system-reminder>';
+  const user = text => ({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] });
+  const context = text => ({ role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text }] });
+  const run = async messages => {
+    const mock = mockClient({
+      pages: [{ data: [{ model: 'gpt-5-codex', inputModalities: ['text', 'image'], contextWindow: 8000, supportedReasoningEfforts: [{ reasoningEffort: 'high', description: 'Deep' }], defaultReasoningEffort: 'high' }], nextCursor: null }],
+      onRequest: method => { if (method === 'turn/start') queueMicrotask(() => {
+        mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+        mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+      }); },
+    });
+    const adapter = createAdapter(FakeLlmAdapter, { open: Object.assign(async () => mock.client, { preferences: () => ({ idleTimeoutMs: 60_000 }) }) });
+    try {
+      const chunks = await collect(adapter.stream(baseOptions({ messages })));
+      return { chunks, turn: mock.requests.find(r => r.method === 'turn/start').params, injected: mock.requests.filter(r => r.method === 'thread/inject_items').flatMap(r => r.params.items) };
+    } finally { await adapter.dispose(); }
+  };
+  const history = [{ role: 'user', content: [{ type: 'text', text: 'short history' }] }, { role: 'assistant', content: [{ type: 'text', text: 'old answer' }] }];
+  const normal = await run([...history, user('short current'), context(reminder)]);
+  assert.deepEqual([normal.chunks.at(-1).reason.kind, normal.turn.input[0].text, normal.injected.some(item => item.role === 'assistant' && item.content?.[0].text === 'old answer')], ['stop', `short current\n\n${reminder}`, true]);
+  const tool = await run([
+    ...history, user('short tool request'),
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'short tool result' }] }, context(reminder),
+  ]);
+  const injected = tool.injected, serialized = JSON.stringify(injected);
+  assert.deepEqual([tool.chunks.at(-1).reason.kind, tool.turn.input[0].text], ['stop', 'Continue the conversation from the replayed history above.']);
+  assert.ok(injected.some(item => item.role === 'assistant' && item.content?.[0].text === 'old answer')
+    && injected.some(item => item.type === 'message' && item.role === 'user' && item.content[0].text === 'short tool request')
+    && injected.some(item => item.type === 'function_call_output' && item.output === 'short tool result'));
+  assert.ok(injected.filter(item => JSON.stringify(item).includes('system-reminder')).length === 1 && !serialized.includes('characters elided'));
 });
 
 test('fresh replay validates only the current tail and never reads historical images', async () => {
@@ -7354,10 +7879,10 @@ test('archived history image markers gain the mapped read-only path without read
   assert.equal(older.content[0].text.includes(host), false);
 });
 
-test('non-MCP tool file results gain the mapped read-only path only when fileHostPath is available', async () => {
+test('non-MCP tool file and image results keep mapped read-only paths and degrade safely', async () => {
   const host = '/host/data.csv';
   const exec = '/exec/data.csv';
-  const run = async (attachments, mapHostPath) => {
+  const run = async (attachments, mapHostPath, blocks = [{ type: 'file', attachment: { name: 'data.csv', bytes: 512 } }], signal) => {
     const mock = mockClient({
       async onRequest(method) {
         if (method !== 'turn/start') return undefined;
@@ -7383,10 +7908,11 @@ test('non-MCP tool file results gain the mapped read-only path only when fileHos
       const step2 = await collect(adapter.stream(baseOptions({
         sessionId: 'sess_file_ro',
         tools,
+        ...(signal ? { signal } : {}),
         messages: [
           ...baseOptions().messages,
           { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read_file', arguments: '{}' }] },
-          { role: 'tool', toolCallId: 'c1', isError: false, content: [{ type: 'file', attachment: { name: 'data.csv', bytes: 512 } }] },
+          { role: 'tool', toolCallId: 'c1', isError: false, content: blocks },
         ],
       })));
       assert.equal(step2.at(-1).reason.kind, 'stop');
@@ -7403,6 +7929,54 @@ test('non-MCP tool file results gain the mapped read-only path only when fileHos
   assert.deepEqual(await run({ fileHostPath: () => host }, undefined), plain);
   assert.deepEqual(await run({ fileHostPath: () => { throw new Error('gone'); } }, path => path), plain);
   assert.deepEqual(await run({ fileHostPath: () => '   ' }, path => path), plain);
+  const failure = `read failed at ${host}`, lookups = [], big = new Uint8Array(6_100_000);
+  const imageAttachments = {
+    imageHostPath(ref) { lookups.push(ref?.attachmentId); if (ref?.attachmentId === 'throw') throw new Error(failure);
+      return ref?.attachmentId === 'nomap' ? undefined : host; },
+    async readImageRequest(ref) { const id = ref?.attachmentId; if (['fail', 'nomap', 'throw'].includes(id)) throw new Error(failure);
+      return { mediaType: 'image/png', data: id === 'empty' ? new Uint8Array(0) : id === 'fill' || id === 'budget' ? big : new Uint8Array([1, 2, 3]) };
+    },
+  };
+  const content = await run(imageAttachments, path => path === host ? exec : undefined,
+    ['ok', 'fail', 'empty', 'nomap', 'throw', 'fill', 'budget'].map(id => imageBlock({ attachmentId: id, name: `${id}.png` })));
+  const ref = name => `[Image ${JSON.stringify(name)}; read-only at ${JSON.stringify(exec)}]`;
+  assert.deepEqual([content[0], ...content.slice(1, 5).map(part => part.text)], [{ type: 'inputImage', imageUrl: 'data:image/png;base64,AQID' },
+    ref('fail.png'), ref('empty.png'), '[image unavailable]', '[image unavailable]']);
+  assert.deepEqual([content[5].type, content[5].imageUrl.startsWith('data:image/png;base64,'), content[6]], ['inputImage', true, { type: 'inputText', text: ref('budget.png') }]);
+  assert.deepEqual(lookups, ['fail', 'empty', 'nomap', 'throw', 'budget']);
+  assert.ok(![host, 'read failed', 'base64'].some(value => JSON.stringify([...content.slice(1, 5), content[6]]).includes(value)));
+
+  const ac = new AbortController(), abortLookups = [];
+  await assert.rejects(run({ imageHostPath() { abortLookups.push('abort'); return host; },
+    async readImageRequest() { ac.abort(); return { mediaType: 'image/png', data: new Uint8Array([1]) }; },
+  }, path => path === host ? exec : undefined, [imageBlock({ attachmentId: 'abort', name: 'abort.png' })], ac.signal), { code: 'CODEX_TURN_INTERRUPTED' });
+  assert.equal(abortLookups.includes('abort'), false);
+});
+
+test('fresh attachment preparation keeps private-field fileHostPath and imageHostPath bound to the service', async () => {
+  const [hostFile, execFile, hostImage, execImage] = ['/host/private/data.csv', '/exec/private/data.csv', '/host/private/old.png', '/exec/private/old.png'];
+  const fileRef = { attachmentId: 'file-1', name: 'data.csv', bytes: 512 }, imageAttachment = imageRef({ attachmentId: 'img-1', name: 'old.png' });
+  let imageReads = 0;
+  class PrivateAttachments {
+    #paths = new Map([['file-1', hostFile], ['img-1', hostImage]]);
+    #lookup(ref) { return this.#paths.get(ref?.attachmentId); }
+    get fileHostPath() { return this.#lookup; }
+    get imageHostPath() { return this.#lookup; }
+    async readImageRequest() { imageReads++; throw new Error('unexpected image read'); }
+  }
+  const service = Object.freeze(new PrivateAttachments());
+  const mock = answeringMockClient();
+  const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client,
+    mapHostPath: path => ({ [hostFile]: execFile, [hostImage]: execImage })[path], getAttachments: () => service });
+  try {
+    await collect(adapter.stream(baseOptions({ messages: [{ role: 'user', content: [
+      { type: 'file', attachment: fileRef }, { type: 'image', offloaded: true, attachment: imageAttachment },
+    ] }] })));
+    const text = mock.requests.find(r => r.method === 'turn/start').params.input[0].text, lines = text.split('\n');
+    assert.deepEqual([lines.length, lines[0].includes(JSON.stringify(execFile)), lines[1].includes(JSON.stringify(execImage))], [2, true, true]);
+    assert.ok(!text.includes('/host/') && !Object.hasOwn(service, 'fileHostPath') && !Object.hasOwn(service, 'imageHostPath'));
+    assert.equal(imageReads, 0);
+  } finally { await adapter.dispose(); }
 });
 
 test('an unreadable image in the continuing round keeps its placeholder and never fails the resume', async () => {
@@ -7433,35 +8007,19 @@ test('an unreadable image in the continuing round keeps its placeholder and neve
   assert.ok(current.content[0].text.includes('[Image #1: current.png]'));
 });
 
-test('long tool text plus an image is still trimmed by the replay budget before image inflation', async () => {
-  let reads = 0;
-  const mock = answeringMockClient();
-  const open = async () => mock.client;
-  open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'high', idleTimeoutMs: 60000 });
-  const adapter = createAdapter(FakeLlmAdapter, {
-    open,
-    getAttachments: () => ({
-      async readImageRequest() {
-        reads += 1;
-        return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
-      },
-    }),
-  });
+test('long tool text in an unfinished tool round stays intact beside its image', async () => {
   const huge = 'h'.repeat(1_000_000);
-  await collect(adapter.stream(baseOptions({
-    messages: [
-      { role: 'user', content: [{ type: 'text', text: 'go' }] },
-      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' }] },
-      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: `huge ${huge}` }, { type: 'image', attachment: { attachmentId: 'img', name: 'shot.png' } }] },
-    ],
-  })));
-  assert.equal(reads, 1);
-  const output = mock.requests.find(r => r.method === 'thread/inject_items').params.items.find(item => item.type === 'function_call_output');
+  const { reads, injected } = await runReminderCase([
+    { role: 'user', content: [{ type: 'text', text: 'go' }] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: `huge ${huge}` }, { type: 'image', attachment: { attachmentId: 'img', name: 'shot.png' } }] },
+  ]);
+  assert.deepEqual(reads, ['img']);
+  const output = injected.find(item => item.type === 'function_call_output');
   assert.equal(Array.isArray(output.output), true);
-  // The image backfill must reuse the retained replay text, never the raw 1M-char message: the
-  // budget elision stays in force while the real image still travels next to it.
-  assert.ok(output.output[0].text.includes('characters elided by the replay budget'));
-  assert.ok(output.output[0].text.length < huge.length);
+  assert.ok(output.output[0].text.startsWith(`huge ${huge}`));
+  assert.ok(output.output[0].text.endsWith('\n[Image #1: shot.png]'));
+  assert.equal(output.output[0].text.includes('characters elided by the replay budget'), false);
   assert.equal(output.output[1].type, 'input_image');
 });
 
@@ -8066,7 +8624,7 @@ test('parked frozen shells recheck mutable attachments and tool arguments', asyn
   const frozen = (role, block, extra) => Object.freeze({ role, ...extra,
     content: Object.freeze([Object.freeze(block)]) });
   const user = text => frozen('user', { type: 'text', text });
-  const attachment = { name: 'before.txt', bytes: 10 };
+  const attachment = { attachmentId: 'id-1', name: 'before.txt', bytes: 10 };
   const args = { path: 'old.json' };
   const call = frozen('assistant', { type: 'tool-call', id: 'tc1', name: 'lookup',
     get arguments() { return JSON.stringify(args); } });
@@ -8074,7 +8632,8 @@ test('parked frozen shells recheck mutable attachments and tool arguments', asyn
   try {
     for (const [sessionId, prefix, change, expected] of [
       ['static', [user('unchanged')], () => {}, null],
-      ['attachment', [frozen('user', { type: 'file', attachment })], () => { attachment.name = 'after.txt'; }, 'after.txt'],
+      ['attachment id', [frozen('user', { type: 'file', attachment })], () => { attachment.attachmentId = 'id-2'; }, 'before.txt'],
+      ['attachment name', [frozen('user', { type: 'file', attachment })], () => { attachment.name = 'after.txt'; }, 'after.txt'],
       ['arguments', [call, result], () => { args.path = 'updated.json'; }, 'updated.json'],
     ]) {
       const run = async messages => {
@@ -8517,9 +9076,9 @@ test('last-only usage anchor carries across a parked tool step without counting 
 
 test('usage.modelContextWindow only fills missing live capacity for the same provider', async () => {
   const row = extra => ({ model: 'gpt-5-codex', displayName: 'GPT-5 Codex', inputModalities: ['text'], ...extra });
-  let rows = [row()], window = 272000;
+  let rows = [row()], window = 272000, config, codexHome = '';
   const open = async () => {
-    const mock = mockClient({ async onRequest(method) {
+    const mock = mockClient({ config, async onRequest(method) {
       if (method === 'model/list') return { data: rows.map(r => ({ ...r })), nextCursor: null };
       if (method !== 'turn/start') return;
       queueMicrotask(() => {
@@ -8530,7 +9089,9 @@ test('usage.modelContextWindow only fills missing live capacity for the same pro
     } });
     return mock.client;
   };
-  const adapter = createAdapter(FakeLlmAdapter, { open });
+  open.codexHome = () => codexHome;
+  const modelsUpdated = [];
+  const adapter = createAdapter(FakeLlmAdapter, { open, onModelsUpdated: () => modelsUpdated.push('updated') });
   const run = async (overrides = {}) => {
     const chunks = await collect(adapter.stream(baseOptions(overrides)));
     assert.equal(chunks.find(c => c.type === 'usage')?.usage.contextWindow, undefined, 'usage gains no extra field');
@@ -8539,6 +9100,8 @@ test('usage.modelContextWindow only fills missing live capacity for the same pro
   const original = (await adapter.catalog()).models;
   assert.equal((await adapter.resolveModel(PROVIDER, 'gpt-5-codex')).context, undefined);
   assert.equal(await run(), 272000);
+  assert.equal((await adapter.listModels()).find(m => m.id === 'gpt-5-codex').badge.text.zh, '窗口 272k');
+  assert.deepEqual(modelsUpdated, ['updated'], 'a new badge notifies host catalog consumers once');
   assert.equal((await adapter.resolveModel(PROVIDER, 'gpt-5-codex')).context?.contextWindow, 272000);
   assert.equal(original.get('gpt-5-codex').context, undefined, 'learning must not mutate the lastGood map');
   assert.notEqual((await adapter.catalog()).models, original, 'cache.models is a private copy after learning');
@@ -8546,12 +9109,36 @@ test('usage.modelContextWindow only fills missing live capacity for the same pro
   window = 0; adapter.invalidateCatalog(); assert.equal(await run(), undefined, 'invalid capacity is ignored');
   rows = [row({ contextWindow: 500000 })]; window = 333333; adapter.invalidateCatalog();
   assert.equal(await run(), 500000, 'live catalog capacity wins');
+  assert.equal(modelsUpdated.length, 1, 'known, invalid or already advertised badges never notify again');
   await adapter.dispose();
   rows = [row()]; window = 400000;
-  const aux = createAdapter(FakeLlmAdapter, { open });
+  const auxUpdated = [];
+  const aux = createAdapter(FakeLlmAdapter, { open, onModelsUpdated: () => auxUpdated.push('updated') });
   await collect(aux.stream(baseOptions({ purpose: 'title' })));
   assert.equal((await aux.resolveModel(PROVIDER, 'gpt-5-codex')).context, undefined, 'auxiliary streams cannot teach');
+  assert.deepEqual(auxUpdated, [], 'auxiliary streams never notify');
   assert.deepEqual([...(await aux.catalog()).models.keys()], ['gpt-5-codex']);
   await assert.rejects(aux.resolveModel(PROVIDER, 'absent-model'), err => err.code === 'CODEX_MODEL_NOT_FOUND');
   await aux.dispose();
+
+  // Cached raw context keeps legacy budget compatibility; a real receipt fills only its missing badge.
+  const dir = await mkdtemp(join(tmpdir(), 'codex-receipt-cache-'));
+  try {
+    await writeFile(join(dir, 'models_cache.json'), JSON.stringify({ models: [
+      { slug: 'gpt-6.3-astra', display_name: 'Astra', input_modalities: ['text'], context_window: 272000, max_context_window: 872000, effective_context_window_percent: 95 },
+    ] }));
+    codexHome = dir;
+    config = { modelProvider: 'sub2api', model: 'other' };
+    rows = [{ model: 'gpt-6.3-astra', displayName: 'Astra', inputModalities: ['text'] }];
+    window = 400000;
+    const cachedUpdated = [];
+    const cached = createAdapter(FakeLlmAdapter, { open, onModelsUpdated: () => cachedUpdated.push('updated') });
+    await collect(cached.stream(baseOptions({ model: 'gpt-6.3-astra' })));
+    assert.equal((await cached.listModels()).find(m => m.id === 'gpt-6.3-astra').badge.text.zh, '窗口 400k');
+    assert.deepEqual(cachedUpdated, ['updated'], 'a cached entry missing its badge notifies once');
+    assert.deepEqual((await cached.resolveModel(PROVIDER, 'gpt-6.3-astra')).context, { contextWindow: 272000 });
+    await cached.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

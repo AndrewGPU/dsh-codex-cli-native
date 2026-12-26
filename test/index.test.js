@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { publishLiveUsage } from '../src/live-meter.js';
+import { inspectLiveUsageEndpoint, publishLiveUsage } from '../src/live-meter.js';
 
 const APP_NM = '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/';
 if (typeof registerHooks === 'function' && existsSync(APP_NM)) {
@@ -571,8 +571,9 @@ test('apply reports the current agent accumulated native usage and speed without
     const assertMeter = async (signal, total, output, cacheRead) => {
       const res = await env.commands[0].handler({ agent, signal });
       assert.equal(res.kind, 'success');
-      const meter = new RegExp(`最近原生轮次实测：合计 ${total} token · 输出 ${output} token · 均速 (\\d+\\.\\d) tok\\/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率）`).exec(res.text);
+      const meter = new RegExp(`最近原生轮次实测：合计 ${total} token · 输出 ${output} token · 均速 (\\d+\\.\\d) tok\\/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率） · 最近真实回执：\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z`).exec(res.text);
       assert.ok(meter && Number(meter[1]) > 0, res.text);
+      assert.match(res.text, /可选实时视图私有接收端：/);
       // These samples are 30/160 and 60/320; both display as 18.8%.
       assert.ok(res.text.includes(`输入缓存读取 ${cacheRead} token（命中 18.8%）`), res.text);
       assert.ok(res.text.includes('最近单次请求输入（含缓存）60 token'), res.text);
@@ -634,6 +635,7 @@ test('live usage snapshots use only a private same-user Unix socket', { skip: pr
     await Promise.all([rm(home, { recursive: true, force: true }), rm(other, { recursive: true, force: true })]);
   });
   process.env.HOME = home;
+  assert.equal((await inspectLiveUsageEndpoint()).state, 'missing');
   await publishLiveUsage(snapshot, () => true);
   assert.equal(await lstat(path).then(() => true, () => false), false, 'missing endpoint is not created');
   const done = new Promise(resolve => { got = resolve; });
@@ -644,11 +646,13 @@ test('live usage snapshots use only a private same-user Unix socket', { skip: pr
   });
   await new Promise(resolve => server.listen(path, resolve));
   await chmod(path, 0o600); await publishLiveUsage(snapshot, () => true);
+  assert.equal((await inspectLiveUsageEndpoint()).state, 'found');
   await done;
   assert.equal(received[0], `${JSON.stringify(snapshot)}\n`);
   assert.deepEqual(Object.keys(JSON.parse(received[0])).sort(), ['at', 'elapsedMs', 'outputTokens', 'totalTokens']);
   await publishLiveUsage(snapshot, () => false);
   await chmod(path, 0o666);
+  assert.equal((await inspectLiveUsageEndpoint()).state, 'invalid');
   await publishLiveUsage(snapshot, () => true);
   assert.equal(received.length, 1, 'cancelled or group/world-accessible sockets are not sent');
   await rm(path);
@@ -1099,6 +1103,13 @@ test('apply subscribes to system-prompt/assemble without leaking gated tools and
   assert.ok(listeners.has('system-prompt/assemble'));
   assert.ok(listeners.has('agent/pre-step'));
   assert.ok(listeners.has('tools/change'));
+  assert.ok(listeners.has('session/disposed'));
+  const dispatched = [];
+  capturedAdapter.disposeSession = async id => { dispatched.push(id); };
+  listeners.get('session/disposed')({ id: 'sess_ok' });
+  listeners.get('session/disposed')({ id: '' });
+  await Promise.resolve();
+  assert.deepEqual(dispatched, ['sess_ok']);
 
   let nextCalled = 0;
   await listeners.get('system-prompt/assemble')(
@@ -1128,16 +1139,66 @@ test('apply subscribes to system-prompt/assemble without leaking gated tools and
   assert.ok(capturedAdapter);
   while (cleanups.length) await cleanups.pop()();
   assert.ok(disposedEvents.includes('tools/change'));
+  assert.ok(disposedEvents.includes('session/disposed'));
   assert.ok(disposedEvents.includes('system-prompt/assemble'));
   assert.ok(disposedEvents.includes('agent/pre-step'));
 
-  // Rollback when commands.register throws also disposes tools/change and system-prompt/assemble.
+  // Rollback when commands.register throws also disposes tools/change, session/disposed and system-prompt/assemble.
   disposedEvents = [];
   failRegister = true;
   assert.throws(() => apply(ctx, { executable: '/bin/codex', codexHome: '/tmp' }), /cmd fail/);
   assert.ok(disposedEvents.includes('tools/change'));
+  assert.ok(disposedEvents.includes('session/disposed'));
   assert.ok(disposedEvents.includes('system-prompt/assemble'));
   assert.ok(disposedEvents.includes('agent/pre-step'));
+
+  // A close started while the fiber is active is tracked; after unload aborts the fiber
+  // signal, later session events leave parked sessions for adapter.dispose().
+  const fiberListeners = new Map(), fiberCleanups = [], routed = [], tracked = [];
+  const abort = new AbortController();
+  let taskCalls = 0, capturedByFiber;
+  const fiberCtx = {
+    subprocess: mockSubprocess(),
+    fiber: {
+      signal: abort.signal,
+      task(callback) { taskCalls++; const promise = Promise.resolve(callback()); tracked.push(promise); return promise; },
+    },
+    get() { return undefined; },
+    on(event, fn) { fiberListeners.set(event, fn); return () => fiberListeners.delete(event); },
+    emit() {},
+    effect(fn) { fiberCleanups.push(fn()); },
+    llm: { registerAdapter(_providers, adapter) { capturedByFiber = adapter; return () => {}; } },
+    commands: { register() { return () => {}; } },
+  };
+  apply(fiberCtx, { executable: '/bin/codex', codexHome: '/tmp' });
+  let finishClose;
+  const closePending = new Promise(resolve => { finishClose = resolve; });
+  capturedByFiber.disposeSession = async id => { routed.push(id); await closePending; };
+  const onFiberSessionDisposed = fiberListeners.get('session/disposed');
+  onFiberSessionDisposed({ id: 'sess_tracked' });
+  onFiberSessionDisposed({ id: '' });
+  assert.equal(taskCalls, 1);
+  assert.equal(tracked.length, 1);
+  assert.deepEqual(routed, ['sess_tracked']);
+  abort.abort();
+  onFiberSessionDisposed({ id: 'sess_unloading' });
+  assert.equal(taskCalls, 1);
+  assert.deepEqual(routed, ['sess_tracked']);
+  finishClose();
+  await tracked[0];
+  await fiberCleanups.pop()();
+
+  // An inactive fiber.task() may throw synchronously; the listener must not throw and
+  // falls back to the ordinary close path when its signal has not aborted.
+  fiberListeners.clear(); fiberCleanups.length = 0; routed.length = 0;
+  let syncTaskThrows = 0;
+  fiberCtx.fiber = { signal: new AbortController().signal, task() { syncTaskThrows++; throw new Error('INACTIVE_EFFECT'); } };
+  apply(fiberCtx, { executable: '/bin/codex', codexHome: '/tmp' });
+  capturedByFiber.disposeSession = async id => { routed.push(id); };
+  assert.doesNotThrow(() => fiberListeners.get('session/disposed')({ id: 'sess_fallback' }));
+  assert.equal(syncTaskThrows, 1);
+  assert.deepEqual(routed, ['sess_fallback']);
+  await fiberCleanups.pop()();
 });
 
 test('system-prompt/assemble neutralizes only the exact identity section on the Codex route', async () => {
@@ -1251,6 +1312,135 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
       await env.adapters[0].adapter.dispose?.();
       env.dispose();
     }
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('agent/pre-step admitted batch ids protect every current user message on a fresh replay', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-codex-batch-'));
+  try {
+    const turns = [], injected = [], reads = [];
+    const sub = mockSubprocess((msg, stdout) => {
+      const reply = result => stdout.write(`${JSON.stringify({ id: msg.id, result })}\n`);
+      const event = (method, params) => stdout.write(`${JSON.stringify({ method, params })}\n`);
+      if (msg.method === 'account/read') reply({ account: { type: 'apiKey' } });
+      else if (msg.method === 'model/list') reply({ data: [{ model: 'gpt-5-codex', inputModalities: ['text', 'image'] }], nextCursor: null });
+      else if (msg.method === 'thread/start') {
+        reply({
+          thread: { id: 'thr_batch', ephemeral: true }, model: msg.params.model,
+          modelProvider: 'openai', approvalPolicy: 'never',
+          sandbox: { type: 'readOnly', networkAccess: false },
+        });
+      } else if (msg.method === 'thread/inject_items') {
+        injected.push(...msg.params.items);
+        reply({});
+      } else if (msg.method === 'thread/delete') reply({});
+      else if (msg.method === 'turn/start') {
+        turns.push(msg.params);
+        reply({ turn: { id: 'turn_batch', status: 'inProgress', items: [] } });
+        queueMicrotask(() => {
+          event('item/agentMessage/delta', { threadId: 'thr_batch', turnId: 'turn_batch', itemId: 'm_batch', delta: 'ok' });
+          event('turn/completed', { threadId: 'thr_batch', turn: { id: 'turn_batch', status: 'completed', items: [] } });
+        });
+      }
+    });
+    const agent = { id: 'agent_batch', session: { id: 'sess_batch' } };
+    const env = mockCtx(sub, {
+      agents: {
+        get: sid => (['sess_batch', 'sess_batch_mismatch', 'sess_batch_two', 'sess_batch_done'].includes(sid)
+          ? agent : undefined),
+      },
+      attachments: {
+        async readImageRequest(ref) {
+          reads.push(ref.attachmentId);
+          return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
+        },
+      },
+    });
+    apply(env.ctx, { executable: '/bin/codex', codexHome: home, transport: 'auto' });
+    const reminder = '<system-reminder>runtime-context</system-reminder>';
+    const user = (id, text, extra = []) => ({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }, ...extra] });
+    const notice = id => ({ id, role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: reminder }] });
+    const preStep = (turn, signal, messages) => env.listeners.get('agent/pre-step')(
+      { agent, modelSelection: { provider: 'codex-cli-native' }, turn, signal },
+      async () => ({ kind: 'enter', messages }),
+    );
+    const stream = async (sessionId, signal, messages) => {
+      injected.length = 0;
+      reads.length = 0;
+      const chunks = [];
+      for await (const chunk of env.adapters[0].adapter.stream({
+        provider: 'codex-cli-native', model: 'gpt-5-codex', sessionId, signal, messages,
+      })) chunks.push(chunk);
+      assert.equal(chunks.at(-1)?.reason?.kind, 'stop');
+      return { text: turns.at(-1).input[0].text, injected: [...injected], reads: [...reads] };
+    };
+    const ac = new AbortController();
+    const messages = [user('m_a', 'A请求文本'), user('m_b', 'B请求文本'), notice('m_r')];
+    await preStep(1, ac.signal, messages);
+    // Wrong step signal cannot reuse the admission batch; the matching signal keeps A+B+reminder.
+    assert.equal((await stream('sess_batch_mismatch', new AbortController().signal, messages)).text,
+      `B请求文本\n\n${reminder}`);
+    assert.equal((await stream('sess_batch', ac.signal, messages)).text,
+      `A请求文本\n\nB请求文本\n\n${reminder}`);
+    // One merged tool continuation: A(image+long text) + B(/demo) + skill instructions +
+    // model-switch notice + tool call/result + confirmed live-steer C + second tool call/result +
+    // context snapshot, with batch ids A/B/C carried across the reminder-only continuation
+    // pre-step. C sits after T1/result, so the open round must cross both tool rounds to keep A.
+    const two = new AbortController();
+    const longA = 'A长文：' + '中'.repeat(100_000);
+    const skillText = '# skill instructions\nUse the checklist.';
+    const modelText = '[model changed: assistant turns above this point were generated by openai/gpt-4o; the session continues with openai/gpt-5-codex]';
+    const snapshotText = 'tmux pane context';
+    const a2 = user('m_a2', longA, [{ type: 'image', attachment: { attachmentId: 'pic_a', name: 'a.png' } }]);
+    const b2 = user('m_b2', '/demo');
+    const c2 = user('m_c2', 'C插话文本');
+    const skill = { id: 'm_s', role: 'user', source: { kind: 'skill-invocation', name: 'demo', form: 'instructions' }, content: [{ type: 'text', text: skillText }] };
+    const modelSwitch = { id: 'm_n', role: 'user', source: { kind: 'model-selection', form: 'notice', summary: 'gpt-4o → gpt-5-codex' }, content: [{ type: 'text', text: modelText }] };
+    const snapshot = { id: 'm_p', role: 'user', source: { kind: 'tmux-context', form: 'snapshot', sections: [{ name: 'tmux-context', text: snapshotText }] }, content: [{ type: 'text', text: snapshotText }] };
+    const toolCall = { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' }] };
+    const toolResult = { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'skill tool result' }] };
+    const toolCall2 = { role: 'assistant', content: [{ type: 'tool-call', id: 'c2', name: 'bash', arguments: '{"cmd":"pwd"}' }] };
+    const toolResult2 = { role: 'tool', toolCallId: 'c2', content: [{ type: 'text', text: 'second tool result' }] };
+    // Seed the same-turn host admission ids A/B/C (C represents the live-steer input).
+    await preStep(2, two.signal, [a2, b2, c2, skill, modelSwitch]);
+    await preStep(2, two.signal, [snapshot]);
+    const run = await stream('sess_batch_two', two.signal, [
+      a2, b2, skill, modelSwitch, toolCall, toolResult, c2, toolCall2, toolResult2, snapshot,
+    ]);
+    assert.deepEqual(run.reads, ['pic_a']);
+    assert.equal(run.injected[0].content[1].type, 'input_image');
+    assert.deepEqual(run.injected.map(item => item.type === 'message'
+      ? item.content[0].text
+      : item.type === 'function_call' ? `call:${item.call_id}` : `result:${item.call_id}:${item.output}`), [
+      `${longA}\n[Image #1: a.png]`,
+      '/demo',
+      skillText,
+      modelText,
+      'call:c1',
+      'result:c1:skill tool result',
+      'C插话文本',
+      'call:c2',
+      'result:c2:second tool result',
+      snapshotText,
+    ]);
+    // A completed answer stays a boundary: the carried batch and generic notices are history only.
+    const four = new AbortController();
+    await preStep(4, four.signal, [a2, b2, skill, modelSwitch, snapshot]);
+    const done = await stream('sess_batch_done', four.signal, [
+      a2, b2, skill, modelSwitch, snapshot,
+      { role: 'assistant', content: [{ type: 'text', text: 'done' }] }, notice('m_r4'),
+    ]);
+    assert.deepEqual(done.reads, []);
+    assert.equal(done.text, reminder);
+    const doneHistory = JSON.stringify(done.injected);
+    assert.ok(doneHistory.includes('[Image #1: a.png]'));
+    for (const text of [skillText, modelText, snapshotText]) {
+      assert.equal(done.injected.filter(item => item.type === 'message' && item.content[0]?.text === text).length, 1);
+    }
+    await env.adapters[0].adapter.dispose?.();
+    env.dispose();
   } finally {
     await rm(home, { recursive: true, force: true });
   }

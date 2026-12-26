@@ -576,14 +576,11 @@ test('SpeedShortcut lightning button renders only for codex-cli-native and toggl
   assert.equal(shortcut.meta.inject('bad').directory, null);
 
   const injected = shortcut.meta.inject('sess-1');
-  let pressure;
   const t = (key, params) => locales[0].dicts.zh[key].replace(/\{(\w+)\}/g, (_, name) => String(params?.[name] ?? ''));
   const element = harness.React.createElement(shortcut.renderer, {
     ...injected, t, locked: false, useSession: select => select({ running }),
-    useProjection: key => { assert.equal(key, 'contextPressure'); return pressure; },
   });
   const button = () => harness.findAll(n => n.type === 'button')[0];
-  const hint = () => harness.findAll(n => n.props?.className === 'codexCliNativeWindowHint')[0];
   const shown = () => {
     const { props } = button();
     return [props['data-speed'], props['aria-pressed']];
@@ -592,27 +589,16 @@ test('SpeedShortcut lightning button renders only for codex-cli-native and toggl
   harness.mount(element);
   // Hidden when another provider is selected.
   assert.equal(harness.getTree(), null);
-  pressure = { contextWindow: 272000 };
-  harness.mount(element);
-  assert.equal(hint(), undefined);
 
-  // Appears when codex-cli-native is selected and toggles standard <-> fast.
+  // Appears when codex-cli-native is selected and toggles standard <-> fast; the old
+  // request-pressure hint is gone, so no projection or window node is needed.
   dirSnap = { current: { provider: 'codex-cli-native', model: 'gpt-6-sol' } };
   for (const fn of dirListeners) fn();
   let btn = button();
   assert.ok(btn);
   assert.deepEqual(shown(), ['standard', false]);
-  assert.equal(hint().props.title, '最近一次请求的窗口上限：272000 token，尚无用量数据');
-  assert.equal(hint().props['aria-label'], hint().props.title);
-  assert.deepEqual(hint().props.children.map(c => c.props?.children ?? c), [['窗口'], '272k']);
   assert.equal(btn.props.title, t('speedShortcutToFast'));
-  for (const p of [{ contextWindow: 0 }, { contextWindow: 1.5 }, { contextWindow: 272000, pressureTokens: 0 }, { contextWindow: 272000, projectedTokens: 0 }, { contextWindow: 272000, projectedTokens: null, pressureTokens: 0 }, { contextWindow: 272000, pressureTokens: null }]) {
-    pressure = p;
-    harness.mount(element);
-    assert.equal(hint(), undefined, JSON.stringify(p));
-  }
-  pressure = { contextWindow: 272000 };
-  harness.mount(element);
+  assert.equal(harness.findAll(n => n.props?.className === 'codexCliNativeWindowHint').length, 0);
 
   await btn.props.onClick();
   assert.deepEqual(setCalls, [['speedMode', 'fast']]);

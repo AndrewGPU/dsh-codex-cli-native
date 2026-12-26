@@ -8,6 +8,7 @@ import { join } from 'node:path';
 // each export at call time instead of relying on a top-level named import that may not exist.
 import * as dshLlm from '@deepseek-ai/dsh-llm';
 import { redactDiagnostic } from './diagnostics.js';
+import { imageResizeNotice } from './image-coord.js';
 import {
   buildHistoryReplay,
   elideText,
@@ -67,6 +68,44 @@ function validContextWindow(value) {
   return Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
+function validEffectivePercent(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 100 ? value : null;
+}
+
+function compactContextWindow(tokens) {
+  if (tokens < 1000) return String(tokens);
+  if (tokens < 1_000_000) return `${Number((tokens / 1000).toFixed(1))}k`;
+  return `${Number((tokens / 1_000_000).toFixed(1))}M`;
+}
+
+function contextWindowBadge(tokens, usable = false) {
+  const cw = validContextWindow(tokens);
+  if (!cw) return null;
+  const label = compactContextWindow(cw);
+  return {
+    tone: 'neutral',
+    text: usable ? { zh: `可用 ${label}`, en: `Available ${label}` } : { zh: `窗口 ${label}`, en: `Window ${label}` },
+  };
+}
+
+function sameModelConfigWindow(model, config) {
+  return model === config?.model ? validContextWindow(config?.modelContextWindow) : undefined;
+}
+
+// Display-only cache capacity: context_window ?? max_context_window, capped by max_context_window
+// and a same-model config override replaces the base before the cap. An explicit effective
+// percentage is folded once; live capacity and receipts are already effective.
+function cacheContextBadge(row, override) {
+  const base = override ?? validContextWindow(row?.context_window ?? row?.max_context_window);
+  if (!base) return null;
+  const max = validContextWindow(row?.max_context_window);
+  const capped = max ? Math.min(base, max) : base;
+  const percent = validEffectivePercent(row?.effective_context_window_percent);
+  return percent !== null
+    ? contextWindowBadge(Math.floor(capped * percent / 100), true)
+    : contextWindowBadge(capped);
+}
+
 // Codex CLI's Fast tier is the `priority` service tier. Catalog rows sometimes advertise it
 // explicitly (`serviceTiers` or the snake_case cache field), but every native Codex model accepts
 // requesting `priority` even when a row omits the field.
@@ -80,7 +119,7 @@ export function extractFastTier(row, { snakeCase = false } = {}) {
 }
 
 function fallbackModel(id, config) {
-  const cw = validContextWindow(config?.modelContextWindow);
+  const cw = sameModelConfigWindow(id, config);
   return {
     provider: PROVIDER,
     id,
@@ -124,9 +163,10 @@ function raceOpen(promise, signal) {
 }
 
 // The Codex CLI keeps a model catalog cache on disk; reuse it when the live catalog is unavailable.
-export async function readCodexModelsCache(codexHome) {
+export async function readCodexModelsCache(codexHome, config = null) {
   if (!text(codexHome)) return null;
   const path = join(codexHome, 'models_cache.json');
+  const memoKey = `${path}\0${text(config?.model) ? config.model : ''}\0${validContextWindow(config?.modelContextWindow) ?? ''}`;
   let stats;
   try {
     stats = await stat(path);
@@ -134,7 +174,7 @@ export async function readCodexModelsCache(codexHome) {
     return null;
   }
   const now = Date.now();
-  const cached = modelsCache.get(path);
+  const cached = modelsCache.get(memoKey);
   if (cached && cached.mtimeMs === stats.mtimeMs && cached.ctimeMs === stats.ctimeMs && cached.size === stats.size && cached.timestamp + MAX_MODELS_CACHE_TTL_MS > now) {
     return cached.models;
   }
@@ -157,6 +197,8 @@ export async function readCodexModelsCache(codexHome) {
     if (text(row.description)) model.description = row.description;
     const cw = validContextWindow(row.context_window ?? row.max_context_window);
     if (cw) model.context = { contextWindow: cw };
+    const badge = cacheContextBadge(row, sameModelConfigWindow(id, config));
+    if (badge) model.badge = badge;
     const efforts = new Map();
     for (const level of Array.isArray(row.supported_reasoning_levels) ? row.supported_reasoning_levels : []) {
       const effort = text(level?.effort) ? level.effort : null;
@@ -173,32 +215,43 @@ export async function readCodexModelsCache(codexHome) {
     const first = modelsCache.keys().next().value;
     modelsCache.delete(first);
   }
-  modelsCache.set(path, { mtimeMs: stats.mtimeMs, ctimeMs: stats.ctimeMs, size: stats.size, timestamp: Date.now(), models: result });
+  modelsCache.set(memoKey, { mtimeMs: stats.mtimeMs, ctimeMs: stats.ctimeMs, size: stats.size, timestamp: Date.now(), models: result });
   return result;
 }
 
-async function mergeCachedModels(models, fallbackModels, codexHome) {
+function mergeCachedModels(models, fallbackModels, cached, keepBadge) {
   if (fallbackModels instanceof Map) {
     for (const [id, entry] of fallbackModels) if (!models.has(id)) models.set(id, entry);
   }
-  const cached = await readCodexModelsCache(codexHome);
-  if (cached) for (const [id, entry] of cached) if (!models.has(id)) models.set(id, entry);
+  if (cached) for (const [id, entry] of cached) {
+    if (models.has(id)) continue;
+    if (keepBadge) { models.set(id, entry); continue; }
+    const rest = { ...entry };
+    delete rest.badge;
+    models.set(id, rest);
+  }
 }
 
 // The catalog key covers executable + codexHome only, so a modelProvider change can reuse
-// the same key. A tier advertised by the previous provider must not be inherited across it.
+// the same key. Fast tier is provider-scoped; capacity/badge also cannot cross a config change.
 function sameCatalogProvider(config, fallbackConfig) {
   return (config?.modelProvider ?? null) === (fallbackConfig?.modelProvider ?? null);
 }
 
+function sameCatalogConfig(config, fallbackConfig) {
+  return sameCatalogProvider(config, fallbackConfig)
+    && (config?.model ?? null) === (fallbackConfig?.model ?? null)
+    && (validContextWindow(config?.modelContextWindow) ?? null) === (validContextWindow(fallbackConfig?.modelContextWindow) ?? null);
+}
+
 function catalogFallbackForProvider(fallbackModels, config, fallbackConfig) {
-  if (!(fallbackModels instanceof Map) || sameCatalogProvider(config, fallbackConfig)) return fallbackModels;
-  // Missing-ID recovery may keep the entry, but it must not carry a tier across providers.
+  if (!(fallbackModels instanceof Map) || sameCatalogConfig(config, fallbackConfig)) return fallbackModels;
+  const providerChanged = !sameCatalogProvider(config, fallbackConfig);
   const filtered = new Map();
   for (const [id, entry] of fallbackModels) {
     if (entry && typeof entry === 'object') {
-      const { fastTier, ...rest } = entry;
-      filtered.set(id, rest);
+      const { fastTier, context, badge, ...rest } = entry;
+      filtered.set(id, providerChanged || fastTier === undefined ? rest : { ...rest, fastTier });
     } else {
       filtered.set(id, entry);
     }
@@ -210,7 +263,19 @@ function catalogFallbackForProvider(fallbackModels, config, fallbackConfig) {
 async function readModels(client, config, fallbackModels, codexHome = '', fallbackConfig = null) {
   const models = new Map(), cursors = new Set();
   const fallback = catalogFallbackForProvider(fallbackModels, config, fallbackConfig);
+  const foreignPriorIds = fallback !== fallbackModels && fallbackModels instanceof Map && !sameCatalogProvider(config, fallbackConfig)
+    ? new Set(fallbackModels.keys())
+    : null;
   const configuredModel = text(config?.model) ? config.model : null;
+  const trustedCache = !isCustomProvider(config);
+  let cachedModels, cacheLoaded = false;
+  const loadCachedModels = async () => {
+    if (!cacheLoaded) {
+      cacheLoaded = true;
+      cachedModels = text(codexHome) ? await readCodexModelsCache(codexHome, trustedCache ? config : null) : null;
+    }
+    return cachedModels;
+  };
   let degraded = false;
   let sawRows = 0;
   let cursor;
@@ -232,8 +297,10 @@ async function readModels(client, config, fallbackModels, codexHome = '', fallba
         const model = { provider: PROVIDER, id: row.model, name: text(row.displayName) ? row.displayName : row.model, inputModalities };
         if (row.hidden === true) model.hidden = true;
         if (text(row.description)) model.description = row.description;
-        const cw = validContextWindow(row.contextWindow ?? row.context_window ?? (row.model === config?.model ? config?.modelContextWindow : undefined));
+        const liveCw = validContextWindow(row.contextWindow ?? row.context_window);
+        const cw = liveCw ?? sameModelConfigWindow(row.model, config);
         if (cw) model.context = { contextWindow: cw };
+        if (liveCw) model.badge = contextWindowBadge(liveCw);
         if (efforts.size) model.reasoning = { efforts: [...efforts.values()], ...(efforts.has(row.defaultReasoningEffort) ? { defaultEffort: row.defaultReasoningEffort } : {}) };
         model.fastTier = extractFastTier(row);
         models.set(row.model, model);
@@ -251,13 +318,13 @@ async function readModels(client, config, fallbackModels, codexHome = '', fallba
     const onlyConfigured = models.size === 1 && configuredModel !== null && models.has(configuredModel);
     if (isCustomProvider(config) && (visibleModels === 0 || onlyConfigured)) {
       degraded = true;
-      await mergeCachedModels(models, fallback, codexHome);
+      mergeCachedModels(models, fallback, await loadCachedModels(), trustedCache);
     }
   } catch (error) {
     if (isCustomProvider(config) && error?.code === 'CODEX_REQUEST_REJECTED') {
       degraded = true;
       models.clear();
-      await mergeCachedModels(models, fallback, codexHome);
+      mergeCachedModels(models, fallback, await loadCachedModels(), trustedCache);
     } else {
       throw error;
     }
@@ -265,15 +332,32 @@ async function readModels(client, config, fallbackModels, codexHome = '', fallba
   if (configuredModel && !models.has(configuredModel)) {
     models.set(configuredModel, fallbackModel(configuredModel, config));
   }
-  if (text(codexHome) && [...models.values()].some(model => !model.context)) {
-    const cached = await readCodexModelsCache(codexHome);
-    if (cached) {
-      for (const [id, model] of models) {
-        if (model.context) continue;
-        const cw = validContextWindow(cached.get(id)?.context?.contextWindow);
-        if (cw) models.set(id, { ...model, context: { contextWindow: cw } });
+  const pending = [...models.values()];
+  const needCache = text(codexHome) && (pending.some(model => !model.context)
+    || (trustedCache && pending.some(model => !model.badge && model.context?.contextWindow === sameModelConfigWindow(model.id, config)
+      && sameModelConfigWindow(model.id, config) !== undefined)));
+  const cached = needCache ? await loadCachedModels() : null;
+  for (const [id, model] of models) {
+    if (!model.context) {
+      // Foreign memory fallback never lends old capacity; trusted official disk cache still may.
+      const entry = foreignPriorIds?.has(id) && !trustedCache ? null : cached?.get(id);
+      if (entry?.context?.contextWindow) {
+        models.set(id, {
+          ...model,
+          context: { ...entry.context },
+          ...(trustedCache && entry.badge ? { badge: entry.badge } : {}),
+        });
+        continue;
       }
+      const cw = sameModelConfigWindow(id, config);
+      if (cw) models.set(id, { ...model, context: { contextWindow: cw }, badge: contextWindowBadge(cw) });
+      continue;
     }
+    if (model.badge) continue;
+    const configWindow = sameModelConfigWindow(id, config);
+    if (configWindow === undefined) continue;
+    const trusted = trustedCache ? cached?.get(id)?.badge : null;
+    models.set(id, { ...model, badge: trusted || contextWindowBadge(configWindow) });
   }
   return { models, config, degraded };
 }
@@ -405,6 +489,7 @@ function executionPath(mapHostPath, hostPath) {
 // Read-only path for a historical file or image marker. Any missing lookup, blank value, or error
 // means "no path", so the host path is never surfaced in its place.
 function attachmentReadonlyPath(block, attachments, mapHostPath) {
+  if (!block?.attachment) return '';
   const read = block?.type === 'image'
     ? attachments?.imageHostPath
     : block?.type === 'file' ? attachments?.fileHostPath : undefined;
@@ -477,6 +562,12 @@ function fileMarkerText(block, attachments, mapHostPath) {
   return path ? `${marker}; read-only at ${JSON.stringify(path)}` : marker;
 }
 
+function imageReadonlyText(block, attachments, mapHostPath, fallback = '[image unavailable]') {
+  const path = attachmentReadonlyPath(block, attachments, mapHostPath);
+  if (!path) return fallback;
+  return `[Image ${JSON.stringify(block.attachment?.name || 'image')}; read-only at ${JSON.stringify(path)}]`;
+}
+
 async function toCodexImageInput(block, { attachments, imageDetail, maxBytes, signal }) {
   const detail = imageDetail && imageDetail !== 'auto' ? imageDetail : undefined;
   if (block.attachment) {
@@ -485,7 +576,10 @@ async function toCodexImageInput(block, { attachments, imageDetail, maxBytes, si
         const req = await attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal);
         if (isValidImageResponse(req)) {
           const url = imageDataUrl(req);
-          return { type: 'image', url, ...(detail ? { detail } : {}) };
+          return {
+            image: { type: 'image', url, ...(detail ? { detail } : {}) },
+            notice: imageResizeNotice(block.attachment, req.width, req.height),
+          };
         }
       } catch (err) {
         if (signal?.aborted) throw err;
@@ -493,10 +587,12 @@ async function toCodexImageInput(block, { attachments, imageDetail, maxBytes, si
     }
     if (typeof attachments?.imageHostPath === 'function') {
       const hostPath = attachments.imageHostPath(block.attachment);
-      if (text(hostPath)) return { type: 'localImage', path: hostPath, ...(detail ? { detail } : {}) };
+      if (text(hostPath)) {
+        return { image: { type: 'localImage', path: hostPath, ...(detail ? { detail } : {}) }, notice: '' };
+      }
     }
   } else if (isValidImageUrl(block.url)) {
-    return { type: 'image', url: block.url, ...(detail ? { detail } : {}) };
+    return { image: { type: 'image', url: block.url, ...(detail ? { detail } : {}) }, notice: '' };
   }
   throw codedError('Image attachment could not be loaded for Codex CLI.', 'CODEX_REQUEST_REJECTED');
 }
@@ -509,6 +605,13 @@ function codedError(message, code) {
     failure: Object.freeze({ message, code }),
   });
 }
+
+// A steer request that may already have reached Codex cannot be safely replayed.
+// Keep the caller's message in the DSH inbox and stop this step without auto-retry.
+const steerDeliveryUnconfirmed = () => codedError(
+  'Codex did not confirm delivery of the steering message; it may already have reached the current turn. The message and its attachments remain pending in DSH. Check pending input and tool results before continuing; this step was stopped without retrying the steer.',
+  'CODEX_STEER_UNCONFIRMED',
+);
 
 function splitOversizedHistory(history, itemStrings) {
   let recentChars = 2; // "[]"
@@ -535,7 +638,7 @@ function splitOversizedHistory(history, itemStrings) {
 async function serialize({ messages, system }, { attachments, imageDetail, hasTools, useMcpTools = false, plainSingleUser = false, plainMultiUser = false, signal, mapHostPath } = {}) {
   if (!Array.isArray(messages)) throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
   const maxBytes = perImageMaxBytes(countNonOffloadedImages(messages));
-  const systemText = system ? [system] : [], history = [], imageInputs = [];
+  const systemText = system ? [system] : [], history = [], imageInputs = [], imageNotices = [];
   for (const message of messages) {
     const { role, content, toolCallId, isError } = message ?? {};
     if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(role) || !Array.isArray(content)) {
@@ -557,9 +660,10 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
           if (block.offloaded === true) {
             parts.push(offloadedVisibleText(block.attachment, attachments, mapHostPath, false));
           } else {
-            const codexImage = await toCodexImageInput(block, { attachments, imageDetail, maxBytes, signal });
+            const { image: codexImage, notice } = await toCodexImageInput(block, { attachments, imageDetail, maxBytes, signal });
             const imageIndex = imageInputs.length + 1;
             imageInputs.push(codexImage);
+            imageNotices.push(notice);
             parts.push({ imageIndex, ...(block.attachment?.name ? { name: block.attachment.name } : {}) });
           }
           break;
@@ -647,7 +751,11 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
   if (developerInstructionsWireBytes > MAX_SERIALIZED_WIRE_BYTES) {
     throw codedError(`Developer instructions exceed the ${MAX_SERIALIZED_WIRE_BYTES} byte transport limit (actual ${developerInstructionsWireBytes} bytes escaped). Shorten the system prompt or start a new conversation.`, 'CONTEXT_WINDOW_EXCEEDED');
   }
-  const turnInput = [{ type: 'text', text: turnText, text_elements: [] }, ...imageInputs];
+  const turnInput = [{ type: 'text', text: turnText, text_elements: [] }];
+  for (let i = 0; i < imageInputs.length; i++) {
+    if (imageNotices[i]) turnInput.push({ type: 'text', text: imageNotices[i], text_elements: [] });
+    turnInput.push(imageInputs[i]);
+  }
   // Same accounting for turn/start: the history text and inline images share one escaped RPC line.
   // The text-only envelope is fixed; keep undefined so relay accounting can count exactly if needed.
   const turnInputWireBytes = plainJson && imageInputs.length === 0 && turnText.length * 6 + 128 <= MAX_SERIALIZED_WIRE_BYTES
@@ -816,12 +924,14 @@ async function prepareTrailingToolImages(messages, fromIndex, { attachments, ima
         if (signal?.aborted) throw err;
         converted = null;
       }
-      if (converted?.type === 'image') {
-        aggregateChars += String(converted.url ?? '').length;
+      const image = converted?.image;
+      if (image?.type === 'image') {
+        aggregateChars += String(image.url ?? '').length;
         entries.push({
           inline: true,
           marker,
-          part: { type: 'input_image', image_url: converted.url, ...(converted.detail ? { detail: converted.detail } : {}) },
+          notice: converted?.notice ?? '',
+          part: { type: 'input_image', image_url: image.url, ...(image.detail ? { detail: image.detail } : {}) },
         });
       } else {
         // FunctionCallOutputContentItem and user-message items in injected history have no
@@ -843,41 +953,111 @@ async function prepareTrailingToolImages(messages, fromIndex, { attachments, ima
 
 // DSH appends these source-tagged, user-role reminders after the user's request. SDK
 // callers may lack source; only then accept a complete single-text reminder wrapper.
-const REMINDER_SOURCES = new Set(['agent-instructions', 'runtime-context', 'skill-catalog', 'time-context']);
-function isStandaloneSystemReminder(message) {
+const REMINDER_SOURCES = new Set(['agent-instructions', 'runtime-context', 'skill-catalog', 'skill-invocation', 'time-context']);
+const CONTEXT_FORMS = new Set(['instructions', 'catalog', 'snapshot', 'notice']);
+const EXCLUDED_CONTEXT_SOURCES = new Set(['agent-message', 'subagent-settled']);
+function isStandaloneSystemReminder(message, batchConfirmed = false) {
   if (message?.role !== 'user' || !Array.isArray(message.content)
     || message.content.length !== 1 || message.content[0]?.type !== 'text'
     || typeof message.content[0].text !== 'string') return false;
-  return message.source != null
-    ? REMINDER_SOURCES.has(message.source.kind)
-    : /^<system-reminder>[\s\S]*<\/system-reminder>$/.test(message.content[0].text.trim());
-}
-
-function hasNonOffloadedImage(message) {
-  return message?.role === 'user' && message.content?.some(block => block?.type === 'image' && block.offloaded !== true);
-}
-
-function currentUserTailStart(messages, lastUserIndex) {
-  if (lastUserIndex < 0 || !isStandaloneSystemReminder(messages[lastUserIndex])) return lastUserIndex;
-  let start = lastUserIndex;
-  while (start > 0 && isStandaloneSystemReminder(messages[start])) start--;
-  return hasNonOffloadedImage(messages[start]) ? start : lastUserIndex;
+  const source = message.source;
+  if (source == null) return /^<system-reminder>[\s\S]*<\/system-reminder>$/.test(message.content[0].text.trim());
+  if (REMINDER_SOURCES.has(source.kind)) return true;
+  return batchConfirmed
+    && typeof source.kind === 'string' && source.kind.length > 0
+    && source.kind !== 'user'
+    && !EXCLUDED_CONTEXT_SOURCES.has(source.kind)
+    && !Object.hasOwn(source, 'senderSessionId')
+    && CONTEXT_FORMS.has(source.form);
 }
 
 /**
- * Pre-validate only the tail the fresh-thread path sends: an image-bearing current user request
- * and adjacent standalone reminders (through the legacy serializer, which owns image/transport
- * limits) when the conversation ends in a user turn, otherwise the trailing tool-result images.
- * Historical turns are never serialized here.
+ * Classify the tail of the conversation. A current real user message and the standalone
+ * reminders directly after it are current input, never history to budget-cut. An unfinished tool
+ * round keeps its starting user message, tool steps and trailing reminders together, without
+ * crossing a completed assistant reply, a newer real user request, or an offloaded image.
  */
-async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, useMcpTools, signal, mapHostPath }) {
-  let lastUserIndex = -1;
-  for (let i = 0; i < messages.length; i++) {
-    if (messages[i]?.role === 'user') lastUserIndex = i;
+function classifyFreshTail(messages, admittedUserIds = null) {
+  const batchIds = Array.isArray(admittedUserIds) && admittedUserIds.length > 0
+    ? new Set(admittedUserIds)
+    : null;
+  const batchLastId = batchIds ? admittedUserIds[admittedUserIds.length - 1] : undefined;
+  const hasToolCall = message => message?.role === 'assistant' && Array.isArray(message.content)
+    && message.content.some(block => block?.type === 'tool-call');
+  let batchConfirmed = false;
+  if (batchIds) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (message?.role === 'user' && message.source?.kind === 'user') {
+        batchConfirmed = message.id === batchLastId;
+        break;
+      }
+      if (message?.role === 'tool' || hasToolCall(message)
+        || isStandaloneSystemReminder(message, true)) continue;
+      break;
+    }
   }
-  const lastMessage = messages[messages.length - 1];
-  if (lastMessage?.role === 'user') {
-    const tailMessages = messages.slice(currentUserTailStart(messages, messages.length - 1));
+  // Extend a current user message back only across the contiguous user-role run confirmed by
+  // the host for this step; an assistant/tool boundary always stops it.
+  const batchTailStart = index => {
+    if (!batchIds || messages[index]?.id !== batchLastId) return index;
+    let start = index;
+    for (let i = index - 1; i >= 0 && messages[i]?.role === 'user'; i--) {
+      const message = messages[i];
+      if (batchIds.has(message.id)) start = i;
+      else if (message.source == null || message.source.kind === 'user') break;
+    }
+    return start;
+  };
+  let reminderStart = messages.length;
+  while (reminderStart > 0 && isStandaloneSystemReminder(messages[reminderStart - 1], batchConfirmed)) reminderStart--;
+  const substantiveIndex = reminderStart - 1;
+  const substantive = messages[substantiveIndex];
+  if (substantive?.role === 'user' && !isStandaloneSystemReminder(substantive, batchConfirmed)) {
+    return { kind: 'user', tailStart: batchTailStart(substantiveIndex) };
+  }
+  if (substantive?.role === 'tool' || hasToolCall(substantive)) {
+    let batchRoundStart;
+    for (let i = substantiveIndex; i >= 0; i--) {
+      const message = messages[i];
+      if (message?.role === 'user') {
+        if (!isStandaloneSystemReminder(message, batchConfirmed)) {
+          if (batchConfirmed && message.source?.kind === 'user' && batchIds.has(message.id)) {
+            batchRoundStart = i;
+            continue;
+          }
+          // Only a host-confirmed same-batch tool round may cross earlier tools/reminders and
+          // its own user messages; any other user/unknown message still cuts the round off.
+          if (batchRoundStart !== undefined) {
+            return { kind: 'tool-round', roundStart: batchRoundStart };
+          }
+          return { kind: 'tool-round', roundStart: batchTailStart(i) };
+        }
+        continue;
+      }
+      if (message?.role === 'tool' || hasToolCall(message)) continue;
+      // A completed assistant reply (or any other boundary) ends the round search so an earlier
+      // user request or its images can never be revived.
+      break;
+    }
+    if (batchRoundStart !== undefined) return { kind: 'tool-round', roundStart: batchRoundStart };
+  }
+  if (reminderStart < messages.length) {
+    return { kind: 'reminders', tailStart: reminderStart };
+  }
+  return { kind: 'history', tailStart: messages.length };
+}
+
+/**
+ * Pre-validate only the tail the fresh-thread path sends: the current real user request and
+ * adjacent standalone reminders (through the legacy serializer, which owns image/transport
+ * limits), otherwise the images of an unfinished current tool round. Historical turns are never
+ * serialized here.
+ */
+async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, useMcpTools, signal, mapHostPath, admittedUserIds = null }) {
+  const tailKind = classifyFreshTail(messages, admittedUserIds);
+  if (tailKind.kind === 'user' || tailKind.kind === 'reminders') {
+    const tailMessages = messages.slice(tailKind.tailStart);
     const tail = await serialize({ messages: tailMessages, system: '' }, {
       attachments,
       imageDetail,
@@ -893,20 +1073,17 @@ async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, 
     }
     return { tail, trailingImages: null };
   }
-  if (lastUserIndex < 0) return { tail: null, trailingImages: null };
-  // If the trailing messages continue the last user message's tool round, that user message is
-  // current-turn input too: keep its readable images instead of archiving them as placeholders.
-  // A trailing assistant-only answer stays archival history, as before.
-  const continuesLastTurn = messages.slice(lastUserIndex + 1).some(message =>
-    message?.role === 'tool'
-    || (message?.role === 'assistant' && Array.isArray(message.content) && message.content.some(block => block?.type === 'tool-call')));
-  const fromIndex = continuesLastTurn ? currentUserTailStart(messages, lastUserIndex) : lastUserIndex + 1;
-  return { tail: null, trailingImages: await prepareTrailingToolImages(messages, fromIndex, { attachments, imageDetail, signal }) };
+  if (tailKind.kind === 'tool-round') {
+    // The current user message and the tool results that follow it are still in flight; keep
+    // their readable images instead of archiving them as placeholders.
+    return { tail: null, trailingImages: await prepareTrailingToolImages(messages, tailKind.roundStart, { attachments, imageDetail, signal }) };
+  }
+  return { tail: null, trailingImages: null };
 }
 
 /**
  * Fresh-thread plan: replay the conversation prefix as Responses items and send the current user
- * request through turn/start. Include adjacent standalone reminders only for a non-offloaded image.
+ * request through turn/start together with its adjacent standalone reminders.
  */
 async function planFreshReplay({
   messages,
@@ -921,6 +1098,7 @@ async function planFreshReplay({
   tail = null,
   trailingImages = null,
   mapHostPath,
+  admittedUserIds = null,
 }) {
   const conversation = Array.isArray(messages) ? messages : [];
   for (const message of conversation) validateReplayMessage(message);
@@ -930,25 +1108,25 @@ async function planFreshReplay({
   }
   const developerInstructions = replayInstructions({ system, instructionText, hasTools, useMcpTools });
   const locateAttachment = block => attachmentReadonlyPath(block, attachments, mapHostPath);
-  const lastMessage = rest[rest.length - 1];
-  if (lastMessage?.role !== 'user') {
-    // The conversation ends in a tool/assistant step (for example a plugin restart mid tool loop).
-    // Everything is replayed as items and the turn is nudged to continue without a synthetic
-    // duplicate of any user request.
+  const tailKind = classifyFreshTail(rest, admittedUserIds);
+  if (tailKind.kind === 'tool-round' || tailKind.kind === 'history') {
+    // The conversation ends in an unfinished tool round (possibly followed by host reminders) or
+    // a plain assistant/context step. Everything is replayed as items and the turn is nudged to
+    // continue without duplicating any user request or reminder; the current round is protected.
+    const protectedRound = tailKind.kind === 'tool-round';
     const replay = buildHistoryReplay(rest, {
       contextWindowTokens: contextWindow,
       preserveAll,
       measureKeptTokens: false,
       locateAttachment,
+      ...(protectedRound ? { protectFromMessage: tailKind.roundStart } : {}),
     });
-    let lastUserIndex = -1;
-    for (let i = 0; i < rest.length; i++) {
-      if (rest[i]?.role === 'user') lastUserIndex = i;
+    if (protectedRound) {
+      await inflateTrailingToolImages(replay.items, rest, {
+        bindings: replay.bindings,
+        prepared: trailingImages,
+      });
     }
-    await inflateTrailingToolImages(replay.items, rest, {
-      bindings: replay.bindings,
-      prepared: trailingImages,
-    });
     return {
       developerInstructions,
       historyItems: replay.items,
@@ -957,7 +1135,7 @@ async function planFreshReplay({
       tail: null,
     };
   }
-  const tailStart = currentUserTailStart(rest, rest.length - 1);
+  const tailStart = tailKind.tailStart;
   const tailMessages = rest.slice(tailStart);
   const tailSerialized = tail ?? await serialize({ messages: tailMessages, system: '' }, {
     attachments,
@@ -1031,7 +1209,10 @@ async function inflateTrailingToolImages(items, messages, { bindings = [], prepa
     const parts = [];
     if (keptText.trim()) parts.push({ type: 'input_text', text: keptText });
     for (const entry of entries) {
-      if (entry.inline) parts.push(entry.part);
+      if (entry.inline) {
+        if (entry.notice) parts.push({ type: 'input_text', text: entry.notice });
+        parts.push(entry.part);
+      }
       else if (!keptText.includes(entry.marker)) parts.push(entry.part);
     }
     item.output = parts;
@@ -1049,7 +1230,10 @@ async function inflateTrailingToolImages(items, messages, { bindings = [], prepa
       .join('\n');
     const parts = [];
     for (const entry of entries) {
-      if (entry.inline) parts.push(entry.part);
+      if (entry.inline) {
+        if (entry.notice) parts.push({ type: 'input_text', text: entry.notice });
+        parts.push(entry.part);
+      }
       else if (!keptText.includes(entry.marker)) parts.push(entry.part);
     }
     if (parts.length) item.content.push(...parts);
@@ -2131,7 +2315,7 @@ function digestBlock(block) {
   if (!block || typeof block !== 'object') return block;
   switch (block.type) {
     case 'text': return { text: block.text, type: 'text' };
-    case 'file': return { type: 'file', name: block.attachment?.name, bytes: block.attachment?.bytes };
+    case 'file': return { type: 'file', attachmentId: block.attachment?.attachmentId, name: block.attachment?.name, bytes: block.attachment?.bytes };
     case 'image': return { type: 'image', offloaded: block.offloaded === true, url: block.url, attachment: block.attachment };
     case 'tool-call': {
       const { name, id, arguments: args } = block;
@@ -2388,6 +2572,10 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
   const maxBytes = perImageMaxBytes(imageCount);
   let inlineImageBytes = 0; // Tool-result images share the same per-turn inline budget as the transcript.
   const responses = [];
+  const imageFallbackText = block => {
+    signal?.throwIfAborted?.();
+    return imageReadonlyText(block, attachments, mapHostPath);
+  };
   for (const tc of pendingCalls) {
     const msg = toolByCallId.get(tc.callId);
     const contentItems = [];
@@ -2402,21 +2590,27 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
         } else if (block.attachment && typeof attachments?.readImageRequest === 'function') {
           try {
             const req = await attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal);
+            signal?.throwIfAborted?.();
             if (!isValidImageResponse(req)) throw codedError('Invalid image attachment response.', 'CODEX_REQUEST_REJECTED');
             const imageUrl = imageDataUrl(req);
             const size = Buffer.byteLength(imageUrl);
-            if (inlineImageBytes + size > MAX_INLINE_IMAGE_BYTES) contentItems.push({ type: 'inputText', text: '[image unavailable]' });
-            else { inlineImageBytes += size; contentItems.push({ type: 'inputImage', imageUrl }); }
+            if (inlineImageBytes + size > MAX_INLINE_IMAGE_BYTES) contentItems.push({ type: 'inputText', text: imageFallbackText(block) });
+            else {
+              const notice = imageResizeNotice(block.attachment, req.width, req.height);
+              if (notice) contentItems.push({ type: 'inputText', text: notice });
+              inlineImageBytes += size;
+              contentItems.push({ type: 'inputImage', imageUrl });
+            }
           } catch (err) {
-            if (signal?.aborted) throw err;
-            contentItems.push({ type: 'inputText', text: '[image unavailable]' });
+            if (signal?.aborted) throw signal.reason ?? err;
+            contentItems.push({ type: 'inputText', text: imageFallbackText(block) });
           }
         } else if (isValidImageUrl(block.url)) {
           const size = Buffer.byteLength(block.url);
-          if (inlineImageBytes + size > MAX_INLINE_IMAGE_BYTES) contentItems.push({ type: 'inputText', text: '[image unavailable]' });
+          if (inlineImageBytes + size > MAX_INLINE_IMAGE_BYTES) contentItems.push({ type: 'inputText', text: imageFallbackText(block) });
           else { inlineImageBytes += size; contentItems.push({ type: 'inputImage', imageUrl: block.url }); }
         } else {
-          contentItems.push({ type: 'inputText', text: '[image unavailable]' });
+          contentItems.push({ type: 'inputText', text: imageFallbackText(block) });
         }
       }
     }
@@ -2461,7 +2655,7 @@ function closeThroughBridge(opened, bridge, routeToken, relayUpstream) {
   };
 }
 
-export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null, enterStep = null, mapHostPath = null, toolBatchSettleMs = 40, toolBatchMaxMs = 300, toolUsageWaitMs = 0 }) {
+export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null, enterStep = null, mapHostPath = null, onModelsUpdated = null, toolBatchSettleMs = 40, toolBatchMaxMs = 300, toolUsageWaitMs = 0 }) {
   let cache, lastGood, shared, sharedKey; // Only successful metadata, never authority to generate.
   let catalogEpoch = 0;
   let disposed = false;
@@ -2699,6 +2893,10 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       closing.push(...drainWarmPool());
       return Promise.allSettled(closing).then(() => {});
     }
+    async disposeSession(sessionId) {
+      if (typeof sessionId !== 'string' || !sessionId) return;
+      await closeEntry(takeParked(sessionId));
+    }
     providerInfo() { return { id: PROVIDER, name: 'Codex CLI Native' }; }
     providerRetryPolicy() { return retryPolicy; }
     imageRequestTarget(_provider, _model, _image) { return { ...IMAGE_REQUEST_TARGET }; }
@@ -2743,7 +2941,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         if (isCustomProvider(entry.config)) found = fallbackModel(model, entry.config);
         else throw codedError(`Model not advertised by this Codex CLI (${model}). Refresh models and select an available one.`, 'CODEX_MODEL_NOT_FOUND');
       }
-      const { fastTier, hidden, ...resolved } = found;
+      const { fastTier, hidden, badge, ...resolved } = found;
       return structuredClone(resolved);
     }
     imageRequestPricing(provider, model) {
@@ -2891,6 +3089,9 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         ? enterStep({ sessionId, signal, options, followUpMode: prefs.followUpMode })
         : null;
       let leaseReleased = false;
+      // Seal only this DSH step's live steer entry; canResume's internal turn/steer stays available.
+      let steerSealed = false;
+      let steerPrepare;
       const steered = [];
       const storedFingerprint = kind => {
         const messages = steered.length ? [...options.messages, ...steered] : options.messages;
@@ -2905,43 +3106,75 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       const releaseStepLease = async toolsPending => {
         if (!stepLease || leaseReleased) return;
         leaseReleased = true;
-        await stepLease.close?.(toolsPending === true);
+        steerPrepare?.abort();
+        let closing;
+        try { closing = Promise.resolve(stepLease.close?.(toolsPending === true)); }
+        catch (error) { closing = Promise.reject(error); }
+        // A cancellation must not wait for confirmation or the RPC timeout; the
+        // watcher's own close still finishes when its sender settles.
+        closing.catch(() => {});
+        try {
+          await raceAbort(closing, signal);
+        } catch (error) {
+          if (!signal.aborted) throw error;
+        }
       };
       // Bind only after this turn's start/resume has converged and its id is fixed. The
       // callback confirms only a matching turn/steer receipt; everything else leaves the
-      // message with the host. A late or torn-down lease always rejects.
+      // message with the host, and uncertain delivery fails this step without retry.
       const bindStepSteer = () => {
         if (!stepLease || typeof stepLease.bindSteer !== 'function') return;
         const expectedTurnId = mail?.currentTurnId?.();
         const ownerMail = mail, ownerClient = client, ownerThread = threadId;
-        if (!text(expectedTurnId) || !ownerClient || !text(ownerThread) || leaseReleased || signal.aborted) return;
+        if (!text(expectedTurnId) || typeof ownerClient?.request !== 'function' || !text(ownerThread) || leaseReleased || signal.aborted) return;
+        const failUnconfirmed = (message, isCurrent) => {
+          if (signal.aborted) return false;
+          if (typeof isCurrent !== 'function' || !isCurrent(message)) return false;
+          if (ownerMail.currentTurnId?.() !== expectedTurnId) return false;
+          controller.abort(steerDeliveryUnconfirmed());
+          return true;
+        };
         try {
-          stepLease.bindSteer(async message => {
-            if (leaseReleased || signal.aborted || !message || message.role !== 'user' || !Array.isArray(message.content)) return false;
+          stepLease.bindSteer(async (message, isCurrent) => {
+            if (steerSealed || leaseReleased || signal.aborted || !message || message.role !== 'user' || !Array.isArray(message.content)) return false;
             if (ownerMail.isClosed() || ownerMail.hasFailure() || ownerMail.currentTurnId?.() !== expectedTurnId) return false;
             let serialized;
+            steerPrepare ??= new AbortController();
+            const prepareSignal = AbortSignal.any([signal, steerPrepare.signal]);
             try {
-              serialized = await serialize({ messages: [message], system: '' }, {
+              serialized = await raceAbort(serialize({ messages: [message], system: '' }, {
                 attachments,
                 imageDetail: prefs.imageDetail,
                 hasTools,
                 useMcpTools: useMcpBridge,
                 plainSingleUser: true,
-                signal,
+                signal: prepareSignal,
                 mapHostPath,
-              });
+              }), prepareSignal);
             } catch { return false; }
             // turn/steer sends input only; the overflow section exists only in developerInstructions.
             if (!serialized || serialized.overflowed) return false;
-            if (leaseReleased || signal.aborted || ownerMail.isClosed() || ownerMail.hasFailure() || ownerMail.currentTurnId?.() !== expectedTurnId) return false;
+            // Sealing can happen while serialization awaits attachments: never submit an RPC afterwards.
+            if (steerSealed || leaseReleased || signal.aborted || ownerMail.isClosed() || ownerMail.hasFailure() || ownerMail.currentTurnId?.() !== expectedTurnId) return false;
+            // Recheck the live inbox object after async preparation: a withdrawn or
+            // same-id edited message must not be sent, and the replacement stays queued.
+            if (typeof isCurrent === 'function' && !isCurrent(message)) return false;
             try {
               const receipt = await ownerClient.request('turn/steer', { threadId: ownerThread, expectedTurnId, input: serialized.input });
               // The receipt settles an already-sent steer even if close() set leaseReleased
               // meanwhile: confirming it lets the host dedupe the inbox copy instead of resending.
-              if (receipt?.turnId !== expectedTurnId) return false;
+              if (receipt?.turnId !== expectedTurnId) {
+                failUnconfirmed(message, isCurrent);
+                return false;
+              }
               steered.push(message);
               return true;
-            } catch { return false; }
+            } catch (error) {
+              // unsent and explicit RPC rejection cannot have applied input; keep the
+              // existing safe path. Anything else after the write may have been applied.
+              if (error?.unsent !== true && error?.code !== 'CODEX_REQUEST_REJECTED') failUnconfirmed(message, isCurrent);
+              return false;
+            }
           });
         } catch { /* binding is best-effort; the host keeps unconfirmed input */ }
       };
@@ -3337,14 +3570,22 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           // actually waits on an attachment image, or once preparation has completed.
           let prepareAttachments = attachments;
           if (typeof attachments?.readImageRequest === 'function') {
-            prepareAttachments = Object.create(attachments);
-            prepareAttachments.readImageRequest = (...args) => {
-              const pending = attachments.readImageRequest(...args);
-              launchAcquisition();
-              return pending;
+            prepareAttachments = {
+              readImageRequest: (...args) => {
+                const pending = attachments.readImageRequest(...args);
+                launchAcquisition();
+                return pending;
+              },
             };
-            if (typeof attachments.imageHostPath === 'function') {
-              prepareAttachments.imageHostPath = (...args) => attachments.imageHostPath(...args);
+            for (const name of ['imageHostPath', 'fileHostPath']) {
+              let method;
+              Object.defineProperty(prepareAttachments, name, { get() {
+                if (method === undefined) {
+                  const value = attachments[name];
+                  method = typeof value === 'function' ? value.bind(attachments) : null;
+                }
+                return method ?? undefined;
+              } });
             }
           }
           const preparePromise = (async () => {
@@ -3361,6 +3602,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 useMcpTools: useMcpBridge,
                 signal,
                 mapHostPath,
+                admittedUserIds: stepLease?.admittedUserIds,
               });
               return { replayTail: { tail: prepared.tail, trailingImages: prepared.trailingImages } };
             }
@@ -3413,7 +3655,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           const key = currentKey();
           let models;
           if (cache && cache.key === key && cache.until > Date.now() && cache.models.has(model)
-            && sameCatalogProvider(client.config, cache.config)) {
+            && sameCatalogConfig(client.config, cache.config)) {
             const account = await readAccount(client);
             if (!isAccountReady(account, client.config)) { cache = undefined; throw codedError(loginMessage, 'AUTH'); }
             models = cache.models;
@@ -3470,6 +3712,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 tail: prepared.replayTail.tail,
                 trailingImages: prepared.replayTail.trailingImages,
                 mapHostPath,
+                admittedUserIds: stepLease?.admittedUserIds,
               };
               let plan = await planFreshReplay(planOptions);
               if (plan.replay?.preservedAll) {
@@ -3591,14 +3834,21 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               const cw = validContextWindow(contextWindow);
               if (!cw || catalogEpoch !== streamCatalogEpoch || !streamModels?.has(model)) return;
               const entry = streamModels.get(model);
-              if (!entry || entry.provider !== PROVIDER || entry.id !== model
-                || entry.context?.contextWindow !== undefined) return;
+              if (!entry || entry.provider !== PROVIDER || entry.id !== model || entry.hidden === true
+                || (entry.context?.contextWindow !== undefined && entry.badge !== undefined)) return;
               if (streamCatalogKey === null || cache?.models !== streamModels
+                || cache.until <= Date.now()
                 || currentKey() !== streamCatalogKey || !sameCatalogProvider(cache.config, client.config)) return;
               // Replace cache.models with a private copy: lastGood.models may share the old
               // map and must not inherit this provider's learned window across a switch.
-              streamModels = new Map(streamModels).set(model, { ...entry, context: { ...entry.context, contextWindow: cw } });
+              const badge = entry.badge === undefined ? contextWindowBadge(cw) : undefined;
+              streamModels = new Map(streamModels).set(model, {
+                ...entry,
+                ...(entry.context?.contextWindow === undefined ? { context: { ...entry.context, contextWindow: cw } } : {}),
+                ...(badge === undefined ? {} : { badge }),
+              });
               cache.models = streamModels;
+              if (badge) onModelsUpdated?.();
             } catch { /* optional catalog metadata must not affect the turn */ }
           },
           // billion-context markers only exist when this turn actually runs through the relay.
@@ -3610,13 +3860,104 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           },
         });
         let outcome;
-        for (;;) {
-          const next = await gen.next();
-          if (next.done) { outcome = next.value; break; }
-          signal.throwIfAborted();
-          resetIdle();
-          if (next.value?.type === 'usage') stepLease?.recordUsage?.(next.value.usage, latestPrompt);
-          yield next.value;
+        let steerGate;
+        let nextChunk;
+        const held = [];
+        let heldChars = 0;
+        const HELD_MAX_CHUNKS = 256;
+        const HELD_MAX_CHARS = 1024 * 1024;
+        const heldWeight = chunk => (typeof chunk?.text === 'string' ? chunk.text.length : 0)
+          + (typeof chunk?.argumentsDelta === 'string' ? chunk.argumentsDelta.length : 0)
+          + (typeof chunk?.block?.text === 'string' ? chunk.block.text.length : 0)
+          + (typeof chunk?.block?.arguments === 'string' ? chunk.block.arguments.length : 0);
+        const takeHeld = function* () {
+          for (const chunk of held) yield chunk;
+          held.length = 0;
+          heldChars = 0;
+        };
+        let loopDone = false;
+        let loopFailed = false;
+        try {
+          for (;;) {
+            let next;
+            if (steerGate) {
+              if (held.length >= HELD_MAX_CHUNKS || heldChars >= HELD_MAX_CHARS) {
+                await raceAbort(steerGate, signal);
+                steerGate = undefined;
+                signal.throwIfAborted();
+                yield* takeHeld();
+                continue;
+              }
+              nextChunk ??= gen.next();
+              const raced = await raceAbort(Promise.race([
+                steerGate.then(() => ({ gate: true })),
+                nextChunk.then(value => ({ value }), error => ({ error })),
+              ]), signal);
+              if (raced.gate) {
+                steerGate = undefined;
+                signal.throwIfAborted();
+                yield* takeHeld();
+                continue;
+              }
+              nextChunk = undefined;
+              if (raced.error) throw raced.error;
+              next = raced.value;
+            } else {
+              next = await (nextChunk ?? gen.next());
+              nextChunk = undefined;
+            }
+            if (next.done) {
+              if (steerGate) {
+                await raceAbort(steerGate, signal);
+                steerGate = undefined;
+                signal.throwIfAborted();
+                yield* takeHeld();
+              }
+              outcome = next.value;
+              break;
+            }
+            signal.throwIfAborted();
+            resetIdle();
+            const chunk = next.value;
+            if (chunk?.type === 'usage') {
+              stepLease?.recordUsage?.(chunk.usage, latestPrompt);
+              yield chunk;
+              continue;
+            }
+            if (!steerSealed && chunk?.type === 'block-start') {
+              // The first block (text, reasoning, or tool-call) is the host-visible
+              // anchor. Seal before yielding it; cancel only a steer still preparing
+              // its RPC. A synchronous/no-confirmation seal does not prefetch output.
+              steerSealed = true;
+              steerPrepare?.abort();
+              if (typeof stepLease?.sealSteer === 'function') {
+                const steering = stepLease.sealSteer();
+                if (steering && typeof steering.then === 'function') {
+                  steerGate = Promise.resolve(steering).then(() => {}, () => {});
+                }
+              }
+            }
+            if (steerGate) {
+              held.push(chunk);
+              heldChars += heldWeight(chunk);
+              continue;
+            }
+            yield chunk;
+          }
+          loopDone = true;
+        } catch (error) {
+          loopFailed = true;
+          throw error;
+        } finally {
+          if (!loopDone) {
+            // A consumer return must wake an outstanding read-ahead read and
+            // let cancellation release the lease instead of awaiting its RPC.
+            if (!loopFailed) controller.abort();
+            if (nextChunk) {
+              await nextChunk.catch(() => {});
+              nextChunk = undefined;
+            }
+          }
         }
         await releaseStepLease(outcome?.kind === 'tool-calls');
         signal.throwIfAborted();

@@ -82,9 +82,13 @@ export function historyBudgetTokens(contextWindowTokens) {
 /** Bound injected history by the current turn's text so history and request fit the window. */
 export function historyBudgetForCurrentTurn(contextWindowTokens, turnText) {
   const window = positiveInteger(contextWindowTokens) ?? 200_000;
-  const heuristic = historyBudgetTokens(window);
   const room = window - RESERVED_TOKENS - estimateTokens(typeof turnText === 'string' ? turnText : '');
-  return clamp(Math.min(heuristic, room), MIN_BUDGET_TOKENS, MAX_BUDGET_TOKENS);
+  return boundedHistoryBudget(room, historyBudgetTokens(window));
+}
+
+/** Keep history at its floor without exceeding the caller's existing budget. */
+function boundedHistoryBudget(roomTokens, ceilingTokens) {
+  return Math.min(ceilingTokens, Math.max(MIN_BUDGET_TOKENS, roomTokens));
 }
 
 function elideMarker(removed, original) {
@@ -407,6 +411,17 @@ function unitTokens(unit) {
   return unit.items.reduce((total, item) => total + itemTokens(item), 0);
 }
 
+// Does the pre-trim replay fit the current budget? Stop once it cannot, so a huge older
+// history is not priced in full just to answer this question.
+function fitsReplayBudget(units, budget, end = units.length) {
+  let total = 0;
+  for (let i = end - 1; i >= 0; i--) {
+    total += unitTokens(units[i]);
+    if (total > budget) return false;
+  }
+  return true;
+}
+
 // Per-item callers pass a ceiling of at least 400. Fair-share may pass 64, which still fits an error prefix, the original-length marker, and a tail.
 function elideTextToTokens(text, ceilingTokens) {
   const len = text.length;
@@ -666,6 +681,7 @@ export function buildHistoryReplay(messages, {
   maxChars = MAX_REPLAY_CHARS,
   measureKeptTokens = true,
   locateAttachment,
+  protectFromMessage = null,
 } = {}) {
   const windowTokens = positiveInteger(contextWindowTokens) ?? 200_000;
   const units = buildHistoryUnits(messages, { locateAttachment });
@@ -692,20 +708,18 @@ export function buildHistoryReplay(messages, {
       totalChars,
     };
   }
-  const budget = positiveInteger(budgetTokens) ?? historyBudgetTokens(windowTokens);
+  let budget = positiveInteger(budgetTokens) ?? historyBudgetTokens(windowTokens);
+  const explicitProtect = Number.isInteger(protectFromMessage) && protectFromMessage >= 0;
+  const safeWindowTokens = Math.max(0, windowTokens - RESERVED_TOKENS);
   const ceiling = Math.max(400, Math.floor(budget * ITEM_CEILING_FRACTION));
-  let anyElided = false;
-  for (const unit of units) {
-    // Every text estimate is non-negative, so an oversized text already implies an oversized unit.
-    // A unit over the ceiling only in aggregate never triggered elision either.
-    anyElided = trimOversizedUnit(unit, ceiling) || anyElided;
-  }
-  // A trailing call-batch is the newest turn's tool activity; the user message(s) immediately
-  // before it are the request that produced those tools. Protect that suffix from being dropped
-  // just because the batch alone exceeds the budget. Any other ending keeps the old retention.
+  // When the caller names the current round's starting message, that suffix is protected from the
+  // history budget and its own user text is not mistaken for an oversized historical item.
   let protectFrom = units.length;
   const newestUnit = units[units.length - 1];
-  if (newestUnit?.kind === 'call-batch') {
+  if (explicitProtect) {
+    const index = units.findIndex(unit => unit.firstMessage >= protectFromMessage);
+    protectFrom = index < 0 ? units.length : index;
+  } else if (newestUnit?.kind === 'call-batch') {
     let start = units.length - 1;
     while (start > 0 && units[start - 1].kind === 'call-batch') start -= 1;
     while (
@@ -715,7 +729,38 @@ export function buildHistoryReplay(messages, {
     ) start -= 1;
     protectFrom = start;
   }
-  if (protectFrom < units.length) {
+  let allFit;
+  if (explicitProtect && protectFrom < units.length) {
+    // The protected current round is already counted in keptTokens below. Deduct it once from the
+    // real-window room to bound only the *remaining* history with the same floor as an ordinary
+    // request (never exceeding the original budget), then turn that allowance back into a total
+    // cap so the retention loop and this fit check never count the same tokens twice.
+    let protectedTokens = 0;
+    for (let i = protectFrom; i < units.length; i++) protectedTokens += unitTokens(units[i]);
+    budget = protectedTokens + boundedHistoryBudget(safeWindowTokens - protectedTokens, budget);
+    allFit = fitsReplayBudget(units, budget - protectedTokens, protectFrom);
+  } else {
+    allFit = fitsReplayBudget(units, budget);
+  }
+  let anyElided = false;
+  // The per-item ceiling only protects room for the rest of the history. When every unit already
+  // fits the current budget, do not pre-emptively elide a large result or degrade its call pair.
+  if (!allFit) {
+    for (let i = 0; i < units.length; i++) {
+      const unit = units[i];
+      // The explicitly protected current round (current request + unfinished tool results +
+      // trailing reminders) is never rewritten for the history budget or token estimates; only
+      // the physical RPC/transport limits and the host's real errors may reject it.
+      if (explicitProtect && i >= protectFrom) continue;
+      // Every text estimate is non-negative, so an oversized text already implies an oversized unit.
+      // A unit over the ceiling only in aggregate never triggered elision either.
+      anyElided = trimOversizedUnit(unit, ceiling) || anyElided;
+    }
+  }
+  // A trailing call-batch is the newest turn's tool activity; the user message(s) immediately
+  // before it are the request that produced those tools. Protect that suffix from being dropped
+  // just because the batch alone exceeds the budget. Any other ending keeps the old retention.
+  if (!allFit && !explicitProtect && protectFrom < units.length) {
     // Reserve what the newest batch cannot shed: its fixed items plus the 64-token floor
     // fairShareNewestBatch applies per output. Shrink protected user text in place so its
     // userMessageSourceIndex item identity survives, and only down to that same 64-token floor.

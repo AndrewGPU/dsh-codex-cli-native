@@ -18,11 +18,12 @@ function host(initial = {}) {
     session: { append: (type, message, opts) => logs.push({ type, message, opts }) },
     inbox: {
       get nextTurn() { return q['next-turn']; }, get nextStep() { return q['next-step']; },
-      append(target, message) { if (fail === target) throw new Error('append failed'); q[target].push(message); emit(message); },
+      // Session appends snapshot the payload, so a queued append never keeps the caller's object.
+      append(target, message) { if (fail === target) { fail = undefined; throw new Error('append failed'); } const copy = structuredClone(message); q[target].push(copy); emit(copy); },
       remove(id) { const at = locate(id); if (!at) return false; q[at.target].splice(at.index, 1); return true; },
-      splice(target, start, count, inserted) { q[target].splice(start, count, ...inserted); inserted.forEach(m => emit(m)); },
-      replace(id, message) { const at = locate(id); if (!at) return false; q[at.target].splice(at.index, 1, message); emit(message); return true; },
-      failNextAppend() { fail = 'next-turn'; },
+      splice(target, start, count, inserted) { const copies = inserted.map(message => structuredClone(message)); q[target].splice(start, count, ...copies); copies.forEach(m => emit(m)); },
+      replace(id, message) { const at = locate(id); if (!at) return false; const copy = structuredClone(message); q[at.target].splice(at.index, 1, copy); emit(copy); return true; },
+      failNextAppend(target = 'next-turn') { fail = target; },
     },
   };
   const ctx = { logger: { warn() {} }, on(name, listener) { (listeners.get(name) ?? listeners.set(name, new Set()).get(name)).add(listener); return () => listeners.get(name).delete(listener); } };
@@ -33,14 +34,28 @@ test('queue: routes new user input, restores a failed move, and releases on clos
   const oldStep = msg('old-step'), oldTurn = msg('old-turn'), model = msg('model', 'context', 'model');
   const h = host({ nextStep: [oldStep], nextTurn: [oldTurn] });
   const w = watchFollowUps(h.ctx, { agent: h.agent, mode: 'queue' });
+  let sends = 0;
+  w.bind(() => { sends++; return true; });
   h.insert('next-step', msg('a')); h.emit(msg('alien'), {}); h.insert('next-step', model); h.insert('next-step', msg('b'));
   assert.deepEqual(h.q['next-step'], [oldStep, model]);
   assert.deepEqual(h.q['next-turn'], [oldTurn, msg('a'), msg('b')]);
+  const steered = msg('steered', 'manual steer');
+  steered.content.push({ type: 'image', attachment: { attachmentId: 'img_1', mediaType: 'image/png' } });
+  h.insert('next-turn', steered);
+  h.agent.inbox.remove(steered.id);
+  h.agent.inbox.append('next-step', steered);
+  await flush();
+  assert.deepEqual(h.q['next-step'], [oldStep, model, steered], 'host steer keeps its attachment and lane');
+  assert.deepEqual(h.q['next-turn'], [oldTurn, msg('a'), msg('b')], 'other queued items keep their order');
+  assert.equal(sends, 0, 'queue mode never calls the live steer sender');
+  assert.equal(w.seal(), undefined, 'queue never exposes a seal wait');
+  h.insert('next-step', msg('c'));
+  assert.deepEqual(h.q['next-turn'], [oldTurn, msg('a'), msg('b'), msg('c')], 'seal does not affect queue');
   h.agent.inbox.failNextAppend();
   const stuck = msg('stuck');
   h.insert('next-step', stuck);
-  assert.deepEqual(h.q['next-step'], [oldStep, model, stuck], 'failed move restored in place');
-  assert.deepEqual(h.q['next-turn'], [oldTurn, msg('a'), msg('b')]);
+  assert.deepEqual(h.q['next-step'], [oldStep, model, steered, stuck], 'failed move restored in place');
+  assert.deepEqual(h.q['next-turn'], [oldTurn, msg('a'), msg('b'), msg('c')]);
   await w.close(); await w.close();
   assert.equal(h.listeners.get('agent/inbox/inserted').size, 0, 'close is idempotent');
   h.insert('next-step', msg('late'));
@@ -53,13 +68,13 @@ test('steer: waits for bind, confirms one at a time, and leaves failed input to 
   h.insert('next-step', a); h.insert('next-turn', b); h.insert('next-step', model);
   assert.deepEqual(h.logs, []);
   const ga = gate(), gb = gate(), seen = [];
-  w.bind(m => { seen.push(m.id); return m === a ? ga.promise : gb.promise; });
+  w.bind(m => { seen.push(m.id); return m.id === a.id ? ga.promise : gb.promise; });
   await flush();
-  assert.deepEqual(seen, ['a']); assert.deepEqual(h.q['next-step'], [a, model]);
+  assert.deepEqual(seen, ['a']); assert.deepEqual(h.q['next-step'], [a, b, model]);
   ga.resolve(true); await flush();
   assert.deepEqual(seen, ['a', 'b']);
   assert.deepEqual(h.logs, [{ type: 'user/message', message: a, opts: { surfaceOp: 'append' } }]);
-  assert.deepEqual(h.q['next-turn'], [b]);
+  assert.deepEqual(h.q['next-step'], [b, model]); assert.deepEqual(h.q['next-turn'], []);
   h.emit(a); gb.resolve(true); await flush();
   assert.deepEqual(seen, ['a', 'b']); assert.deepEqual(h.logs.map(l => l.message), [a, b]);
   await w.close();
@@ -72,6 +87,99 @@ test('steer: waits for bind, confirms one at a time, and leaves failed input to 
     assert.equal(calls, 1, 'a rejection stops this step');
     assert.deepEqual(f.q['next-step'], [msg('x'), msg('y')]); assert.deepEqual(f.logs, []);
   }
+});
+
+test('steer: input keeps insertion order across queues, and seal waits only for an in-flight confirmation', async () => {
+  const h = host(), a = msg('a'), b = msg('b'), c = msg('c'), ga = gate(), seen = [];
+  const w = watchFollowUps(h.ctx, { agent: h.agent, mode: 'steer' });
+  w.bind((m, isCurrent) => { seen.push(m.id); assert.equal(isCurrent(m), true); return m.id === a.id ? ga.promise : true; });
+  h.insert('next-turn', a); h.insert('next-step', b); h.insert('next-turn', c);
+  assert.deepEqual(h.q['next-step'], [a, b, c], 'new input is ordered by insertion, not by queue');
+  assert.deepEqual(h.q['next-turn'], []);
+  await flush();
+  let sealDone = false;
+  const sealing = w.seal().then(() => { sealDone = true; });
+  assert.deepEqual(seen, ['a'], 'only the in-flight steer was sent');
+  await flush();
+  assert.equal(sealDone, false, 'seal waits for the in-flight steer confirmation');
+  assert.deepEqual(h.logs, []);
+  h.insert('next-step', msg('d')); h.insert('next-turn', msg('e'));
+  assert.deepEqual(h.q['next-step'], [a, b, c, msg('d'), msg('e')]);
+  assert.deepEqual(seen, ['a'], 'sealed watcher starts no new steer');
+  ga.resolve(true); await sealing;
+  assert.deepEqual(h.logs.map(l => l.message), [a]);
+  assert.deepEqual(h.q['next-step'], [b, c, msg('d'), msg('e')]);
+  await w.close();
+
+  // A failed in-flight steer keeps its place ahead of every later input.
+  const f = host(), x = msg('x'), y = msg('y'), gx = gate();
+  const wf = watchFollowUps(f.ctx, { agent: f.agent, mode: 'steer' });
+  wf.bind(m => m.id === x.id ? gx.promise : true);
+  f.insert('next-turn', x); f.insert('next-step', y);
+  assert.deepEqual(f.q['next-step'], [x, y]);
+  await flush();
+  const failing = wf.seal();
+  gx.resolve(false); await failing;
+  assert.deepEqual(f.q['next-step'], [x, y]); assert.deepEqual(f.logs, []);
+  f.insert('next-turn', msg('z'));
+  assert.deepEqual(f.q['next-step'], [x, y, msg('z')]);
+  await wf.close();
+
+  // Moving snapshots the message; a later edit still replaces that live queue copy.
+  const r = host(), rx = msg('rx'), gr = gate();
+  const wr = watchFollowUps(r.ctx, { agent: r.agent, mode: 'steer' });
+  wr.bind(() => gr.promise);
+  r.insert('next-turn', rx); await flush();
+  assert.deepEqual(r.q['next-step'], [rx]);
+  r.agent.inbox.replace('rx', msg('rx', 'edited'));
+  gr.resolve(true); await flush();
+  assert.deepEqual(r.logs, []); assert.deepEqual(r.q['next-step'], [msg('rx', 'edited')]);
+  await wr.close();
+
+  // A same-id edit while pending keeps its slot and sends the edited live object.
+  const e = host(), ea = msg('ea', 'old'), eb = msg('eb');
+  const we = watchFollowUps(e.ctx, { agent: e.agent, mode: 'steer' });
+  e.insert('next-step', ea); e.insert('next-step', eb);
+  e.agent.inbox.replace('ea', msg('ea', 'edited'));
+  const editOrder = [];
+  we.bind(m => { editOrder.push(`${m.id}:${m.content[0].text}`); return true; });
+  await flush();
+  assert.deepEqual(editOrder, ['ea:edited', 'eb:eb']);
+  assert.deepEqual(e.logs.map(l => l.message), [msg('ea', 'edited'), eb]);
+  await we.close();
+
+  // Editing the in-flight message stops later input from being steered past the replacement.
+  const g2 = host(), ga2 = msg('ga', 'old'), gb2 = msg('gb'), gg = gate(), sent = [];
+  const wg = watchFollowUps(g2.ctx, { agent: g2.agent, mode: 'steer' });
+  let check, bound;
+  wg.bind((m, isCurrent) => { bound = m; check = isCurrent; sent.push(m.id); return m.id === 'ga' ? gg.promise : true; });
+  g2.insert('next-step', ga2); await flush(); g2.insert('next-step', gb2);
+  assert.equal(check(bound), true, 'the bound queue object is current before the edit');
+  g2.agent.inbox.replace('ga', msg('ga', 'edited'));
+  assert.equal(check(bound), false, 'the edited-away object is no longer current');
+  gg.resolve(true); await flush();
+  assert.deepEqual(sent, ['ga']);
+  assert.deepEqual(g2.q['next-step'], [msg('ga', 'edited'), gb2]);
+  assert.deepEqual(g2.logs, []);
+  await wg.close();
+
+  // If the next-step move itself fails, the restored input keeps later input behind it.
+  const s = host();
+  s.agent.inbox.failNextAppend('next-step');
+  const ws = watchFollowUps(s.ctx, { agent: s.agent, mode: 'steer' });
+  s.insert('next-turn', msg('h')); s.insert('next-step', msg('i'));
+  assert.deepEqual(s.q['next-turn'], [msg('h'), msg('i')]); assert.deepEqual(s.q['next-step'], []);
+  await ws.close();
+
+  // Cancellation must not leave seal waiting on an unsettled steer.
+  const k = host(), kc = new AbortController(), gk = gate();
+  const wk = watchFollowUps(k.ctx, { agent: k.agent, mode: 'steer', signal: kc.signal });
+  wk.bind(() => gk.promise);
+  k.insert('next-step', msg('w')); await flush();
+  const cancelling = wk.seal();
+  kc.abort(); await cancelling;
+  assert.deepEqual(k.q['next-step'], [msg('w')]);
+  gk.resolve(false); await wk.close();
 });
 
 test('steer: replacement and abort/close races keep input and never record stale messages', async () => {
@@ -101,15 +209,20 @@ test('close(true): each mode routes new user input until this session emits step
   await wq.close(true);
   q.insert('next-step', msg('a'));
   assert.deepEqual(q.q['next-turn'], [msg('a')]); assert.deepEqual(q.q['next-step'], []);
-  q.insert('next-turn', msg('host'));
-  assert.deepEqual(q.q['next-turn'], [msg('a'), msg('host')]);
+  const gapHost = msg('host');
+  q.insert('next-turn', gapHost);
+  assert.deepEqual(q.q['next-turn'], [msg('a'), gapHost]);
+  q.agent.inbox.remove(gapHost.id);
+  q.agent.inbox.append('next-step', gapHost);
+  assert.deepEqual(q.q['next-step'], [gapHost], 'a host steer during the tools gap stays in next-step');
+  assert.deepEqual(q.q['next-turn'], [msg('a')]);
   q.fire('session/event', { session: {} }, { type: 'step/end' });
   q.insert('next-step', msg('b'));
-  assert.deepEqual(q.q['next-turn'], [msg('a'), msg('host'), msg('b')], 'another session does not release');
+  assert.deepEqual(q.q['next-turn'], [msg('a'), msg('b')], 'another session does not release');
   q.fire('session/event', q.agent.session, { type: 'step/end' });
   assert.equal(q.listeners.get('session/event').size, 0); assert.equal(q.listeners.get('agent/inbox/inserted').size, 0);
   q.insert('next-step', msg('after-step'));
-  assert.deepEqual(q.q['next-step'], [msg('after-step')]); assert.equal(q.q['next-turn'].length, 3);
+  assert.deepEqual(q.q['next-step'], [gapHost, msg('after-step')]); assert.equal(q.q['next-turn'].length, 2);
 
   const s = host(), ws = watchFollowUps(s.ctx, { agent: s.agent, mode: 'steer' });
   let sends = 0;

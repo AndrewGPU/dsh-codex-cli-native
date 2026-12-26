@@ -278,16 +278,19 @@ test('replay bindings identify each output by its own source message, not by cal
 });
 
 test('mixed tool arguments at the item ceiling stay paired, but one token over degrades', () => {
+  // Older messages make the total exceed the 1,000-token budget, so the 400-token item ceiling applies.
+  const older = () => [user('旧'.repeat(300)), user('旧'.repeat(300))];
   const build = suffix => buildHistoryReplay([
+    ...older(),
     assistantCalls(call('c1', 'read', JSON.stringify({ x: '中'.repeat(378) + suffix }))),
     toolResult('c1', 'ok'),
-  ], { budgetTokens: 1_000 }); // Per-item ceiling: 400 tokens, even though the pair costs more.
+  ], { budgetTokens: 1_000 });
   const exact = build('ab');
   assert.equal(exact.anyElided, false);
-  assert.deepEqual(exact.items.map(item => item.type), ['function_call', 'function_call_output']);
+  assert.deepEqual(exact.items.slice(-2).map(item => item.type), ['function_call', 'function_call_output']);
   const oversized = build('abc');
   assert.equal(oversized.anyElided, true);
-  assert.deepEqual(oversized.items.map(item => item.type), ['message']);
+  assert.deepEqual(oversized.items.slice(-1).map(item => item.type), ['message']);
 });
 
 test('a degraded call keeps the failed result marker in its bounded head', () => {
@@ -316,23 +319,39 @@ test('a degraded call keeps the failed result marker in its bounded head', () =>
 });
 
 test('oversized CJK failed tool output stays within the 400-token ceiling', () => {
-  const build = result => buildHistoryReplay([assistantCalls(call('c1')), result], { budgetTokens: 1_000 });
+  const older = () => [user('旧'.repeat(300)), user('旧'.repeat(300))];
+  const build = result => buildHistoryReplay([...older(), assistantCalls(call('c1')), result], { budgetTokens: 1_000 });
+  const outputOf = replay => replay.items.find(item => item.type === 'function_call_output')?.output;
   const failed = build(toolError('c1', `HEAD${'中'.repeat(500)}TAIL`));
-  const output = failed.items[1].output;
+  const output = outputOf(failed);
   assert.equal(failed.anyElided, true);
   assert.ok(output.startsWith(`${TOOL_ERROR_MARKER}\nHEAD`));
   assert.ok(output.endsWith('TAIL'));
   assert.ok(output.includes('characters elided by the replay budget'));
   assert.ok(estimateTokens(output) <= 400);
   const mixed = build(toolError('c1', `${'中'.repeat(180)}${'a'.repeat(95)}${'中'.repeat(100_000)}`));
-  assert.ok(mixed.items[1].output.startsWith(`${TOOL_ERROR_MARKER}\n`));
+  assert.ok(outputOf(mixed).startsWith(`${TOOL_ERROR_MARKER}\n`));
   const dense = build(toolError('c1', `FIRST${'a'.repeat(335)}${'中'.repeat(11_655)}LAST`));
-  assert.ok(dense.items[1].output.startsWith(`${TOOL_ERROR_MARKER}\nFIRST`));
+  assert.ok(outputOf(dense).startsWith(`${TOOL_ERROR_MARKER}\nFIRST`));
 
   const exactText = `${'中'.repeat(380)}abc`;
   const exact = build(toolResult('c1', exactText));
   assert.equal(exact.anyElided, false);
-  assert.equal(exact.items[1].output, exactText);
+  assert.equal(outputOf(exact), exactText);
+});
+
+test('a 170000-character tool result that fits the total budget stays complete; over budget still elides', () => {
+  const text = 'x'.repeat(170_000);
+  const messages = [user('start'), assistantCalls(call('c1')), toolResult('c1', text), assistantText('done')];
+  const outputOf = replay => replay.items.find(item => item.type === 'function_call_output')?.output;
+  const fits = buildHistoryReplay(messages, { contextWindowTokens: 200_000 });
+  assert.equal(fits.anyElided, false);
+  assert.equal(fits.compacted, false);
+  assert.equal(outputOf(fits), text);
+  const over = buildHistoryReplay(messages, { contextWindowTokens: 200_000, budgetTokens: 40_000 });
+  assert.equal(over.anyElided, true);
+  assert.ok(outputOf(over).includes('characters elided by the replay budget'));
+  assert.ok(outputOf(over).length < text.length);
 });
 
 test('newest parallel batch over the budget is fair-shared from the original outputs', () => {
@@ -433,6 +452,22 @@ test('a protected current user message survives a tight budget and stays out of 
   assert.equal(keptUsers[0].content[0].text, current);
   assert.equal(replay.items.filter(item => item.type === 'function_call_output').length, 7);
   assert.ok(replay.keptTokens <= 1_000);
+});
+
+test('an explicitly protected current round is never trimmed and only history is budgeted', () => {
+  const current = 'CURRENT-' + '中'.repeat(100_000), output = 'x'.repeat(1_000_000);
+  const build = (history, window, id) => buildHistoryReplay([
+    user(history), assistantText('old reply'), user(current), assistantCalls(call(id)), toolResult(id, id === 'c1' ? output : 'ok'),
+  ], { contextWindowTokens: window, protectFromMessage: 2 });
+  const main = build('OLD-HISTORY-' + '历'.repeat(20_000), 200_000, 'c1');
+  assert.deepEqual([main.items.filter(item => item.type === 'message').at(-1).content[0].text, main.items.find(item => item.type === 'function_call_output').output, main.droppedUnits], [current, output, 1]);
+  const balanced = build('OLD-HISTORY-MARK-' + '历'.repeat(20_000), 200_000, 'c3');
+  assert.deepEqual([balanced.droppedUnits, JSON.stringify(balanced.items).includes('OLD-HISTORY-MARK-')], [0, true], 'history is not double-charged for the protected current round');
+  const small = buildHistoryReplay([
+    user('prior'), assistantText('old reply'), user('short current'), assistantCalls(call('c2')), toolResult('c2', 'short tool'),
+  ], { contextWindowTokens: 8000, protectFromMessage: 2 });
+  assert.deepEqual(small.items.filter(item => item.type === 'message').map(item => item.content[0].text), ['prior', 'old reply', 'short current']);
+  assert.deepEqual(small.items.filter(item => item.type === 'function_call_output').map(item => item.output), ['short tool']);
 });
 
 test('elideText and degraded argument clips retreat one unit off a split surrogate', () => {

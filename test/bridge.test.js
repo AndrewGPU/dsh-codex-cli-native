@@ -945,6 +945,7 @@ test('bridge prefers live tools service schemas when the step has no toolSet', a
 
 test('bridge formats file blocks, remote image URLs, offloaded image paths, and never leaks binary base64', async () => {
   const binaryPayload = 'QUJD'.repeat(2000);
+  const bigPayload = 'A'.repeat(5 * 1024 * 1024 + 1), hostFallback = '/host/images/fallback.png', execFallback = '/exec/images/fallback.png';
   const hostFile = '/host/files/notes.txt';
   const execFile = '/exec/files/notes.txt';
   const hostImage = '/host/images/extra.png';
@@ -954,7 +955,7 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
   const unmappedShot = '/host/images/not-mapped.png';
   const throwPath = '/host/private/do-not-leak.png';
   const quotedName = 'q"name';
-  let imageReads = 0;
+  const imageReads = [], imagePathReads = [], cancelAc = new AbortController(); let imagePathGets = 0, cancelledCall = false;
   const toolsService = {
     schemas: () => [{ name: 'content_tool', description: 'Content', parameters: { type: 'object', properties: {} } }],
     async execute(input) {
@@ -963,11 +964,15 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
           callId: input.callId,
           result: {
             value: { secret: 'do-not-show' },
-            content: [
+            content: cancelledCall ? [{ type: 'image', attachment: { attachmentId: 'att_abort', name: 'abort.png' } }] : [
               { type: 'file', attachment: { name: 'report.pdf', bytes: 2048 } },
               { type: 'file', attachment: { attachmentId: 'ok', name: 'notes.txt', bytes: 12, path: '/block/notes' } },
               { type: 'file', attachment: { attachmentId: 'bad', name: 'bad.bin', bytes: 4, path: '/block/bad' } },
               { type: 'image', url: 'https://example.test/pic.png' },
+              { type: 'image', attachment: { attachmentId: 'att_inline', name: 'inline.png' }, data: 'AQID', mimeType: 'image/png' },
+              ...['fail', 'empty', 'big', 'fallback_unmap', 'fallback_throw'].map(id => ({
+                type: 'image', attachment: { attachmentId: `att_${id}`, name: `${id}.png` }, ...(id === 'big' ? { data: bigPayload, mimeType: 'image/png' } : {}),
+              })),
               { type: 'image', attachment: { attachmentId: 'att_known', name: quotedName }, offloaded: true },
               { type: 'image', attachment: { attachmentId: 'att_unknown' }, offloaded: true },
               { type: 'image', attachment: { attachmentId: 'att_unmap', name: 'plain.png' }, offloaded: true },
@@ -989,21 +994,32 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
   };
   const attachments = {
     hostFiles: { ok: hostFile },
-    hostImages: { att_known: hostShot, att_unmap: unmappedShot, img: hostImage },
+    hostImages: { att_known: hostShot, att_unmap: unmappedShot, img: hostImage, att_fail: hostFallback,
+      att_empty: hostFallback, att_big: hostFallback, att_fallback_unmap: unmappedShot },
     fileHostPath(ref) {
       if (ref?.attachmentId === 'bad') throw new Error('bad ref');
       return this.hostFiles[ref?.attachmentId];
     },
-    imageHostPath(ref) {
-      if (ref?.attachmentId === 'att_throw') throw new Error(`lookup failed ${throwPath}`);
-      return this.hostImages[ref?.attachmentId];
+    get imageHostPath() {
+      imagePathGets += 1;
+      return ref => {
+        imagePathReads.push(ref?.attachmentId);
+        if (['att_throw', 'att_fallback_throw'].includes(ref?.attachmentId)) throw new Error(`lookup failed ${throwPath}`);
+        return this.hostImages[ref?.attachmentId];
+      };
     },
-    async readImageRequest() { imageReads += 1; throw new Error('must not be called for offloaded images'); },
+    async readImageRequest(ref) {
+      const id = ref?.attachmentId;
+      imageReads.push(id);
+      if (id === 'att_abort') cancelAc.abort();
+      if (id === 'att_abort' || ['att_fail', 'att_fallback_unmap', 'att_fallback_throw'].includes(id)) throw new Error(`read failed ${throwPath}`);
+      return { mediaType: 'image/png', data: id === 'att_empty' ? new Uint8Array(0) : new Uint8Array([1, 2, 3]) };
+    },
   };
   const bridge = createBridge({
     getTools: () => toolsService,
     getAttachments: () => attachments,
-    mapHostPath: hostPath => hostPath === hostFile ? execFile : hostPath === hostImage ? execImage : hostPath === hostShot ? execShot : undefined,
+    mapHostPath: hostPath => hostPath === hostFile ? execFile : hostPath === hostImage ? execImage : hostPath === hostShot ? execShot : hostPath === hostFallback ? execFallback : undefined,
   });
   try {
     const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
@@ -1019,6 +1035,10 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
       { type: 'text', text: `[File "notes.txt" (12 bytes); read-only at ${JSON.stringify(execFile)}]` },
       { type: 'text', text: '[File "bad.bin" (4 bytes)]' },
       { type: 'text', text: '[Image URL: https://example.test/pic.png]' },
+      { type: 'image', data: 'AQID', mimeType: 'image/png' },
+      { type: 'text', text: `[Image "fail.png"; read-only at ${JSON.stringify(execFallback)}]` }, { type: 'text', text: `[Image "empty.png"; read-only at ${JSON.stringify(execFallback)}]` },
+      { type: 'text', text: `[Image "big.png"; read-only at ${JSON.stringify(execFallback)}]` },
+      { type: 'text', text: '[image unavailable]' }, { type: 'text', text: '[image unavailable]' },
       { type: 'text', text: `[Image ${JSON.stringify(quotedName)} offloaded; read-only copy at ${JSON.stringify(execShot)}]` },
       { type: 'text', text: '[image unavailable]' },
       { type: 'text', text: '[image unavailable]' },
@@ -1029,10 +1049,14 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
     ]);
     // A JSON.stringify fallback would push the whole base64 payload into the model context.
     assert.ok(!call.raw.includes('QUJDQUJD'), 'binary payload must not leak into the tool result');
-    assert.equal(imageReads, 0, 'offloaded images must not be read');
-    assert.ok(!call.raw.includes(hostFile) && !call.raw.includes(hostImage) && !call.raw.includes(hostShot) && !call.raw.includes(unmappedShot));
-    assert.ok(!call.raw.includes(throwPath) && !call.raw.includes('lookup failed'));
-    assert.ok(!call.raw.includes('/block/') && !call.raw.includes('do-not-show') && !call.raw.includes('private-reasoning'));
+    assert.deepEqual([imageReads, imagePathReads.includes('att_inline'), imagePathGets], [['att_fail', 'att_empty', 'att_fallback_unmap', 'att_fallback_throw'], false, imagePathReads.length]);
+    assert.ok(![hostFile, hostImage, hostShot, hostFallback, unmappedShot, throwPath, '/block/', 'do-not-show', 'private-reasoning', 'lookup failed', 'read failed'].some(text => call.raw.includes(text)));
+
+    cancelledCall = true;
+    bridge.bindRoute(route.token, { schemas: toolsService.schemas(),
+      step: { agent: { id: 'agent_cancel' }, signal: cancelAc.signal, runInInitiator: fn => fn() } });
+    const cancelled = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'content_tool', arguments: {} } });
+    assert.ok(cancelled.json.result.isError && ![throwPath, 'read failed'].some(text => cancelled.raw.includes(text)) && !imagePathReads.includes('att_abort'));
   } finally {
     await bridge.close();
   }

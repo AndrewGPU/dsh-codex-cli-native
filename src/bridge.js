@@ -11,6 +11,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { CODEX_CLIENT_NAME } from './rpc.js';
+import { imageResizeNotice } from './image-coord.js';
 
 const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_MCP_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -801,14 +802,16 @@ function mappedReadonlyPath(read, attachment, attachments, mapHostPath) {
   }
 }
 
-function readonlyAttachmentText(kind, attachment, attachments, mapHostPath) {
+function readonlyAttachmentText(kind, attachment, attachments, mapHostPath, fallback) {
   const file = kind === 'file';
   const name = attachment?.name || (file ? 'file' : 'image');
   const label = file
     ? `File "${name}" (${attachment?.bytes ?? 0} bytes)`
     : `Image ${JSON.stringify(name)}`;
-  const read = file ? attachments?.fileHostPath : attachments?.imageHostPath;
-  const mapped = mappedReadonlyPath(read, attachment, attachments, mapHostPath);
+  const mapped = attachment
+    ? mappedReadonlyPath(file ? attachments?.fileHostPath : attachments?.imageHostPath, attachment, attachments, mapHostPath)
+    : '';
+  if (!mapped && fallback !== undefined) return fallback;
   const located = mapped ? `; read-only at ${JSON.stringify(mapped)}` : '';
   return `[${label}${located}]`;
 }
@@ -817,13 +820,19 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
   const items = [];
   let imageBytes = 0;
   let omittedDataImage = false;
-  const pushImage = (data, mimeType) => {
+  const imageFallbackText = (block, fallback) => {
+    signal?.throwIfAborted?.();
+    if (!block.attachment) return fallback;
+    return readonlyAttachmentText('image', block.attachment, attachments, mapHostPath, fallback);
+  };
+  const pushImage = (data, mimeType, block, notice) => {
     if (!data) return;
     if (imageBytes + data.length > MAX_MCP_INLINE_IMAGE_BYTES) {
-      items.push({ type: 'text', text: '[image omitted: inline size budget exceeded]' });
+      items.push({ type: 'text', text: imageFallbackText(block, '[image omitted: inline size budget exceeded]') });
       return;
     }
     imageBytes += data.length;
+    if (notice) items.push({ type: 'text', text: notice });
     items.push({ type: 'image', data, mimeType });
   };
 
@@ -839,7 +848,9 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
         });
       } else if (block.type === 'image') {
         if (block.offloaded === true) {
-          const mapped = mappedReadonlyPath(attachments?.imageHostPath, block.attachment, attachments, mapHostPath);
+          const mapped = block.attachment
+            ? mappedReadonlyPath(attachments?.imageHostPath, block.attachment, attachments, mapHostPath)
+            : '';
           const name = JSON.stringify(block.attachment?.name || 'image');
           items.push({
             type: 'text',
@@ -860,18 +871,20 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
           }
         }
         if (data) {
-          pushImage(data, mimeType);
+          pushImage(data, mimeType, block);
         } else if (typeof block.url === 'string' && /^\s*data:/i.test(block.url)) {
           // Unprocessable data: URLs must never fall through to extractResultText JSON.
-          omittedDataImage = true;
+          const reference = imageFallbackText(block, '');
+          if (reference) items.push({ type: 'text', text: reference });
+          else omittedDataImage = true;
         } else if (typeof block.url === 'string' && block.url.length > 0) {
           // Remote image URLs cannot be inlined; surface the URL instead of silently dropping it.
           items.push({ type: 'text', text: `[Image URL: ${block.url}]` });
         } else if (!block.url && block.attachment) {
           if (typeof attachments?.readImageRequest !== 'function') {
-            items.push({ type: 'text', text: '[image unavailable]' });
+            items.push({ type: 'text', text: imageFallbackText(block, '[image unavailable]') });
           } else if (imageBytes >= MAX_MCP_INLINE_IMAGE_BYTES) {
-            items.push({ type: 'text', text: '[image omitted: inline size budget exceeded]' });
+            items.push({ type: 'text', text: imageFallbackText(block, '[image omitted: inline size budget exceeded]') });
           } else {
             try {
               const req = await attachments.readImageRequest(
@@ -881,6 +894,7 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
                   : requestImageTarget(2048, 2048, 1_048_576),
                 signal,
               );
+              signal?.throwIfAborted?.();
               const bytes = req?.data;
               const resolvedData = bytes
                 ? (bytes instanceof Uint8Array
@@ -888,16 +902,24 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
                   : Buffer.from(bytes)).toString('base64')
                 : '';
               const resolvedMime = text(req?.mediaType) ? req.mediaType : mimeType;
-              if (resolvedData) pushImage(resolvedData, resolvedMime);
-              else items.push({ type: 'text', text: '[image unavailable]' });
+              if (resolvedData) {
+                const notice = imageBytes + resolvedData.length <= MAX_MCP_INLINE_IMAGE_BYTES
+                  ? imageResizeNotice(block.attachment, req?.width, req?.height)
+                  : '';
+                pushImage(resolvedData, resolvedMime, block, notice);
+              } else {
+                items.push({ type: 'text', text: imageFallbackText(block, '[image unavailable]') });
+              }
             } catch (err) {
-              if (signal?.aborted) throw err;
-              items.push({ type: 'text', text: '[image unavailable]' });
+              if (signal?.aborted) throw signal.reason ?? err;
+              items.push({ type: 'text', text: imageFallbackText(block, '[image unavailable]') });
             }
           }
         } else if (ArrayBuffer.isView(block.data) || typeof block.blob === 'string' || ArrayBuffer.isView(block.blob)) {
           // Raw binary/blob image blocks must never fall through to extractResultText JSON.
-          omittedDataImage = true;
+          const reference = imageFallbackText(block, '');
+          if (reference) items.push({ type: 'text', text: reference });
+          else omittedDataImage = true;
         }
       } else if (block.type === 'resource') {
         // Keep real resource text, including beside a blob. Blank text or a data URL stays a
