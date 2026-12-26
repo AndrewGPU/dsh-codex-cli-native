@@ -6,11 +6,11 @@
 
 ## 公开发布信息
 
-- **维护者**：andrew <freegpu1@gmail.com>；包名 `dsh-codex-cli-native`，当前版本 `0.2.41`；`v0.2.6` 保留为首个正式 GitHub Release。
+- **维护者**：andrew <freegpu1@gmail.com>；包名 `dsh-codex-cli-native`，当前版本 `0.2.42`；`v0.2.6` 保留为首个正式 GitHub Release。
 - **分发方式**：npm registry + GitHub 源码 / Release 归档 + awesome-dsh-plugin 社区收录。公开包名为 `dsh-codex-cli-native`，npm 是否已可用以 registry 的实际版本为准；npm / GitHub 发布不会自动通过社区审核。
 - **许可证**：本插件自有代码采用 [MIT](LICENSE)，允许使用、修改及分发，须保留版权和许可声明。参考来源、宿主依赖与外部程序的边界见 [第三方声明](THIRD_PARTY_NOTICES.md) 和 [依赖许可审计](docs/licensing.md)；根许可证不重新授权 DSH、React、Codex、ChatGPT.app 或其他外部软件，也不授予账号、服务或商标使用权。
 - **仓库信息**：[AndrewGPU/dsh-codex-cli-native](https://github.com/AndrewGPU/dsh-codex-cli-native)、[Issues](https://github.com/AndrewGPU/dsh-codex-cli-native/issues)；正式版本、固定源码及归档摘要见 [GitHub Releases](https://github.com/AndrewGPU/dsh-codex-cli-native/releases)。
-- **作者发布材料**：[发布与收录指南](docs/releasing.md)、[社区投稿 YAML 模板](docs/market-entry.yml.example)、[0.2.41 发布说明](docs/release-notes-0.2.41.md)、[0.2.40 发布说明](docs/release-notes-0.2.40.md)、[0.2.39 发布说明](docs/release-notes-0.2.39.md)、[0.2.38 发布说明](docs/release-notes-0.2.38.md)、[0.2.37 发布说明](docs/release-notes-0.2.37.md)、[0.2.36 发布说明](docs/release-notes-0.2.36.md)、[0.2.35 发布说明](docs/release-notes-0.2.35.md)、[0.2.34 发布说明](docs/release-notes-0.2.34.md)、[0.2.33 发布说明](docs/release-notes-0.2.33.md)、[0.2.32 发布说明](docs/release-notes-0.2.32.md)、[0.2.31 发布说明](docs/release-notes-0.2.31.md)、[0.2.30 发布说明](docs/release-notes-0.2.30.md)、[0.2.29 发布说明](docs/release-notes-0.2.29.md)、[0.2.28 发布说明](docs/release-notes-0.2.28.md)、[0.2.27 发布说明](docs/release-notes-0.2.27.md)、[0.2.26 发布说明](docs/release-notes-0.2.26.md)、[0.2.25 发布说明](docs/release-notes-0.2.25.md)、[0.2.24 发布说明](docs/release-notes-0.2.24.md)、[0.2.23 发布说明](docs/release-notes-0.2.23.md)、[0.2.22 发布说明](docs/release-notes-0.2.22.md)、[0.2.21 发布说明](docs/release-notes-0.2.21.md)、[0.2.20 发布说明](docs/release-notes-0.2.20.md)、[0.2.19 发布说明](docs/release-notes-0.2.19.md)、[0.2.18 发布说明](docs/release-notes-0.2.18.md)、[0.2.17 发布说明](docs/release-notes-0.2.17.md)、[0.2.16 发布说明](docs/release-notes-0.2.16.md)、[0.2.15 发布说明](docs/release-notes-0.2.15.md)、[0.2.14 发布说明](docs/release-notes-0.2.14.md)、[0.2.13 发布说明](docs/release-notes-0.2.13.md)、[0.2.12 发布说明](docs/release-notes-0.2.12.md)、[0.2.11 发布说明](docs/release-notes-0.2.11.md)、[0.2.9 发布说明](docs/release-notes-0.2.9.md)、[0.2.8 发布说明](docs/release-notes-0.2.8.md)、[0.2.7 发布说明](docs/release-notes-0.2.7.md)、[0.2.6 首发说明](docs/release-notes-0.2.6.md)。插件自有代码为 MIT；第三方声明随归档保留。Release 与社区收录相互独立，审核和市场同步状态须另行核对。
+- **作者发布材料**：[发布与收录指南](docs/releasing.md)、[社区投稿 YAML 模板](docs/market-entry.yml.example)、[0.2.42 发布说明](docs/release-notes-0.2.42.md)、[0.2.41 发布说明](docs/release-notes-0.2.41.md)、[0.2.40 发布说明](docs/release-notes-0.2.40.md)、[0.2.39 发布说明](docs/release-notes-0.2.39.md)、[0.2.38 发布说明](docs/release-notes-0.2.38.md)、[0.2.37 发布说明](docs/release-notes-0.2.37.md)、[0.2.36 发布说明](docs/release-notes-0.2.36.md)、[0.2.35 发布说明](docs/release-notes-0.2.35.md)、[0.2.34 发布说明](docs/release-notes-0.2.34.md)、[0.2.33 发布说明](docs/release-notes-0.2.33.md)、[0.2.32 发布说明](docs/release-notes-0.2.32.md)、[0.2.31 发布说明](docs/release-notes-0.2.31.md)、[0.2.30 发布说明](docs/release-notes-0.2.30.md)、[0.2.29 发布说明](docs/release-notes-0.2.29.md)、[0.2.28 发布说明](docs/release-notes-0.2.28.md)、[0.2.27 发布说明](docs/release-notes-0.2.27.md)、[0.2.26 发布说明](docs/release-notes-0.2.26.md)、[0.2.25 发布说明](docs/release-notes-0.2.25.md)、[0.2.24 发布说明](docs/release-notes-0.2.24.md)、[0.2.23 发布说明](docs/release-notes-0.2.23.md)、[0.2.22 发布说明](docs/release-notes-0.2.22.md)、[0.2.21 发布说明](docs/release-notes-0.2.21.md)、[0.2.20 发布说明](docs/release-notes-0.2.20.md)、[0.2.19 发布说明](docs/release-notes-0.2.19.md)、[0.2.18 发布说明](docs/release-notes-0.2.18.md)、[0.2.17 发布说明](docs/release-notes-0.2.17.md)、[0.2.16 发布说明](docs/release-notes-0.2.16.md)、[0.2.15 发布说明](docs/release-notes-0.2.15.md)、[0.2.14 发布说明](docs/release-notes-0.2.14.md)、[0.2.13 发布说明](docs/release-notes-0.2.13.md)、[0.2.12 发布说明](docs/release-notes-0.2.12.md)、[0.2.11 发布说明](docs/release-notes-0.2.11.md)、[0.2.9 发布说明](docs/release-notes-0.2.9.md)、[0.2.8 发布说明](docs/release-notes-0.2.8.md)、[0.2.7 发布说明](docs/release-notes-0.2.7.md)、[0.2.6 首发说明](docs/release-notes-0.2.6.md)。插件自有代码为 MIT；第三方声明随归档保留。Release 与社区收录相互独立，审核和市场同步状态须另行核对。
 
 ## 可选集成出处
 
@@ -37,7 +37,7 @@
 npm registry 出现该版本后，可用公开包名安装（不是 GitHub 仓库地址）：
 
 ```bash
-npm install dsh-codex-cli-native@0.2.41
+npm install dsh-codex-cli-native@0.2.42
 ```
 
 包页面：[dsh-codex-cli-native](https://www.npmjs.com/package/dsh-codex-cli-native)。也可用 `npm view dsh-codex-cli-native version` 查询 registry 当前版本。包中只有插件代码、声明和资源，不安装 CLI、宿主或用户配置。
@@ -75,7 +75,7 @@ npm install dsh-codex-cli-native@0.2.41
    - `billionContext`：是否自动经本机 `billion-context` 代理中继模型请求，并附带中继会话、压缩、模型和窗口参数（默认 `true`）。开启且请求实际经此中继时，本机代理可见请求正文、随请求携带的认证信息和会话归属；请仅使用可信代理，不需要中继时可关闭此项。
    - `billionContextOrigin`：可选手动指定 `billion-context` 代理地址（如 `http://127.0.0.1:18787`），留空自动发现；仅接受本机回环 `http://` / `https://` 源（`127.0.0.1`、`localhost`、`[::1]`），以防鉴权头外泄。
 2. 在对话中输入 `/codex-cli-status` 检查鉴权/Provider/额度并刷新模型列表；该命令显示最近原生轮次至最新真实回执的累计用量、含工具等待的平均 tok/s，以及有实测时的输入缓存读取量和命中率；可用时列出最近单次请求输入（含缓存），不同于累计与宿主占用；支持时另列本会话所有模型已结算总用量、解码均速（首个增量至消息提交，可能含工具等待）和最近请求窗口。首步尚无用量时，输入栏仅在宿主已知容量时显示窗口上限，未知不估算；有占用后让位给原生显示。然后在模型选择器中选择 **Codex CLI Native**。
-   若本机同用户已启用配套 Token Monitor 视图（0.114.x，macOS/Linux），可选用独立附件 [token-monitor-codex-live.tmplugin](https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.2.41/token-monitor-codex-live.tmplugin)：它按跨主会话的最新回执显示该轮累计和均速（含工具等待，非逐 token），经同用户私有 Unix socket 接收回执时间、用时、输出、总量四项数字，不写入账本；未启用时不发送。该附件仅在 GitHub Release 提供，不进入 npm 包或仓库。
+   若本机同用户已启用配套 Token Monitor 视图（0.114.x，macOS/Linux），可选用独立附件 [token-monitor-codex-live.tmplugin](https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.2.42/token-monitor-codex-live.tmplugin)：它按跨主会话的最新回执显示该轮累计和均速（含工具等待，非逐 token），经同用户私有 Unix socket 接收回执时间、用时、输出、总量四项数字，不写入账本；未启用时不发送。该附件仅在 GitHub Release 提供，不进入 npm 包或仓库。
 
 ## 安全边界
 
