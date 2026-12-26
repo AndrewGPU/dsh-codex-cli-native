@@ -23,6 +23,8 @@ window.__ModuleLoader__.load({
         speedHint: 'Fast mode is a configured speed preference, not the actual tier of a running request. It applies to newly started turns and calls only; the turn already running keeps its tier. Fast requests the priority serviceTier for every Codex CLI model; whether the upstream honors it depends on the backend. You can also toggle it with the lightning button beside the model selector.',
         speedShortcutToFast: 'Fast mode · Standard → Fast (priority) · new turns only; the running turn is unchanged',
         speedShortcutToStandard: 'Fast mode · Fast → Standard · new turns only; the running turn is unchanged',
+        contextWindowLabel: 'Window',
+        contextWindowHintTitle: 'Context window limit of the most recent request: {tokens} tokens; no usage data yet.',
         speedToggleFailed: 'Speed mode change was not applied. Try again.',
         speedPendingToFast: 'Fast mode · Standard → Fast after this turn · click again to cancel',
         speedPendingToStandard: 'Fast mode · Fast → Standard after this turn · click again to cancel',
@@ -60,7 +62,7 @@ window.__ModuleLoader__.load({
         followUpModeLabel: 'Follow-up handling',
         followUpQueue: 'Queue',
         followUpSteer: 'Steer',
-        followUpModeHint: 'Queue waits for the next turn. Steer injects during the current turn when available and is retained if it fails.',
+        followUpModeHint: 'Queue waits for the next turn. Steer injects during the current turn when available and is retained if it fails. While steering, the earlier reply may continue to appear above your message.',
         toggleOn: 'Enabled',
         toggleOff: 'Disabled',
         idleTimeoutLabel: 'Idle timeout (seconds)',
@@ -96,6 +98,8 @@ window.__ModuleLoader__.load({
         speedHint: '加速模式只是配置的速度偏好，并非正在运行请求的实际档位；仅对之后新开始的 turn/调用生效，运行中的 turn 保持不变。Fast 会为所有 Codex CLI 模型请求 priority serviceTier，后端是否实际采用取决于该服务端。也可以直接在输入框模型选择器旁的闪电按钮一键切换。',
         speedShortcutToFast: '加速模式 · 标准 → 加速 (Fast) · 仅新 turn 生效，运行中的 turn 不变',
         speedShortcutToStandard: '加速模式 · 加速 → 标准 · 仅新 turn 生效，运行中的 turn 不变',
+        contextWindowLabel: '窗口',
+        contextWindowHintTitle: '最近一次请求的窗口上限：{tokens} token，尚无用量数据',
         speedToggleFailed: '速度模式切换未生效，请重试。',
         speedPendingToFast: '加速模式 · 本轮结束后从标准切换到加速 (Fast) · 再点取消',
         speedPendingToStandard: '加速模式 · 本轮结束后从加速切换到标准 · 再点取消',
@@ -133,7 +137,7 @@ window.__ModuleLoader__.load({
         followUpModeLabel: '后续消息处理',
         followUpQueue: '排队',
         followUpSteer: '引导插话',
-        followUpModeHint: '排队等待下一轮；引导在当前轮可用时注入，失败时保留。',
+        followUpModeHint: '排队等待下一轮；引导在当前轮可用时注入，失败时保留。插话时，原回复可能继续显示在插话上方。',
         toggleOn: '开启',
         toggleOff: '关闭',
         idleTimeoutLabel: '空闲超时（秒）',
@@ -172,7 +176,7 @@ window.__ModuleLoader__.load({
 .codex-cli-config .error{color:var(--dsw-alias-state-error-primary)}
 .codex-cli-config .success{color:var(--dsw-alias-state-business-primary)}`;
 
-    const shortcutCss = `.codexCliNativeSpeedSeat{display:inline-flex;align-items:center;flex:none}
+    const shortcutCss = `.codexCliNativeSpeedSeat{display:inline-flex;align-items:center;gap:4px;flex:none}
 .codexCliNativeSpeedBtn{display:inline-flex;align-items:center;justify-content:center;min-width:25px;min-height:27px;padding:2px 5px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary,CanvasText);font:inherit;cursor:pointer}
 .codexCliNativeSpeedBtn svg{width:14px;height:14px;display:block}
 .codexCliNativeSpeedBtn[data-speed="standard"] svg{fill:none;stroke:currentColor;stroke-width:1.1}
@@ -181,6 +185,8 @@ window.__ModuleLoader__.load({
 .codexCliNativeSpeedBtn:hover:not(:disabled){background:color-mix(in srgb,currentColor 10%,transparent)}
 .codexCliNativeSpeedBtn:focus-visible{outline:2px solid currentColor;outline-offset:1px}
 .codexCliNativeSpeedBtn:disabled{cursor:default;opacity:.5}
+.codexCliNativeWindowHint{display:inline-flex;align-items:center;gap:4px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary,CanvasText));font-size:calc(var(--dsh-content-font-size-secondary,13px) - 1px);line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px));font-variant-numeric:tabular-nums;white-space:nowrap;cursor:default;user-select:none}
+@container (max-width: 640px){.codexCliNativeWindowLabel{display:none}.codexCliNativeWindowHint::before{content:"≤"}}
 [data-slot="conversation.input.right"]:has(.codexCliNativeSpeedSeat){display:flex;align-items:center}
 div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[data-slot="conversation.input.model"]){column-gap:0}`;
 
@@ -239,6 +245,20 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
 
     function speedValue(value) {
       return value === 'standard' ? 'standard' : 'fast';
+    }
+
+    function unmeasuredContextWindow(pressure) {
+      if (!pressure || typeof pressure !== 'object') return null;
+      const { contextWindow, pressureTokens, projectedTokens } = pressure;
+      if (!Number.isSafeInteger(contextWindow) || contextWindow <= 0) return null;
+      if ((projectedTokens ?? pressureTokens) !== undefined) return null;
+      return contextWindow;
+    }
+
+    function compactContextWindow(tokens) {
+      if (tokens < 1000) return String(tokens);
+      if (tokens < 1_000_000) return `${Number((tokens / 1000).toFixed(1))}k`;
+      return `${Number((tokens / 1_000_000).toFixed(1))}M`;
     }
 
     function verbosityValue(value) {
@@ -775,7 +795,8 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
       );
     }
 
-    function SpeedShortcut({ directory, configForms, t, locked, sessionId, useSession }) {
+    function SpeedShortcut({ directory, configForms, t, locked, sessionId, useSession, useProjection }) {
+      const pressure = typeof useProjection === 'function' ? useProjection('contextPressure') : undefined;
       const form = configForms && typeof configForms.get === 'function' ? configForms.get(formId) : null;
       const [dirSnap, setDirSnap] = React.useState(() => directory?.getSnapshot?.() ?? null);
       const [formSnap, setFormSnap] = React.useState(() => readSnapshot(form));
@@ -810,6 +831,7 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
 
       const current = dirSnap?.current;
       const visible = current?.provider === formId && formSnap.status === 'ready';
+      const hintWindow = visible ? unmeasuredContextWindow(pressure) : null;
 
       React.useEffect(() => {
         if (!visible || typeof document === 'undefined' || !document.head) return;
@@ -882,6 +904,13 @@ div:has(>[data-slot="conversation.input.right"]>.codexCliNativeSpeedSeat):has(>[
         }, h('svg', { viewBox: '0 0 16 16', 'aria-hidden': 'true' },
           h('path', { fillRule: 'evenodd', clipRule: 'evenodd', d: boltPath }),
         )),
+        hintWindow !== null && h('span', {
+          className: 'codexCliNativeWindowHint',
+          role: 'note',
+          title: t('contextWindowHintTitle', { tokens: hintWindow }),
+          'aria-label': t('contextWindowHintTitle', { tokens: hintWindow }),
+        }, h('span', { className: 'codexCliNativeWindowLabel' }, t('contextWindowLabel')),
+        compactContextWindow(hintWindow)),
       );
     }
 

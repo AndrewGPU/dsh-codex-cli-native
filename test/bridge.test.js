@@ -2518,6 +2518,9 @@ test('bridge surfaces structuredContent beside empty text and marks additionalCo
   const prose = 'data: 季度说明不是编码载荷';
   const longB64 = `data:application/octet-stream;base64,${imagePayload}`;
   const foldedB64 = `data:text/plain;charset=utf-8;base64,\n${imagePayload.slice(0, 76)}\n${imagePayload.slice(76)}  `;
+  const wrappedPayload = imagePayload.match(/.{1,76}/g).join('\r\n');
+  const otherPayload = 'Zm9v'.repeat(64);
+  const otherDataUrl = `data:image/png;base64,${otherPayload}`;
   const omit = { type: 'text', text: '[resource content omitted]' };
   const binaryResult = Buffer.from([1, 2, 3]);
   binaryResult.additionalContexts = ['binary context'];
@@ -2658,6 +2661,18 @@ test('bridge surfaces structuredContent beside empty text and marks additionalCo
     { result: { structuredContent: { type: 'resource', note: 'keep-me', resource: { text: `data:application/octet-stream;base64,${'QQQQ'.repeat(80)}` } } }, expected: [{ type: 'text', text: JSON.stringify({ type: 'resource', note: 'keep-me', resource: { text: `data:application/octet-stream;base64,${'QQQQ'.repeat(80)}` } }) }] },
     { result: { structuredContent: { type: 'resource', resource: { uri: 'file:///x', blob: imagePayload, text: ' \t' } } }, expected: [omit] },
     { result: { structuredContent: { type: 'resource', resource: { uri: 'file:///x', blob: imagePayload, text: prose } } }, expected: [{ type: 'text', text: prose }] },
+    { result: { content: [{ type: 'text', text: '' }], structuredContent: ` \ndata:image/png;base64,\n${imagePayload.slice(0, 76)}\r\n${imagePayload.slice(76)}\n` }, expected: [{ type: 'text', text: '[Image "image"]' }] },
+    { result: { content: [], structuredContent: `data:video/mp4;codecs=avc1;base64,${wrappedPayload}` }, expected: [{ type: 'text', text: '[video content omitted]' }] },
+    { result: { content: [{ type: 'text', text: 'kept' }] }, additionalContexts: [{ structuredContent: `data:image/png;base64,${imagePayload}` }], expected: [{ type: 'text', text: 'kept' }, { type: 'text', text: '[Image "image"]' }] },
+    { result: { content: [{ type: 'text', text: 'kept' }] }, additionalContexts: [{ content: [], structuredContent: `data:audio/wav;base64,${wrappedPayload}` }], expected: [{ type: 'text', text: 'kept' }, { type: 'text', text: '[audio content omitted]' }] },
+    { result: { structuredContent: 'data:image/png;base64,QUJD' }, expected: [{ type: 'text', text: 'data:image/png;base64,QUJD' }] },
+    { result: { structuredContent: `data:text/plain;base64,${otherPayload}` }, expected: [{ type: 'text', text: `data:text/plain;base64,${otherPayload}` }] },
+    { result: { structuredContent: `${otherDataUrl} caption text` }, expected: [{ type: 'text', text: `${otherDataUrl} caption text` }] },
+    { result: { structuredContent: `data:image/png;base64,${otherPayload.replace(/(.{4})/g, '$1 ').trim()}` }, expected: [{ type: 'text', text: `data:image/png;base64,${otherPayload.replace(/(.{4})/g, '$1 ').trim()}` }] },
+    { result: { structuredContent: `data:image/;base64,${otherPayload}` }, expected: [{ type: 'text', text: `data:image/;base64,${otherPayload}` }] },
+    { result: { structuredContent: JSON.stringify({ image: otherDataUrl, note: 'keep' }) }, expected: [{ type: 'text', text: JSON.stringify({ image: otherDataUrl, note: 'keep' }) }] },
+    { result: { structuredContent: { type: 'image', url: otherDataUrl, note: 'keep' } }, expected: [{ type: 'text', text: JSON.stringify({ type: 'image', url: otherDataUrl, note: 'keep' }) }] },
+    { result: { content: [{ type: 'text', text: 'kept' }] }, additionalContexts: [otherDataUrl, { text: otherDataUrl }, { output: otherDataUrl }], expected: [{ type: 'text', text: 'kept' }, { type: 'text', text: otherDataUrl }, { type: 'text', text: otherDataUrl }, { type: 'text', text: otherDataUrl }] },
     { result: { isError: false, value: null, content: [], meta: { secret: 'HOST_META' } }, expected: [{ type: 'text', text: '' }] },
     { result: { isError: false, value: 'HOST_VALUE', content: [{ type: 'reasoning', text: 'REASON_SECRET' }, { type: 'tool-call', id: 'c', name: 'bash', arguments: '{"a":"TOOL_CALL_SECRET"}' }, { type: 'tool-addition', toolName: 'added' }, { type: 'tool-removal', toolName: 'removed' }] }, expected: [{ type: 'text', text: '' }] },
     { result: { isError: true, error: { message: 'readable failure', info: { reason: 'INFO_REASON', code: 'OTHER' } }, content: [], meta: { secret: 'HOST_META' } }, expected: [{ type: 'text', text: 'readable failure' }], isError: true },
@@ -2688,6 +2703,7 @@ test('bridge surfaces structuredContent beside empty text and marks additionalCo
       assert.deepEqual(call.json.result.content, c.expected);
       if (c.isError) assert.equal(call.json.result.isError, true, `case ${i} must stay a tool error`);
       assert.ok(!call.raw.includes(imagePayload), `case ${i} must never leak image base64`);
+      assert.ok(!call.raw.includes('QUJD'.repeat(8)), `case ${i} must never leak folded image base64`);
       assert.ok(!call.raw.includes('HOST_META') && !call.raw.includes('HOST_VALUE') && !call.raw.includes('REASON_SECRET') && !call.raw.includes('TOOL_CALL_SECRET') && !call.raw.includes('INFO_REASON'), `case ${i} leaked a host-only field`);
     }
   } finally {

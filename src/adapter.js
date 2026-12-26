@@ -1387,6 +1387,10 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
   // Cumulative codex usage already accounted for on this thread, carried across steps
   // so a step missing its per-step breakdown can be recovered from the total's move.
   let settledCounts;
+  // Latest normalized single-response increment already published for this bound turn,
+  // whether it came from a real `last` or a total-only difference. This survives dynamic
+  // tool parking for the same turn, and is cleared when the idle thread gets a new turn.
+  let lastPublished;
   let stepController, stepSignal, onActivity, onCloseCallback;
   // Codex native compaction cannot be rebuilt from the DSH log, so a later turn must not resume it.
   let contextCompacted = false;
@@ -1441,7 +1445,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     if (disposed || failure || stepSignal?.aborted || !event || typeof event.method !== 'string') return;
     const { method, params } = event;
     if (method === 'account/updated' && params?.authMode == null && (!expectedProvider || expectedProvider === 'openai')) return fail(codedError(loginMessage, 'AUTH'));
-    if (method === 'mcpServer/startupStatus/updated') { onActivity?.(); return; }
+    if (method === 'mcpServer/startupStatus/updated') return;
     if (params?.threadId !== threadId) return;
     // thread/compacted often has no turnId and returns below before the event is queued.
     noteContextCompaction(event);
@@ -1552,7 +1556,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     },
     // A parked idle thread gets a new turn id next round; dropping the completed one lets early
     // events for that turn buffer instead of being discarded as belonging to an unrelated turn.
-    resetTurn() { turnId = undefined; },
+    resetTurn() { turnId = undefined; lastPublished = undefined; },
     currentTurnId() { return turnId; },
     setClosedCallback(cb) { onCloseCallback = cb; },
     isClosed() { return closed; },
@@ -1571,8 +1575,31 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
         }
       }
     },
+    // `output` ends at a terminal/error event. Collect only usage receipts already waiting
+    // behind it for this thread and the bound turn, in queue order; every other event stays
+    // in place, and nothing here waits for a future notification. A sample without a valid
+    // cumulative total is left alone; prior last-only samples do not discard a later total.
+    takeQueuedUsage() {
+      const taken = [];
+      if (!turnId) return taken;
+      for (let i = 0; i < pending.length;) {
+        const [event, size] = pending[i];
+        const total = event?.method === 'thread/tokenUsage/updated' ? breakdown(event.params?.tokenUsage?.total) : undefined;
+        if (event?.method === 'thread/tokenUsage/updated' && event.params?.threadId === threadId
+          && hasTurn(event) === turnId && total && total.totalTokens > 0) {
+          taken.push(event);
+          bytes -= size;
+          pending.splice(i, 1);
+        } else i++;
+      }
+      return taken;
+    },
     settledUsage() { return settledCounts; },
-    commitSettledUsage(next) { if (next) settledCounts = next; },
+    publishedLastUsage() { return lastPublished; },
+    commitSettledUsage(next, usage) {
+      if (next) settledCounts = next;
+      if (usage) lastPublished = usage;
+    },
     async next(timeoutMs) {
       const deadline = timeoutMs !== undefined ? Date.now() + Math.max(0, timeoutMs) : undefined;
       for (;;) {
@@ -1666,29 +1693,36 @@ function normalized(b) {
   };
 }
 
-// An all-zero breakdown means Codex has not counted anything yet, not that the step
-// used no tokens: publishing it would hand the monitoring side an empty sample and
-// hide that this step's measurement never arrived. Fail closed instead.
-function usage(counts) {
-  const b = breakdown(counts);
-  if (!b || b.totalTokens <= 0) return;
-  return normalized(b);
-}
-
 // Codex sends a per-step `last` breakdown plus a cumulative `total` for the turn. When
 // `last` is missing or all-zero the step's numbers can still be recovered from the move
 // in `total`: the difference from the previously settled cumulative is that step's own
 // usage. Returns what to publish plus the cumulative state to carry into the next step.
-function stepUsage(params, settled) {
-  const last = usage(params?.tokenUsage?.last);
+function stepUsage(params, settled, previousLast) {
+  const lastRaw = breakdown(params?.tokenUsage?.last);
+  const last = lastRaw && lastRaw.totalTokens > 0 ? normalized(lastRaw) : undefined;
   const total = breakdown(params?.tokenUsage?.total);
-  // A cumulative snapshot that did not grow is a repeated notification, not a new step: the
-  // attached `last` breakdown was already published with the earlier snapshot.
+  // A cumulative snapshot that did not grow can only be a replay of the latest single
+  // sample. A genuine total growth is new evidence, even when its last equals the prior one.
   if (settled && total && total.totalTokens <= settled.totalTokens) return { usage: undefined, settled };
-  const carried = total && total.totalTokens > (settled?.totalTokens ?? 0) ? total : settled;
-  if (last) return { usage: last, settled: carried };
+  const grows = Boolean(total && total.totalTokens > (settled?.totalTokens ?? 0));
+  const carried = grows ? total : settled;
+  // A previously published last on this turn can be larger than the confirmable total growth.
+  const exceedsGrowth = Boolean(previousLast && grows && last && last.totalTokens > total.totalTokens - settled.totalTokens);
+  if (last && !exceedsGrowth) {
+    if (!grows && previousLast && sameUsage(last, previousLast)) return { usage: undefined, settled: carried };
+    // Codex can send a valid per-step last before a cumulative baseline or repeat a
+    // cumulative notice without bringing a new total. Its authoritative increment still
+    // advances the private accounting baseline even when no total growth is observed.
+    const nextSettled = grows ? carried : addRawUsage(settled, lastRaw);
+    if (!nextSettled) return { usage: undefined, settled: carried };
+    return {
+      usage: last,
+      settled: nextSettled,
+      lastPrompt: lastRaw.totalTokens - lastRaw.outputTokens,
+    };
+  }
   if (!carried || carried.totalTokens <= (settled?.totalTokens ?? 0)) return { usage: undefined, settled: carried };
-  const previous = settled ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, reasoningOutputTokens: 0 };
+  const previous = settled ?? EMPTY_USAGE;
   const delta = {
     inputTokens: carried.inputTokens - previous.inputTokens,
     outputTokens: carried.outputTokens - previous.outputTokens,
@@ -1744,6 +1778,11 @@ function turnError(error, transport = 'sse') {
   }
 }
 
+const EMPTY_USAGE = Object.freeze({ inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, reasoningOutputTokens: 0 });
+function addRawUsage(a, b) {
+  const sum = Object.fromEntries(Object.keys(EMPTY_USAGE).map(key => [key, (a?.[key] ?? 0) + b[key]]));
+  return Object.values(sum).every(Number.isSafeInteger) ? sum : undefined;
+}
 function addUsage(a, b) {
   return {
     inputTokens: a.inputTokens + b.inputTokens,
@@ -1754,16 +1793,25 @@ function addUsage(a, b) {
     reasoningTokens: a.reasoningTokens + b.reasoningTokens,
   };
 }
+function sameUsage(a, b) {
+  return a && b && a.inputTokens === b.inputTokens && a.outputTokens === b.outputTokens
+    && a.totalTokens === b.totalTokens && a.cacheReadTokens === b.cacheReadTokens
+    && a.cacheWriteTokens === b.cacheWriteTokens && a.reasoningTokens === b.reasoningTokens;
+}
 
-async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs = 0, priorBlocks = new Map(), receiptIds = new Set(), hideBiliMarkers = false, mayEndSilently = null, transport = 'sse' } = {}) {
+async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs = 0, priorBlocks = new Map(), receiptIds = new Set(), hideBiliMarkers = false, mayEndSilently = null, observeReceipt = null, transport = 'sse' } = {}) {
   let tokens, chars = 0;
   function* takeUsage(params) {
-    const result = stepUsage(params, mail.settledUsage());
-    mail.commitSettledUsage(result.settled);
+    const result = stepUsage(params, mail.settledUsage(), mail.publishedLastUsage());
+    mail.commitSettledUsage(result.settled, result.usage);
     if (result.usage) {
       tokens = tokens ? addUsage(tokens, result.usage) : result.usage;
+      observeReceipt?.(params?.tokenUsage?.modelContextWindow, result.lastPrompt);
       yield { type: 'usage', usage: tokens };
     }
+  }
+  function* settleTerminalUsage() {
+    for (const event of mail.takeQueuedUsage()) yield* takeUsage(event.params);
   }
   const blocks = new Map();
   // billion-context 0.1.219 emits each receipt as one complete delta under
@@ -1955,12 +2003,14 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs
       return { kind: 'tool-calls', pendingCalls, usagePending: !tokens };
     }
     if (method === 'error' && p?.willRetry !== true) {
+      yield* settleTerminalUsage();
       throw turnError(p?.error, transport);
     }
     if (method === 'item/agentMessage/delta') yield* append(p?.itemId, 'text', p?.delta, false);
     if (method === 'item/completed') yield* item(p?.item);
     if (method === 'thread/tokenUsage/updated') yield* takeUsage(p);
     if (method !== 'turn/completed') continue;
+    yield* settleTerminalUsage();
     if (p?.turn?.status === 'interrupted') {
       throw codedError('Codex interrupted the turn before completion.', 'CODEX_TURN_INTERRUPTED');
     }
@@ -2565,10 +2615,10 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
     return true;
   }
 
-  async function load(signal, key, epoch, providedClient) {
+  async function load(signal, key, epoch, providedClient, knownAccount) {
     const client = providedClient ?? await open(signal);
     try {
-      const account = await readAccount(client);
+      const account = knownAccount ?? await readAccount(client);
       if (!isAccountReady(account, client.config)) {
         if (epoch === catalogEpoch) {
           cache = undefined;
@@ -2635,9 +2685,9 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       // A -32601 already in flight must not write this back; it rechecks the captured epoch and key.
       unsupportedInjectKey = null;
     }
-    async refreshCatalog(client) {
+    async refreshCatalog(client, account) {
       this.invalidateCatalog();
-      return load(undefined, currentKey(), catalogEpoch, client);
+      return load(undefined, currentKey(), catalogEpoch, client, account);
     }
     catalog(signal, opts) {
       return fetchCatalog(signal, opts);
@@ -2771,6 +2821,10 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       const allowedToolNames = new Set(dynamicTools.map(t => t.name));
       const routeSchemas = auxiliaryPurpose === 'compaction' ? undefined : options.tools;
       const sessionId = text(options.sessionId) ? options.sessionId : null;
+      const streamCatalogEpoch = catalogEpoch;
+      let streamCatalogKey = null;
+      try { streamCatalogKey = currentKey(); } catch {}
+      let streamModels = cache && cache.key === streamCatalogKey && cache.until > Date.now() ? cache.models : undefined;
       const warmPath = typeof open.cacheKey === 'function';
       let fingerprint = null;
       const snapshots = snapshotSlots();
@@ -2892,6 +2946,9 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         } catch { /* binding is best-effort; the host keeps unconfirmed input */ }
       };
       const cachedModelInfo = () => cache?.models?.get(model) ?? lastGood?.models?.get(model) ?? null;
+      const maxOutputTokensFor = info => validContextWindow(options.maxTokens)
+        ?? validContextWindow(info?.context?.maxOutputTokens)
+        ?? null;
       const makeStepCallbacks = () => stepLease
         ? { ...stepLease, signal, onActivity: resetIdle, onToolStart, onToolEnd }
         : { signal, onActivity: resetIdle, onToolStart, onToolEnd };
@@ -2901,7 +2958,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         const contextWindow = validContextWindow(info?.context?.contextWindow)
           ?? validContextWindow(targetClient.config?.modelContextWindow)
           ?? null;
-        const maxOutputTokens = validContextWindow(info?.context?.maxOutputTokens) ?? null;
+        const maxOutputTokens = maxOutputTokensFor(info);
         // A Bili preference alone must not activate the relay lane: a spot that now holds its own
         // (direct) history policy must not start eliding it because the preference is on.
         const routeBili = useBili ?? Boolean(useBiliRelay && targetClient.relayUpstream === true);
@@ -2920,7 +2977,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             }
           : {
               sessionId: auxiliaryPurpose ? null : sessionId,
-              ...(auxiliaryPurpose ? { purpose: auxiliaryPurpose } : {}),
+              purpose: auxiliaryPurpose ?? 'conversation',
               model,
               contextWindow,
               maxOutputTokens,
@@ -2974,10 +3031,10 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         const cachedInfo = cachedModelInfo();
         bridge.bindRoute(routeInfo.token, {
           sessionId: auxiliaryPurpose ? null : sessionId,
-          ...(auxiliaryPurpose ? { purpose: auxiliaryPurpose } : {}),
+          purpose: auxiliaryPurpose ?? 'conversation',
           model,
           contextWindow: validContextWindow(cachedInfo?.context?.contextWindow) ?? null,
-          maxOutputTokens: validContextWindow(cachedInfo?.context?.maxOutputTokens) ?? null,
+          maxOutputTokens: maxOutputTokensFor(cachedInfo),
           schemas: routeSchemas,
           step: makeStepCallbacks(),
           useBili: biliRelay,
@@ -3011,6 +3068,9 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
 
       let entry, client, mail, priorBlocks, receiptIds, gen, threadId;
       let shouldKeepAlive = false;
+      // Latest single prompt learned from a real `last` for the current yielded usage.
+      // It is private to this invocation; total-only increments clear it to undefined.
+      let latestPrompt;
       let warmClient = null;
       let warmClientKey = null;
       let onWarmAbort = null;
@@ -3380,6 +3440,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             }
           }
           const advertised = models.get(model);
+          streamModels = models;
           const info = advertised ?? (isCustomProvider(client.config) ? fallbackModel(model, client.config) : null);
           if (!info) throw codedError(`Selected model is unavailable (${model}). Refresh the native model list.`, 'CODEX_MODEL_NOT_FOUND');
           if (advertised && reasoningEffort !== undefined && !advertised.reasoning?.efforts.some(e => e.id === reasoningEffort)) {
@@ -3521,6 +3582,25 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           priorBlocks,
           receiptIds,
           transport: prefs.transport,
+          // Normal replies can report the effective context capacity even when model/list omits
+          // it. Learn it only for this stream's still-current, same-provider catalog entry and
+          // only when that entry has no capacity yet; never fabricate a missing model or field.
+          observeReceipt: auxiliaryPurpose ? null : (contextWindow, lastPrompt) => {
+            latestPrompt = lastPrompt;
+            try {
+              const cw = validContextWindow(contextWindow);
+              if (!cw || catalogEpoch !== streamCatalogEpoch || !streamModels?.has(model)) return;
+              const entry = streamModels.get(model);
+              if (!entry || entry.provider !== PROVIDER || entry.id !== model
+                || entry.context?.contextWindow !== undefined) return;
+              if (streamCatalogKey === null || cache?.models !== streamModels
+                || currentKey() !== streamCatalogKey || !sameCatalogProvider(cache.config, client.config)) return;
+              // Replace cache.models with a private copy: lastGood.models may share the old
+              // map and must not inherit this provider's learned window across a switch.
+              streamModels = new Map(streamModels).set(model, { ...entry, context: { ...entry.context, contextWindow: cw } });
+              cache.models = streamModels;
+            } catch { /* optional catalog metadata must not affect the turn */ }
+          },
           // billion-context markers only exist when this turn actually runs through the relay.
           hideBiliMarkers: Boolean(useBiliRelay && client?.routeToken && client.relayUpstream === true),
           // A human steer, even one completed after the turn finished, forbids a silent stop.
@@ -3535,7 +3615,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           if (next.done) { outcome = next.value; break; }
           signal.throwIfAborted();
           resetIdle();
-          if (next.value?.type === 'usage') stepLease?.recordUsage?.(next.value.usage);
+          if (next.value?.type === 'usage') stepLease?.recordUsage?.(next.value.usage, latestPrompt);
           yield next.value;
         }
         await releaseStepLease(outcome?.kind === 'tool-calls');

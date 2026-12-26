@@ -1219,11 +1219,21 @@ test('idle timeout resets on activity and aborts when idle past idleTimeoutMs', 
   const idleOpen = async () => idleMock.client;
   idleOpen.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 30 });
   const idleAdapter = createAdapter(FakeLlmAdapter, { open: idleOpen });
-  await assert.rejects(collect(idleAdapter.stream(baseOptions())), err => {
-    assert.equal(err.code, 'CODEX_IDLE_TIMEOUT');
-    assert.match(err.message, /Codex turn timed out/);
-    return true;
-  });
+  // A global MCP connection event is not this turn's activity: it must not keep the stalled turn alive.
+  const statusTimer = setInterval(() => idleMock.emit({
+    method: 'mcpServer/startupStatus/updated',
+    params: { server: 'host_tools', status: 'starting' },
+  }), 10);
+  try {
+    await assert.rejects(collect(idleAdapter.stream(baseOptions({ signal: AbortSignal.timeout(500) }))), err => {
+      assert.equal(err.code, 'CODEX_IDLE_TIMEOUT');
+      assert.match(err.message, /Codex turn timed out/);
+      return true;
+    });
+  } finally {
+    clearInterval(statusTimer);
+    await idleAdapter.dispose();
+  }
   assert.equal(idleMock.closeCalls, 1);
 });
 
@@ -4858,6 +4868,7 @@ test('parked idle deltas keep normal long tool text and only trim after a real o
 test('bili-relay warm client is reused Fast-Speed-Fast while bindRoute flips serviceTier', async () => {
   const events = [];
   const createRouteCalls = [];
+  const patches = [];
   const fakeBridge = {
     hasTools: () => false,
     resolveBiliOrigin: () => 'http://127.0.0.1:9',
@@ -4865,7 +4876,7 @@ test('bili-relay warm client is reused Fast-Speed-Fast while bindRoute flips ser
       createRouteCalls.push(opts);
       return { token: 'rt_warm_tier', mcpUrl: 'http://127.0.0.1:50000/mcp/w', relayBaseUrl: 'http://127.0.0.1:50000/bili-relay/w' };
     },
-    bindRoute(_token, patch) { events.push(`bind:${patch.serviceTier}`); },
+    bindRoute(_token, patch) { events.push(`bind:${patch.serviceTier}`); patches.push(patch); },
     unbindStep() { events.push('unbind'); },
     deleteRoute() {},
   };
@@ -4903,11 +4914,20 @@ test('bili-relay warm client is reused Fast-Speed-Fast while bindRoute flips ser
   });
   const adapter = createAdapter(FakeLlmAdapter, { open, bridge: fakeBridge });
 
-  for (const mode of ['fast', 'standard', 'fast']) {
+  for (const [index, mode] of ['fast', 'standard', 'fast'].entries()) {
     speed = mode;
-    const chunks = await collect(adapter.stream(baseOptions({ model: 'gpt-5.4' })));
+    const chunks = await collect(adapter.stream(baseOptions({
+      model: 'gpt-5.4',
+      ...(index === 0 ? { purpose: 'session-title', sessionId: 'sess_warm_tier', maxTokens: 111 } : {}),
+      ...(index === 1 ? { maxTokens: 222 } : {}),
+    })));
     assert.equal(chunks.at(-1).reason.kind, 'stop');
   }
+  // The following normal turn must restore conversation and clear the previous output budget.
+  assert.deepEqual(
+    patches.filter(patch => patch.step !== undefined).map(patch => [patch.sessionId, patch.purpose, patch.maxOutputTokens]),
+    [[null, 'session-title', 111], [null, 'conversation', 222], [null, 'conversation', null]],
+  );
   assert.equal(mocks.length, 1, 'Fast → Standard → Fast must reuse the same warm client');
   assert.equal(createRouteCalls.length, 1, 'the relayed warm route must be created once');
   assert.equal(events.filter(e => e === 'unbind').length, 3);
@@ -8416,4 +8436,122 @@ test('parked thread reuse rejects a changed inspected upstream config service_ti
   assert.equal(mocks.length, 2, 'a changed service_tier config opens a new client');
   assert.equal(mocks[0].closeCalls, 1, 'the parked client from the old config must be closed');
   await adapter.dispose();
+});
+
+const usageTotal = total => ({ inputTokens: total, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: total });
+const emitTerminalUsage = (mock, turnId, last, total) => mock.emit({ method: 'thread/tokenUsage/updated', params: { threadId: 'thr_1', turnId, tokenUsage: { ...(last !== undefined ? { last: usageTotal(last) } : {}), ...(total !== undefined ? { total: usageTotal(total) } : {}) } } });
+
+test('settles queued same-turn usage behind terminal/error once, in order, without waiting', async () => {
+  const ending = status => ({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status, items: [] } } });
+  const error = { method: 'error', params: { threadId: 'thr_1', turnId: 'turn_1', willRetry: false, error: { codexErrorInfo: 'serverOverloaded' } } };
+  const cases = [
+    { name: 'non-retry error', terminal: error, code: 'SERVER' },
+    { name: 'interrupted', terminal: ending('interrupted'), code: 'CODEX_TURN_INTERRUPTED' },
+    { name: 'failed', terminal: ending('failed'), code: 'CODEX_TURN_FAILED' },
+    { name: 'completed', terminal: ending('completed') },
+    { name: 'empty completed', terminal: ending('completed'), empty: true, code: 'EMPTY_RESPONSE' },
+    { name: 'last100-only then terminal mirrored total100 coalesce', before: [[100]], terminal: ending('interrupted'), tail: [[100, 100]], expected: [100], code: 'CODEX_TURN_INTERRUPTED' },
+    { name: 'settled 100 then last100-only then terminal growth 180 counts the growth', before: [[100, 100], [100]], terminal: ending('interrupted'), tail: [[80, 180]], expected: [100, 180], code: 'CODEX_TURN_INTERRUPTED' },
+    { name: 'last40-only after total100 then terminal 40/140 then growing 20/160', before: [[100, 100], [40]], terminal: ending('interrupted'), tail: [[40, 140], [20, 160]], expected: [100, 140, 160], code: 'CODEX_TURN_INTERRUPTED' },
+    { name: 'last40 then cumulative200 then terminal 50/250 counts new cumulative and growth', before: [[100, 100], [40], [undefined, 200]], terminal: ending('interrupted'), tail: [[50, 250]], expected: [100, 140, 200, 250], code: 'CODEX_TURN_INTERRUPTED' },
+    { name: 'mirror before terminal', before: [[100], [100, 100]], terminal: ending('completed'), tail: [], expected: [100] },
+    { name: 'settled 100 then last 100 with terminal total 160 only counts the confirmable 60 growth', before: [[100, 100]], terminal: ending('completed'), tail: [[100, 160]], expected: [100, 160] },
+  ];
+  const queued = [[undefined, 0], [110, 210], [110, 210], [undefined, 900, 'turn_other'], [150, 150], [77]];
+  for (const tc of cases) {
+    const mock = mockClient({ async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => {
+        if (!tc.empty) mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+        for (const [last, total] of tc.before ?? [[100, 100]]) emitTerminalUsage(mock, 'turn_1', last, total);
+        mock.emit(tc.terminal);
+        for (const [last, total, turnId = 'turn_1'] of tc.tail ?? queued) emitTerminalUsage(mock, turnId, last, total);
+      });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    } });
+    const adapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
+    const seen = []; let caught;
+    try { for await (const chunk of adapter.stream(baseOptions())) seen.push(chunk); } catch (err) { caught = err; }
+    if (tc.code) assert.equal(caught?.code, tc.code, tc.name);
+    else assert.equal(caught, undefined, `${tc.name} must not throw`);
+    assert.deepEqual(seen.filter(c => c.type === 'usage').map(c => c.usage.totalTokens), tc.expected ?? [100, 210], tc.name);
+    await adapter.dispose();
+  }
+});
+
+test('last-only usage anchor carries across a parked tool step without counting the mirror twice', async () => {
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => {
+        emitTerminalUsage(mock, 'turn_1', 100);
+        mock.emitToolCall({ id: 'req_1', params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_1', tool: 'read_file', arguments: { path: 'a.txt' } } });
+      });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+    onToolReply({ totalReplies }) {
+      if (totalReplies !== 1) return;
+      queueMicrotask(() => {
+        emitTerminalUsage(mock, 'turn_1', 100, 100);
+        emitTerminalUsage(mock, 'turn_1', 80, 180);
+        mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm_done', delta: 'done' } });
+        mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+      });
+    },
+  });
+  const open = Object.assign(async () => mock.client, { preferences: () => ({ toolUsageWaitMs: 0 }) });
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const base = baseOptions({ sessionId: 'sess_last_anchor', tools: [toolSchema('read_file')] });
+  const totals = chunks => chunks.filter(c => c.type === 'usage').map(c => c.usage.totalTokens);
+  const first = await collect(adapter.stream(base));
+  assert.equal(first.at(-1).reason.kind, 'tool-calls');
+  assert.deepEqual(totals(first), [100], 'a last-only snapshot is published without inventing a total');
+  const next = await collect(adapter.stream({ ...base, messages: [...base.messages,
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'read_file', arguments: '{"path":"a.txt"}' }] },
+    { role: 'tool', toolCallId: 'call_1', content: [{ type: 'text', text: 'body' }] }] }));
+  assert.equal(next.at(-1).reason.kind, 'stop');
+  assert.deepEqual(totals(next), [80], 'next step reports the true 80-token growth, not the duplicate 100');
+  assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 1);
+  await adapter.dispose();
+});
+
+test('usage.modelContextWindow only fills missing live capacity for the same provider', async () => {
+  const row = extra => ({ model: 'gpt-5-codex', displayName: 'GPT-5 Codex', inputModalities: ['text'], ...extra });
+  let rows = [row()], window = 272000;
+  const open = async () => {
+    const mock = mockClient({ async onRequest(method) {
+      if (method === 'model/list') return { data: rows.map(r => ({ ...r })), nextCursor: null };
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => {
+        mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+        mock.emit({ method: 'thread/tokenUsage/updated', params: { threadId: 'thr_1', turnId: 'turn_1', tokenUsage: { last: usageTotal(15), total: usageTotal(15), modelContextWindow: window } } });
+        mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+      });
+    } });
+    return mock.client;
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const run = async (overrides = {}) => {
+    const chunks = await collect(adapter.stream(baseOptions(overrides)));
+    assert.equal(chunks.find(c => c.type === 'usage')?.usage.contextWindow, undefined, 'usage gains no extra field');
+    return (await adapter.prepareCall(PROVIDER, 'gpt-5-codex')).model.context?.contextWindow;
+  };
+  const original = (await adapter.catalog()).models;
+  assert.equal((await adapter.resolveModel(PROVIDER, 'gpt-5-codex')).context, undefined);
+  assert.equal(await run(), 272000);
+  assert.equal((await adapter.resolveModel(PROVIDER, 'gpt-5-codex')).context?.contextWindow, 272000);
+  assert.equal(original.get('gpt-5-codex').context, undefined, 'learning must not mutate the lastGood map');
+  assert.notEqual((await adapter.catalog()).models, original, 'cache.models is a private copy after learning');
+  window = 999999; assert.equal(await run(), 272000, 'reported capacity is not overwritten');
+  window = 0; adapter.invalidateCatalog(); assert.equal(await run(), undefined, 'invalid capacity is ignored');
+  rows = [row({ contextWindow: 500000 })]; window = 333333; adapter.invalidateCatalog();
+  assert.equal(await run(), 500000, 'live catalog capacity wins');
+  await adapter.dispose();
+  rows = [row()]; window = 400000;
+  const aux = createAdapter(FakeLlmAdapter, { open });
+  await collect(aux.stream(baseOptions({ purpose: 'title' })));
+  assert.equal((await aux.resolveModel(PROVIDER, 'gpt-5-codex')).context, undefined, 'auxiliary streams cannot teach');
+  assert.deepEqual([...(await aux.catalog()).models.keys()], ['gpt-5-codex']);
+  await assert.rejects(aux.resolveModel(PROVIDER, 'absent-model'), err => err.code === 'CODEX_MODEL_NOT_FOUND');
+  await aux.dispose();
 });

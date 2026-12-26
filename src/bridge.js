@@ -645,6 +645,17 @@ function isLongBase64DataUrl(value) {
   return /^[A-Za-z0-9+/]+={0,2}$/.test(value.slice(header[0].length).replace(/\s+/g, ''));
 }
 
+// Only a full data URL for one media type with a real subtype and explicit parameters, never a
+// sentence, JSON document, short URL, or other data: URL. Newlines may fold the base64 payload;
+// spaces inside it are not treated as encoding.
+function longMediaDataUrlPlaceholder(value) {
+  if (!isLongBase64DataUrl(value)) return '';
+  const trimmed = value.trim();
+  const header = /^data:(image|audio|video)\/[a-z0-9][a-z0-9!#$&^_.+-]*(?:;[a-z0-9!#$&^_.+-]+=[a-z0-9!#$&^_.+-]+)*;base64,/i.exec(trimmed);
+  if (!header || !/^[A-Za-z0-9+/=\r\n]+$/.test(trimmed.slice(header[0].length))) return '';
+  return omittedBinaryPlaceholder({ type: header[1].toLowerCase() });
+}
+
 // Only omit a structured value when its entire shape is a media payload, not business JSON.
 function isPureStructuredMedia(value) {
   // resource.text is not an omitted-binary field. Recognize a long base64 data URL only here,
@@ -740,7 +751,7 @@ function extractResultText(result) {
   // wrapper, which keeps the payload compact.
   const structured = result.structuredContent;
   if (structured !== undefined && structured !== null) {
-    if (typeof structured === 'string') return structured;
+    if (typeof structured === 'string') return longMediaDataUrlPlaceholder(structured) || structured;
     if (isPureStructuredMedia(structured)) return readableResourceText(structured) || omittedBinaryPlaceholder(structured);
     try {
       return JSON.stringify(structured);
@@ -913,9 +924,7 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
   ) {
     items.splice(0, items.length, {
       type: 'text',
-      text: typeof result.structuredContent === 'string'
-        ? result.structuredContent
-        : extractResultText({ structuredContent: result.structuredContent }),
+      text: extractResultText({ structuredContent: result.structuredContent }),
     });
   }
   if (omittedDataImage && items.every(it => it.type === 'text' && it.text === '')) {

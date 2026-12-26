@@ -4,6 +4,7 @@ import { createAdapter, isAccountReady, PROVIDER, readAccount } from './src/adap
 import { createBridge } from './src/bridge.js';
 import { watchFollowUps } from './src/followup.js';
 import { createOpen } from './src/launch.js';
+import { publishLiveUsage } from './src/live-meter.js';
 
 export const name = 'codex-cli-native';
 export const inject = ['llm', 'subprocess'];
@@ -43,10 +44,9 @@ function authSummary(account, config) {
 
 async function status(open, signal, refreshModels, bridge) {
   const client = await open(signal);
-  let shouldRefresh = false;
+  let account;
   try {
-    const account = await readAccount(client);
-    shouldRefresh = true;
+    account = await readAccount(client);
     const summary = authSummary(account, client.config);
     if (!summary) {
       return { kind: 'success', text: '当前 CODEX_HOME 尚未检测到可用登录或第三方配置。请在终端完成 codex login 或配置 config.toml / API Key 后重试。' };
@@ -96,7 +96,7 @@ async function status(open, signal, refreshModels, bridge) {
     return { kind: 'success', text: lines.join('\n') };
   } finally {
     try {
-      if (shouldRefresh && !signal?.aborted) await refreshModels?.(client);
+      if (account && !signal?.aborted) await refreshModels?.(client, account);
     } finally {
       await client.close();
     }
@@ -184,7 +184,7 @@ function createStepTracker(ctx) {
             previous.signal = signal;
           } else {
             // A new turn starts a fresh measurement.
-            meters.set(agent, { turn, signal, startedAt: performance.now(), total: 0, output: 0, cacheRead: 0, latestAt: null });
+            meters.set(agent, { turn, signal, startedAt: performance.now(), total: 0, output: 0, cacheRead: 0, latestAt: null, lastPrompt: null });
           }
         }
         return result;
@@ -225,6 +225,7 @@ function createStepTracker(ctx) {
     const meterSignal = stepSignal ?? signal;
     const activeMeter = meter && meter.signal === meterSignal && !meterSignal?.aborted ? meter : undefined;
     const before = activeMeter ? { total: activeMeter.total, output: activeMeter.output, cacheRead: activeMeter.cacheRead } : undefined;
+    let leaseActive = true;
     return {
       agent,
       signal,
@@ -233,8 +234,9 @@ function createStepTracker(ctx) {
       ...(runInInitiator ? { runInInitiator } : {}),
       ...(followUps ? { bindSteer: (...args) => followUps.bind(...args) } : {}),
       ...(activeMeter ? {
-        recordUsage(usage) {
+        recordUsage(usage, lastPrompt) {
           if (meters.get(agent) !== activeMeter || activeMeter.signal !== meterSignal) return;
+          activeMeter.lastPrompt = null;
           if (!Number.isFinite(usage?.totalTokens) || !Number.isFinite(usage?.outputTokens)) return;
           // Each step reports a cumulative snapshot; replace, never add again.
           activeMeter.total = before.total + usage.totalTokens;
@@ -243,15 +245,32 @@ function createStepTracker(ctx) {
           // read onto an input total that includes that step would understate the hit rate.
           // A later valid snapshot in this step still uses the step-start baseline.
           const stepInput = usage.totalTokens - usage.outputTokens;
+          if (Number.isSafeInteger(lastPrompt) && lastPrompt >= 0 && lastPrompt <= stepInput) activeMeter.lastPrompt = lastPrompt;
           const stepRead = usage.cacheReadTokens;
           activeMeter.cacheRead = Number.isFinite(before.cacheRead)
             && Number.isFinite(stepRead) && stepRead >= 0 && stepRead <= stepInput
             ? before.cacheRead + stepRead
             : null;
-          activeMeter.latestAt = performance.now();
+          const latestAt = performance.now();
+          activeMeter.latestAt = latestAt;
+          const elapsedMs = latestAt - activeMeter.startedAt;
+          const header = agent.session?.header;
+          if (leaseActive && !options?.purpose && header && header.origin !== 'subagent' && header.origin !== 'side'
+            && !(header.delegationDepth > 0) && Number.isFinite(elapsedMs) && elapsedMs > 0
+            && activeMeter.total > 0 && Number.isSafeInteger(activeMeter.total) && activeMeter.output >= 0 && activeMeter.output <= activeMeter.total && Number.isSafeInteger(activeMeter.output)) {
+            publishLiveUsage({
+              at: Date.now(),
+              elapsedMs,
+              outputTokens: activeMeter.output,
+              totalTokens: activeMeter.total,
+            }, () => meters.get(agent) === activeMeter && activeMeter.latestAt === latestAt && !activeMeter.signal?.aborted).catch(() => {});
+          }
         },
       } : {}),
-      close: toolsPending => followUps?.close(toolsPending),
+      close: toolsPending => {
+        leaseActive = false;
+        return followUps?.close(toolsPending);
+      },
       async mayEndSilently() {
         if (options?.purpose || !agent || !currentNotice || noticeSteps.get(agent) !== currentNotice) return false;
         if (!stepSignal || currentNotice.signal !== stepSignal || stepSignal.aborted || signal?.aborted) return false;
@@ -299,7 +318,8 @@ function createStepTracker(ctx) {
     const cache = Number.isFinite(meter.cacheRead) && meter.cacheRead >= 0 && input > 0 && meter.cacheRead <= input
       ? ` · 输入缓存读取 ${meter.cacheRead} token（命中 ${(meter.cacheRead / input * 100).toFixed(1)}%）`
       : '';
-    return `最近原生轮次实测：合计 ${meter.total} token · 输出 ${meter.output} token · 均速 ${(meter.output / elapsed).toFixed(1)} tok/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率）${cache}`;
+    const single = Number.isSafeInteger(meter.lastPrompt) ? ` · 最近单次请求输入（含缓存）${meter.lastPrompt} token` : '';
+    return `最近原生轮次实测：合计 ${meter.total} token · 输出 ${meter.output} token · 均速 ${(meter.output / elapsed).toFixed(1)} tok/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率）${cache}${single}`;
   }
 
   return {
@@ -311,6 +331,37 @@ function createStepTracker(ctx) {
       try { disposePreStepListener?.(); } catch { /* ignore */ }
     },
   };
+}
+
+function sessionProjectionText(agent, ctx) {
+  try {
+    const session = agent?.session;
+    const snapshot = session
+      && ctx.get?.('sessionProjections')?.getProjections?.(session, ['tokenUsage', 'sessionStats', 'contextPressure']);
+    if (!snapshot?.values || !snapshot.meta) return '';
+    const read = key => snapshot.meta[key]?.error === false && snapshot.values[key] && typeof snapshot.values[key] === 'object'
+      ? snapshot.values[key] : undefined;
+    const count = value => Number.isSafeInteger(value) && value >= 0;
+    const lines = [];
+    const usage = read('tokenUsage');
+    if (usage) {
+      const buckets = [usage.uncachedInputTokens, usage.cacheReadTokens, usage.cacheWriteTokens, usage.outputTokens];
+      if (buckets.every(count)) {
+        const total = buckets.reduce((sum, value) => sum + value, 0);
+        if (count(total) && total > 0) lines.push(`本会话全部模型（已结算）用量：合计 ${total} token · 未缓存输入 ${buckets[0]} · 缓存读取 ${buckets[1]} · 缓存写入 ${buckets[2]} · 输出 ${buckets[3]}`);
+      }
+    }
+    const stats = read('sessionStats');
+    if (stats && count(stats.decodeTokens) && Number.isFinite(stats.decodeMs) && stats.decodeMs > 0) {
+      const speed = stats.decodeTokens / (stats.decodeMs / 1000);
+      if (Number.isFinite(speed)) lines.push(`本会话全部模型（已结算）解码均速：${speed.toFixed(1)} tok/s（首个增量至消息提交，可能含工具等待）`);
+    }
+    const window = read('contextPressure')?.contextWindow;
+    if (Number.isSafeInteger(window) && window > 0) lines.push(`最近请求窗口：${window} token`);
+    return lines.join('\n');
+  } catch {
+    return '';
+  }
 }
 
 export function apply(ctx, config = {}) {
@@ -337,8 +388,8 @@ export function apply(ctx, config = {}) {
     const disposeToolsChange = typeof ctx.on === 'function'
       ? ctx.on('tools/change', () => bridge.notifyAllToolsChanged?.())
       : null;
-    const refreshModels = async (client) => {
-      try { await adapter.refreshCatalog?.(client); } catch { /* 刷新失败不影响状态命令 */ }
+    const refreshModels = async (client, account) => {
+      try { await adapter.refreshCatalog?.(client, account); } catch { /* 刷新失败不影响状态命令 */ }
       ctx.emit?.('llm/models-updated', PROVIDER);
     };
     const commandSpec = {
@@ -348,7 +399,11 @@ export function apply(ctx, config = {}) {
       handler: async ({ agent, signal }) => {
         const result = await status(open, signal, refreshModels, bridge);
         const meter = stepTracker.meterText(agent);
-        if (result?.kind === 'success' && meter) result.text += `\n${meter}`;
+        if (result?.kind === 'success') {
+          if (meter) result.text += `\n${meter}`;
+          const projection = sessionProjectionText(agent, ctx);
+          if (projection) result.text += `\n${projection}`;
+        }
         return result;
       },
     };

@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import http from 'node:http';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createConnection, createServer } from 'node:net';
+import { chmod, lstat, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { publishLiveUsage } from '../src/live-meter.js';
 
 const APP_NM = '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/';
 if (typeof registerHooks === 'function' && existsSync(APP_NM)) {
@@ -573,6 +575,9 @@ test('apply reports the current agent accumulated native usage and speed without
       assert.ok(meter && Number(meter[1]) > 0, res.text);
       // These samples are 30/160 and 60/320; both display as 18.8%.
       assert.ok(res.text.includes(`输入缓存读取 ${cacheRead} token（命中 18.8%）`), res.text);
+      assert.ok(res.text.includes('最近单次请求输入（含缓存）60 token'), res.text);
+      assert.doesNotMatch(res.text, /最近单次请求输入（含缓存）160 token/);
+      assert.doesNotMatch(res.text, /本会话全部模型（已结算）|最近请求窗口：/);
     };
     const firstSignal = new AbortController().signal;
     await runStep(1, firstSignal);
@@ -587,11 +592,71 @@ test('apply reports the current agent accumulated native usage and speed without
     const otherRes = await env.commands[0].handler({ agent: other, signal: nextTurnSignal });
     assert.equal(otherRes.kind, 'success');
     assert.doesNotMatch(otherRes.text, /最近原生轮次实测/);
+    let projectionSnapshot;
+    const projectionValues = { tokenUsage: { uncachedInputTokens: 30, cacheReadTokens: 5, cacheWriteTokens: 7, outputTokens: 11, reasoningTokens: 99 }, sessionStats: { decodeTokens: 10, decodeMs: 250 }, contextPressure: { contextWindow: 128000 } };
+    const projectionMeta = { tokenUsage: { error: false }, sessionStats: { error: false }, contextPressure: { error: false } };
+    projectionSnapshot = { values: projectionValues, meta: projectionMeta };
+    const getService = env.ctx.get;
+    env.ctx.get = service => service === 'sessionProjections' ? { getProjections() { if (projectionSnapshot instanceof Error) throw projectionSnapshot; return projectionSnapshot; } } : getService(service);
+    const projectStatus = async () => {
+      const res = await env.commands[0].handler({ agent, signal: nextTurnSignal });
+      assert.equal(res.kind, 'success');
+      return res.text;
+    };
+    const projected = await projectStatus();
+    assert.match(projected, /最近原生轮次实测：合计 220 token/);
+    assert.ok(projected.includes('本会话全部模型（已结算）用量：合计 53 token · 未缓存输入 30 · 缓存读取 5 · 缓存写入 7 · 输出 11'), projected);
+    assert.match(projected, /本会话全部模型（已结算）解码均速：40\.0 tok\/s（首个增量至消息提交，可能含工具等待）/);
+    assert.match(projected, /最近请求窗口：128000 token/);
+    projectionSnapshot = { values: { tokenUsage: { uncachedInputTokens: Number.MAX_SAFE_INTEGER, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1 }, sessionStats: { decodeTokens: 10, decodeMs: 0 }, contextPressure: { contextWindow: -1 } }, meta: projectionMeta };
+    assert.doesNotMatch(await projectStatus(), /本会话全部模型（已结算）|最近请求窗口：/);
+    projectionSnapshot = { values: projectionValues, meta: { ...projectionMeta, tokenUsage: { error: true } } };
+    const partial = await projectStatus();
+    assert.doesNotMatch(partial, /本会话全部模型（已结算）用量：/);
+    assert.match(partial, /本会话全部模型（已结算）解码均速：40\.0 tok\/s（首个增量至消息提交，可能含工具等待）/);
+    projectionSnapshot = new Error('projection failed');
+    assert.doesNotMatch(await projectStatus(), /本会话全部模型（已结算）|最近请求窗口：/);
     await env.adapters[0].adapter.dispose?.();
     env.dispose();
   } finally {
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test('live usage snapshots use only a private same-user Unix socket', { skip: process.platform !== 'darwin' && process.platform !== 'linux', timeout: 5000 }, async t => {
+  const oldHome = process.env.HOME, home = await mkdtemp('/tmp/dsh-live-home-'), other = await mkdtemp('/tmp/dsh-live-other-');
+  const path = join(home, '.dsh-codex-cli-native-live.sock'), snapshot = { at: 1000, elapsedMs: 250, outputTokens: 20, totalTokens: 50 };
+  const received = [], otherConnections = [];
+  let server, otherServer, got;
+  t.after(async () => {
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    for (const item of [server, otherServer]) if (item?.listening) await new Promise(resolve => item.close(resolve));
+    await Promise.all([rm(home, { recursive: true, force: true }), rm(other, { recursive: true, force: true })]);
+  });
+  process.env.HOME = home;
+  await publishLiveUsage(snapshot, () => true);
+  assert.equal(await lstat(path).then(() => true, () => false), false, 'missing endpoint is not created');
+  const done = new Promise(resolve => { got = resolve; });
+  server = createServer(socket => {
+    let frame = '';
+    socket.on('data', chunk => { frame += chunk; });
+    socket.on('end', () => { received.push(frame); got(); });
+  });
+  await new Promise(resolve => server.listen(path, resolve));
+  await chmod(path, 0o600); await publishLiveUsage(snapshot, () => true);
+  await done;
+  assert.equal(received[0], `${JSON.stringify(snapshot)}\n`);
+  assert.deepEqual(Object.keys(JSON.parse(received[0])).sort(), ['at', 'elapsedMs', 'outputTokens', 'totalTokens']);
+  await publishLiveUsage(snapshot, () => false);
+  await chmod(path, 0o666);
+  await publishLiveUsage(snapshot, () => true);
+  assert.equal(received.length, 1, 'cancelled or group/world-accessible sockets are not sent');
+  await rm(path);
+  otherServer = createServer(socket => { otherConnections.push(socket); socket.destroy(); });
+  await new Promise(resolve => otherServer.listen(join(other, 'socket'), resolve));
+  await symlink(join(other, 'socket'), path);
+  await publishLiveUsage(snapshot, () => true);
+  assert.equal(otherConnections.length, 0, 'symlink to another socket is not followed');
 });
 
 test('apply gates MCP tools/call by the assembled toolSet and runs the initiator context end to end', async () => {
@@ -720,8 +785,16 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
   const home = await mkdtemp(join(tmpdir(), 'dsh-codex-idx-'));
   try {
     // 1. ChatGPT with primary + secondary quota windows and default outputVerbosity omitted
+    let accountReadsOk = 0, modelListsOk = 0;
     const subOk = mockSubprocess((msg, stdout) => {
-      if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'chatgpt', planType: 'plus' } } }) + '\n');
+      if (msg.method === 'account/read') {
+        accountReadsOk++;
+        stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'chatgpt', planType: 'plus' } } }) + '\n');
+      }
+      if (msg.method === 'model/list') {
+        modelListsOk++;
+        stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ model: 'gpt-5-codex', inputModalities: ['text'] }], nextCursor: null } }) + '\n');
+      }
       if (msg.method === 'account/rateLimits/read') {
         stdout.write(JSON.stringify({
           id: msg.id,
@@ -743,9 +816,10 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
       imageDetail: 'high',
       idleTimeoutSec: 300,
     });
-    envOk.adapters[0].adapter.refreshCatalog = async () => {}; // spy: index 层契约与本测试无关具体实现
     const resOk = await envOk.commands[0].handler({ signal: new AbortController().signal });
     assert.equal(resOk.kind, 'success');
+    assert.equal(accountReadsOk, 1, 'status account read is reused by the real catalog refresh');
+    assert.equal(modelListsOk, 1, 'the catalog refresh still runs');
     assert.match(resOk.text, /已使用 ChatGPT 订阅登录（plus）/);
     assert.match(resOk.text, /主要额度（300 分钟）：已用 25%；重置：2023-11-14T/);
     assert.match(resOk.text, /次要额度（10080 分钟）：已用 10%；重置：2023-11-20T/);
