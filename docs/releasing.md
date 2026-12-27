@@ -12,11 +12,11 @@
 
 ## 1. 本项目的发布边界
 
-- 当前包版本为 `0.2.49`，已移除 `private: true`，`publishConfig` 固定公开发布到 `https://registry.npmjs.org/`；`v0.2.6` 保留为首个正式 Release，不能移动其 tag 或替换附件。公开仓库为 [AndrewGPU/dsh-codex-cli-native](https://github.com/AndrewGPU/dsh-codex-cli-native)，`origin` 为 `git@github.com:AndrewGPU/dsh-codex-cli-native.git`。源码、Release 和社区收录是独立步骤；实际发布以 GitHub tag、Release 附件和收录 PR 为准，不用本指南推断审核状态。
+- 当前包版本为 `0.2.50`，已移除 `private: true`，`publishConfig` 固定公开发布到 `https://registry.npmjs.org/`；`v0.2.6` 保留为首个正式 Release，不能移动其 tag 或替换附件。公开仓库为 [AndrewGPU/dsh-codex-cli-native](https://github.com/AndrewGPU/dsh-codex-cli-native)，`origin` 为 `git@github.com:AndrewGPU/dsh-codex-cli-native.git`。源码、Release 和社区收录是独立步骤；实际发布以 GitHub tag、Release 附件和收录 PR 为准，不用本指南推断审核状态。
 - 代码以 JavaScript 源码交付，不需编译；没有 npm runtime `dependencies`，无安装脚本。`@deepseek-ai/dsh-llm` 与 `@deepseek-ai/schemastery` 是由 DSH 提供的 host peers，不应打包一套宿主替代品。两项 `peerDependenciesMeta.optional: true` 仅禁止 npm 自动补装宿主，不表示插件可以脱离宿主运行，兼容范围和实际导入仍须验证。
 - 既有验收基线包含 DSH `0.2.3-alpha.4`；`0.2.9` 使用 DSH `0.3.0-rc.2` macOS arm64 构建完成接口和全套回归，对应 `dsh-llm` `0.3.0-rc.2`、schemastery `3.20.0`。现行 DSH 与宿主 peer 的完整范围以 `package.json` 为准，逐版验证边界见 [README 支持表](../README.md#dsh-支持版本)。**声明范围不等于范围内所有版本都已实测**；`0.2.9` 的验收目标是 `0.3.0-rc.2` 与 `codex-cli 0.177.4`，旧代际走缺失能力回退。后续发版仍须核对实际声明与验收记录。
 - Codex CLI 二进制及鉴权由用户准备；本插件不下载 Codex、不代登录。`billion-context` 可选，未运行时自动降级直连。macOS `ChatGPT.app` 内 `codex-cli 0.177.4` 仅完成隔离初始化 / 无登录验收：显式设置 `DSH_TEST_CODEX_EXECUTABLE`，临时 `CODEX_HOME` 与 `cli_auth_credentials_store=file`，隔离真实 CLI 测试单项 1/1 通过，未读取现有账号或发送模型请求。这不等于实际账户聊天 / 所有模型实测，也不承诺 Windows 支持；旧版 `0.177.0-alpha.2.1` 的历史验收记录保留在早期发布说明中。
-- 保留 `package.json` 的运行文件白名单：`index.js`、`client.js`、`src/`、`cordis.patch.yml`、`locale/`、`icon.svg`；另精确纳入 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`docs/licensing.md`、本指南、`docs/market-entry.yml.example`、历史发布说明 `docs/release-notes-0.2.6.md`、`docs/release-notes-0.2.7.md`、`docs/release-notes-0.2.8.md`、`docs/release-notes-0.2.9.md`、`docs/release-notes-0.2.11.md`、`docs/release-notes-0.2.12.md`、`docs/release-notes-0.2.13.md`、`docs/release-notes-0.2.14.md`、`docs/release-notes-0.2.15.md`、`docs/release-notes-0.2.16.md`、`docs/release-notes-0.2.17.md`、`docs/release-notes-0.2.18.md`，`docs/release-notes-0.2.19.md`、`docs/release-notes-0.2.20.md`、`docs/release-notes-0.2.21.md`，`docs/release-notes-0.2.22.md`、`docs/release-notes-0.2.23.md`、`docs/release-notes-0.2.24.md`，`docs/release-notes-0.2.25.md`，`docs/release-notes-0.2.26.md`，`docs/release-notes-0.2.27.md`，`docs/release-notes-0.2.28.md`，`docs/release-notes-0.2.29.md`，`docs/release-notes-0.2.30.md`，`docs/release-notes-0.2.31.md`，`docs/release-notes-0.2.32.md`，`docs/release-notes-0.2.33.md`，`docs/release-notes-0.2.34.md`，`docs/release-notes-0.2.35.md`，`docs/release-notes-0.2.36.md`，`docs/release-notes-0.2.37.md`、`docs/release-notes-0.2.38.md`、`docs/release-notes-0.2.39.md`、`docs/release-notes-0.2.40.md`、`docs/release-notes-0.2.41.md`，`docs/release-notes-0.2.42.md`、`docs/release-notes-0.2.43.md`、`docs/release-notes-0.2.44.md`、`docs/release-notes-0.2.45.md`、`docs/release-notes-0.2.46.md`、`docs/release-notes-0.2.47.md`、`docs/release-notes-0.2.48.md`，以及当前 `docs/release-notes-0.2.49.md`，使许可文件及包内 README 的发布材料链接可用，不要扩大为整个 docs 目录。npm 仍会自动包含包元数据、README 等默认文件，必须检查实际归档。
+- 保留 `package.json` 的运行文件白名单：`index.js`、`client.js`、`src/`、`cordis.patch.yml`、`locale/`、`icon.svg`；另精确纳入 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`docs/licensing.md`、本指南、`docs/market-entry.yml.example`、历史发布说明 `docs/release-notes-0.2.6.md`、`docs/release-notes-0.2.7.md`、`docs/release-notes-0.2.8.md`、`docs/release-notes-0.2.9.md`、`docs/release-notes-0.2.11.md`、`docs/release-notes-0.2.12.md`、`docs/release-notes-0.2.13.md`、`docs/release-notes-0.2.14.md`、`docs/release-notes-0.2.15.md`、`docs/release-notes-0.2.16.md`、`docs/release-notes-0.2.17.md`、`docs/release-notes-0.2.18.md`，`docs/release-notes-0.2.19.md`、`docs/release-notes-0.2.20.md`、`docs/release-notes-0.2.21.md`，`docs/release-notes-0.2.22.md`、`docs/release-notes-0.2.23.md`、`docs/release-notes-0.2.24.md`，`docs/release-notes-0.2.25.md`，`docs/release-notes-0.2.26.md`，`docs/release-notes-0.2.27.md`，`docs/release-notes-0.2.28.md`，`docs/release-notes-0.2.29.md`，`docs/release-notes-0.2.30.md`，`docs/release-notes-0.2.31.md`，`docs/release-notes-0.2.32.md`，`docs/release-notes-0.2.33.md`，`docs/release-notes-0.2.34.md`，`docs/release-notes-0.2.35.md`，`docs/release-notes-0.2.36.md`，`docs/release-notes-0.2.37.md`、`docs/release-notes-0.2.38.md`、`docs/release-notes-0.2.39.md`、`docs/release-notes-0.2.40.md`、`docs/release-notes-0.2.41.md`，`docs/release-notes-0.2.42.md`、`docs/release-notes-0.2.43.md`、`docs/release-notes-0.2.44.md`、`docs/release-notes-0.2.45.md`、`docs/release-notes-0.2.46.md`、`docs/release-notes-0.2.47.md`、`docs/release-notes-0.2.48.md`、`docs/release-notes-0.2.49.md`，以及当前 `docs/release-notes-0.2.50.md`，使许可文件及包内 README 的发布材料链接可用，不要扩大为整个 docs 目录；根目录的 `index.json` 是独立发现索引，不加入 npm 白名单。npm 仍会自动包含包元数据、README 等默认文件，必须检查实际归档。
 - 从 `0.2.7` 增加 npm 分发；npm 与 GitHub Release 使用同一个经审查的 tarball。npm 版本不可重复发布，不能把修改后的元数据作为另一个 `0.2.6` npm 产物冒充原 Release。只有有权限的维护者能发布，登录 / 2FA / WebAuthn 应由维护者在 npm 官方界面完成，不在聊天或源码中传 Token。
 - 许可核查发现 `billion-context` 实际为 MIT 正文 + 产品出处附加条款，不能仅按其包字段写成纯 MIT。发布时保留 README 的显著集成出处与 [第三方完整条款](../THIRD_PARTY_NOTICES.md)；仅外部调用 Codex 不表示获准重分发 ChatGPT.app 或其捆绑二进制。
 
@@ -34,11 +34,11 @@
 
 维护者已确认仓库地址和本插件 MIT 许可。首次推送前应检查远端已有历史，不能因本地曾改写提交身份而默认可以强推覆盖。2026-12-12 核对发现远端对象格式为 SHA-256、本地原历史为 SHA-1，不能直接 fetch / push 混用；发布时在独立 SHA-256 checkout 导入并核验本地历史，保留远端初始化提交，以非强推方式集成。原工作区及原提交不被覆盖。许可证及第三方声明随源码保留，来源或分发范围变化时须重新审查。
 
-[社区投稿 YAML 示例](market-entry.yml.example) 与 [0.2.49 发布说明](release-notes-0.2.49.md) 已填真实仓库、MIT 及审计边界；[0.2.48](release-notes-0.2.48.md)、[0.2.47](release-notes-0.2.47.md)、[0.2.46](release-notes-0.2.46.md)、[0.2.45](release-notes-0.2.45.md)、[0.2.44](release-notes-0.2.44.md)、[0.2.43](release-notes-0.2.43.md)、[0.2.42](release-notes-0.2.42.md)、[0.2.41](release-notes-0.2.41.md)、[0.2.40](release-notes-0.2.40.md)、[0.2.39](release-notes-0.2.39.md)、[0.2.38](release-notes-0.2.38.md)、[0.2.37](release-notes-0.2.37.md)、[0.2.36](release-notes-0.2.36.md)、[0.2.35](release-notes-0.2.35.md)、[0.2.34](release-notes-0.2.34.md)、[0.2.33](release-notes-0.2.33.md)、[0.2.32](release-notes-0.2.32.md)、[0.2.31](release-notes-0.2.31.md)、[0.2.30](release-notes-0.2.30.md)、[0.2.29](release-notes-0.2.29.md)、[0.2.28](release-notes-0.2.28.md)、[0.2.27](release-notes-0.2.27.md)、[0.2.26](release-notes-0.2.26.md)、[0.2.25](release-notes-0.2.25.md)、[0.2.24](release-notes-0.2.24.md)、[0.2.23](release-notes-0.2.23.md)、[0.2.22](release-notes-0.2.22.md)、[0.2.21](release-notes-0.2.21.md)、[0.2.20](release-notes-0.2.20.md)、[0.2.19](release-notes-0.2.19.md)、[0.2.18](release-notes-0.2.18.md)、[0.2.17](release-notes-0.2.17.md)、[0.2.16](release-notes-0.2.16.md)、[0.2.15](release-notes-0.2.15.md)、[0.2.14](release-notes-0.2.14.md)、[0.2.13](release-notes-0.2.13.md)、[0.2.12](release-notes-0.2.12.md)、[0.2.11](release-notes-0.2.11.md)、[0.2.9](release-notes-0.2.9.md)、[0.2.8](release-notes-0.2.8.md)、[0.2.7](release-notes-0.2.7.md) 与 [0.2.6 首发说明](release-notes-0.2.6.md) 保留为历史记录。模板使用固定版本的 Release tarball，提交社区前须验证该附件真实存在、可下载且摘要一致。完整发布提交、实际附件大小及 SHA-256 写入 GitHub Release 正文和独立摘要附件，不回填到被归档包含的文件中，避免摘要自引用。
+[社区投稿 YAML 示例](market-entry.yml.example) 与 [0.2.50 发布说明](release-notes-0.2.50.md) 已填真实仓库、MIT 及审计边界；[0.2.49](release-notes-0.2.49.md)、[0.2.48](release-notes-0.2.48.md)、[0.2.47](release-notes-0.2.47.md)、[0.2.46](release-notes-0.2.46.md)、[0.2.45](release-notes-0.2.45.md)、[0.2.44](release-notes-0.2.44.md)、[0.2.43](release-notes-0.2.43.md)、[0.2.42](release-notes-0.2.42.md)、[0.2.41](release-notes-0.2.41.md)、[0.2.40](release-notes-0.2.40.md)、[0.2.39](release-notes-0.2.39.md)、[0.2.38](release-notes-0.2.38.md)、[0.2.37](release-notes-0.2.37.md)、[0.2.36](release-notes-0.2.36.md)、[0.2.35](release-notes-0.2.35.md)、[0.2.34](release-notes-0.2.34.md)、[0.2.33](release-notes-0.2.33.md)、[0.2.32](release-notes-0.2.32.md)、[0.2.31](release-notes-0.2.31.md)、[0.2.30](release-notes-0.2.30.md)、[0.2.29](release-notes-0.2.29.md)、[0.2.28](release-notes-0.2.28.md)、[0.2.27](release-notes-0.2.27.md)、[0.2.26](release-notes-0.2.26.md)、[0.2.25](release-notes-0.2.25.md)、[0.2.24](release-notes-0.2.24.md)、[0.2.23](release-notes-0.2.23.md)、[0.2.22](release-notes-0.2.22.md)、[0.2.21](release-notes-0.2.21.md)、[0.2.20](release-notes-0.2.20.md)、[0.2.19](release-notes-0.2.19.md)、[0.2.18](release-notes-0.2.18.md)、[0.2.17](release-notes-0.2.17.md)、[0.2.16](release-notes-0.2.16.md)、[0.2.15](release-notes-0.2.15.md)、[0.2.14](release-notes-0.2.14.md)、[0.2.13](release-notes-0.2.13.md)、[0.2.12](release-notes-0.2.12.md)、[0.2.11](release-notes-0.2.11.md)、[0.2.9](release-notes-0.2.9.md)、[0.2.8](release-notes-0.2.8.md)、[0.2.7](release-notes-0.2.7.md) 与 [0.2.6 首发说明](release-notes-0.2.6.md) 保留为历史记录。模板使用固定版本的 Release tarball，提交社区前须验证该附件真实存在、可下载且摘要一致。完整发布提交、实际附件大小及 SHA-256 写入 GitHub Release 正文和独立摘要附件，不回填到被归档包含的文件中，避免摘要自引用。
 
 ### 发布前核对
 
-1. 当前 owner / 仓库为 `AndrewGPU/dsh-codex-cli-native`；发布前检查公开许可、来源署名及发布权限。记录包含最终改动的真实完整提交，不使用旧 HEAD、缩写值或不兼容对象格式的值。本仓库远端完整对象 ID 为 64 位 SHA-256；下文原生索引的 40 位要求是宿主限制，不可通过截断提交值规避。
+1. 当前 owner / 仓库为 `AndrewGPU/dsh-codex-cli-native`；发布前检查公开许可、来源署名及发布权限。记录包含最终改动的真实完整提交，不使用旧 HEAD、缩写值或不兼容对象格式的值。本仓库远端完整对象 ID 为 64 位 SHA-256，不可截断；备用索引按 npm 精确版本安装，不依赖 Git 提交号。
 2. 确认 `package.json` 声明 `dsh.bundle.patch: ./cordis.patch.yml`，该 patch 中插件名为 `dsh-codex-cli-native`，插入 id 为 `codex-cli-native`。仅有 `dsh.client` 不足以形成可安装 bundle。
 3. 在能解析真实宿主 peers 的环境中运行测试，见 [README 测试说明](../README.md#测试)。测试不读取用户账号，也不发送真实模型请求。缺依赖时先修复解析环境，不要把空白 Node 环境的失败写成通过。
 4. 检查工作树与发布内容，不要包含 `auth.json`、`config.toml`、`.codex`、`.dsh`、API Key、Cookie、账号缓存、私有日志或个人目录绝对路径。尤其检查 README、源码、fixture 和归档；通用系统安装路径示例不属于个人数据，但运行时使用用户目录不意味着应将该目录发布。`.gitignore` 已排除根目录常见账号配置与本地 `.tgz`；忽略规则不会移除已被 Git 跟踪的内容，也不代替归档审查。
@@ -51,7 +51,7 @@ node --test
 npm pack --dry-run --ignore-scripts
 npm pack --ignore-scripts
 # 当前版本的产物名；升级版本后同时替换
-tar -tzf dsh-codex-cli-native-0.2.49.tgz
+tar -tzf dsh-codex-cli-native-0.2.50.tgz
 ```
 
 检查 dry-run 清单与实际归档：白名单所列运行代码、语言资源、图标和 patch 应齐全；账户目录、测试输出及临时文件不应出现。展开到独立的审查目录，逐项检查文件内容（仅看文件名不能排除凭据与绝对本机路径），并确认归档内包名、版本和 peers 正确。不要通过删掉 `files` 白名单来解决漏包。
@@ -65,8 +65,8 @@ npm whoami --registry=https://registry.npmjs.org/
 # 如未登录，由维护者自行在官方网页完成登录 / 2FA
 npm login --auth-type=web --registry=https://registry.npmjs.org/
 # 发布已检查的固定归档，不在验收后重新打一个不相同的包
-npm publish ./dsh-codex-cli-native-0.2.49.tgz --access public --ignore-scripts --registry=https://registry.npmjs.org/
-npm view dsh-codex-cli-native@0.2.49 version repository dist --json --registry=https://registry.npmjs.org/
+npm publish ./dsh-codex-cli-native-0.2.50.tgz --access public --ignore-scripts --registry=https://registry.npmjs.org/
+npm view dsh-codex-cli-native@0.2.50 version repository dist --json --registry=https://registry.npmjs.org/
 ```
 
 在隔离目录重新从 npm 安装精确版本，核对 tarball / integrity、全部文件字节、bundle 登记、配置组合和使用真实宿主 peers 的入口导入。不使用 `--force` / 无条件跳过风险提示来冒充成功。registry 返回成功后还须确认公开未认证下载可用，不能仅凭 `npm publish --dry-run` 写成已发布。
@@ -74,13 +74,13 @@ npm view dsh-codex-cli-native@0.2.49 version repository dist --json --registry=h
 ### 经授权后由作者在 GitHub 完成
 
 - 发布已经审查的源码，记录远端对象格式下的完整提交 ID，并固定 tag。源码本身无需 build；避免把可变分支当作可复现安装版本，禁止强推覆盖未经确认的远端历史。
-- 创建 `v0.2.49` Release，将从同一源码生成并审查的 `dsh-codex-cli-native-0.2.49.tgz` 作为附件；以 [版本发布说明](release-notes-0.2.49.md) 为正文，另附真实提交、测试环境及结果、附件大小、归档 SHA-256。同时上传 `SHA256SUMS.txt`。macOS 可用 `shasum -a 256 dsh-codex-cli-native-0.2.49.tgz` 生成摘要，不照抄其他构建的值。创建后重新下载附件、核对摘要和 tag 指向，之后再提交社区 tarball。可选配套视图另附独立的 [token-monitor-codex-live.tmplugin](https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.2.49/token-monitor-codex-live.tmplugin)（Token Monitor 0.114.x，macOS/Linux；视图 0.1.3）；它按跨主会话的最新回执显示累计和均速（含工具等待，非逐 token），经同用户私有 Unix socket 接收四项数字，不写入账本；可选后台默认关闭，需用户信任后启用。该附件只随 GitHub Release 提供，不进入 npm 包或仓库，单独记录大小与 SHA-256。
+- 创建 `v0.2.50` Release，将从同一源码生成并审查的 `dsh-codex-cli-native-0.2.50.tgz` 作为附件；以 [版本发布说明](release-notes-0.2.50.md) 为正文，另附真实提交、测试环境及结果、附件大小、归档 SHA-256。同时上传 `SHA256SUMS.txt`。macOS 可用 `shasum -a 256 dsh-codex-cli-native-0.2.50.tgz` 生成摘要，不照抄其他构建的值。创建后重新下载附件、核对摘要和 tag 指向，之后再提交社区 tarball。可选配套视图另附独立的 [token-monitor-codex-live.tmplugin](https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.2.50/token-monitor-codex-live.tmplugin)（Token Monitor 0.114.x，macOS/Linux；视图 0.1.3）；它按跨主会话的最新回执显示累计和均速（含工具等待，非逐 token），经同用户私有 Unix socket 接收四项数字，不写入账本；可选后台默认关闭，需用户信任后启用。该附件只随 GitHub Release 提供，不进入 npm 包或仓库，单独记录大小与 SHA-256。
 - 在可信网络和单独授权的测试 profile 中验收发布产物的加载、patch 激活、UI 入口和 `/codex-cli-status`。不要在用户的日常 profile 上悄悄做安装验收；本文没有执行此验收。
 
 本版本使用如下固定 tag + 带版本文件名的附件地址；投稿前验证实际下载和摘要，不能只验证 URL 格式：
 
 ```text
-https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.2.49/dsh-codex-cli-native-0.2.49.tgz
+https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.2.50/dsh-codex-cli-native-0.2.50.tgz
 ```
 
 若换仓库名也要同步替换。使用固定 tag + 带版本文件名；不要把 `releases/latest/download/` 与带版本文件名拼接，否则下一次发版可能静默失效。
@@ -98,7 +98,7 @@ https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.2.49/dsh-
 3. 不要手改社区生成的 README；合并后维护者流程自动生成并重建网站。需要本地预览时，遵循该社区指南的生成/校验命令，不要把这一步与本插件的测试混为一谈。
 4. 等待维护者审核；合并、目录发布、市场缓存刷新是不同阶段。未实际搜索并核对来源前，不对用户承诺已经上架。
 
-已提供与 MIT、仓库地址和 `v0.2.49` 对齐的 [投稿示例](market-entry.yml.example)。验证 Release 附件可下载后复制到社区仓库的 `data/plugins/AndrewGPU__dsh-codex-cli-native.yml`；如未来迁移仓库或升级版本，同步修改 URL、name、文件名及版本化 tarball。社区 YAML 没有 license 字段；不要添加非标准字段，许可全文与外部依赖边界由插件仓库及归档保留。内容如下：
+已提供与 MIT、仓库地址和 `v0.2.50` 对齐的 [投稿示例](market-entry.yml.example)。验证 Release 附件可下载后复制到社区仓库的 `data/plugins/AndrewGPU__dsh-codex-cli-native.yml`；如未来迁移仓库或升级版本，同步修改 URL、name、文件名及版本化 tarball。社区 YAML 没有 license 字段；不要添加非标准字段，许可全文与外部依赖边界由插件仓库及归档保留。内容如下：
 
 ```yaml
 url: https://github.com/AndrewGPU/dsh-codex-cli-native
@@ -107,7 +107,7 @@ category: model
 description:
   en: 'MIT-licensed DSH adapter for a separately installed official Codex CLI, with DSH tools and image input.'
   zh: '采用 MIT 许可的 DSH 适配器，通过另行安装的官方 Codex CLI 提供对话、DSH 工具及图片输入。'
-tarball: https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.2.49/dsh-codex-cli-native-0.2.49.tgz
+tarball: https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.2.50/dsh-codex-cli-native-0.2.50.tgz
 ```
 
 模板基于当前字段规则：`description.en` 必填、非空、单行，指南要求以句号结尾；`zh` 可选，省略时维护者可补。文件里不要写注释。只使用已定义的 `url`、`name`、`category`、`description`，以及可选的 `icon` / `tarball`；**不要杜撰 `npm`、`commit` 等 YAML 字段**。
@@ -117,7 +117,7 @@ tarball: https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.
 本项目源码可直接安装，故 `tarball` 不是必填。若希望市场优先提供经过审查的打包产物，可在真实 Release 发布后增加：
 
 ```yaml
-tarball: https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.2.49/dsh-codex-cli-native-0.2.49.tgz
+tarball: https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.2.50/dsh-codex-cli-native-0.2.50.tgz
 ```
 
 社区要求 HTTPS 的 GitHub Release 托管归档。不能拿本地路径、任意下载站或不存在的附件凑数。可选 `icon` 必须为 GitHub 托管的 PNG/JPG/JPEG/WebP 位图；本项目 `icon.svg` 是插件本体图标，**不能原样拿作社区 YAML 的 icon**，省略可回退为作者头像。
@@ -143,18 +143,20 @@ tarball: https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.
 - **DSH 原生 Discover**：社区 [README](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin#readme) 给出的 `https://cdn.jsdelivr.net/npm/dsh-plugin-catalog/index.json` 是 format-1 导出，当前只覆盖有已知 npm 版本的条目。**GitHub-only 条目不保证进入这份导出**；可使用社区市场入口、本地目录，或下一节的作者自定义索引。
 - 安装第三方插件会执行代码；被收录不是安全审计，用户仍应审查仓库与产物。
 
-## 4. 自定义 DSH 原生索引（与社区 YAML 分开）
+## 4. 自定义 DSH 原生索引（npm 型，与社区 YAML 分开）
 
-对于兼容对象格式的仓库，作者可另行维护原生索引；它不是把上一节 YAML 转成同名 JSON，也不是 dsh-m 内部精选注册表。**本仓库当前远端为 SHA-256，而下述宿主 Git source 只接受 40 位 SHA-1，故当前不提供本仓库可安装的 format-1 Git 索引。**不能截断、伪造 SHA 或拿本地 SHA-1 提交冒充远端可用提交；本次社区收录使用真实 Release tarball，原生索引须等宿主支持对应对象格式或采用另行验证的兼容分发方案。
+本仓库另行维护 **npm 型** format-1 索引（`source.type: npm`，按 npm 精确版本安装，不使用 Git 提交 SHA，也不涉及旧 Git source 的 SHA-256 限制）；它不是上一节 YAML 的 JSON 版本，也不是 dsh-m 精选注册表。索引位于仓库 `main` 分支根目录的 `index.json`，可在 DSH **插件 → 发现（Discover）→ 索引源（Index sources）** 添加以下任一地址：
 
-以下规则依据宿主 `@deepseek-ai/dsh-plugin-market-index` `0.2.3-alpha.4` 的实际 `parseMarketIndex` / `marketInstallTarget` 实现核对。故意只列生成步骤，不提供未经实际版本/提交核验的完整可安装 JSON：
+- https://raw.githubusercontent.com/AndrewGPU/dsh-codex-cli-native/main/index.json
+- https://cdn.jsdelivr.net/gh/AndrewGPU/dsh-codex-cli-native@main/index.json
 
-1. 生成 format-1 JSON：顶层 `format` 为数字 `1`，具备 `title` 和 `plugins` 数组。单个插件使用包名 `dsh-codex-cli-native`，提供非空 `versions`；每个版本写真实精确 SemVer、真实发布的 Unix **秒** `publishTimestamp`，以及安装 `source`。
-2. 当前 GitHub 源码模式用 `source.type: git`，`source.url` 为不含凭据、query、fragment 的规范 HTTPS 仓库地址，`source.commit` 为真实的 **40 位小写十六进制 SHA**。不要填 tag、分支、缩写 SHA 或 `.tgz` URL；format-1 的 Git source 不接受 tarball。根目录插件无需 `path`。
-3. `engines.dsh` 应与该版本包的实际声明一致。若添加分类，在顶层 `metadata.categories` 声明对应 id，再由插件 `metadata.category` 引用；不能照搬社区 YAML 的 `category` 就假定有效。多语言文本若用对象则必须有 `en`。
-4. 用目标宿主版本的 `parseMarketIndex(document, absoluteIndexUrl)` 验证生成文档，再用 `marketInstallTarget` 核对得到的 Git 安装目标确实固定到该 SHA。语法校验不验证远端仓库、提交、版本元数据真实性或 bundle 可运行性，仍需审查与经授权的独立安装验收。
-5. 将校验后的 JSON 发布在用户能读取的 HTTPS 地址。在 DSH **插件 → 发现（Discover）→ 索引源（Index sources）** 添加这个文档地址，再搜索并核对插件/版本。索引文档 URL 与 `source.url`（插件仓库）不是同一个概念。
-6. 后续版本新增精确版本记录并更新 SHA/时间/兼容声明；不要改写旧版本对应提交。维护自定义索引不等于完成社区收录。
+此前订阅旧索引地址的客户端需切换到上述任一地址并重新核对插件与版本。今后每次发版只更新 `main` 根目录这一份 `index.json`，不再维护其他副本；它独立于 npm 包，**不加入 `package.json` 的 `files` 白名单**。索引须在 npm 实际发布、取得真实 `publishTimestamp` 后另行生成；本指南不生成索引，也不预填发布时间。
+
+以下规则依据宿主 `@deepseek-ai/dsh-plugin-market-index` `0.4.0-rc.1` 的实际实现核对：
+
+1. 顶层 `format` 为数字 `1`，具备 `title` 和 `plugins` 数组；插件名为 `dsh-codex-cli-native`，`versions` 非空。每个版本写真实精确 SemVer、npm 实际发布的 Unix 秒 `publishTimestamp`、`source: { "type": "npm" }`（仅非默认 HTTPS registry 时写 `source.registry`；当前默认 `https://registry.npmjs.org/` 可省略），以及与该版本包一致的 `engines.dsh`。不要使用 Git 的 `commit` / `url` / `path` 字段，也不要填 tag 或 `.tgz` URL。
+2. 用目标宿主版本的 `parseMarketIndex(document, absoluteIndexUrl)` 校验文档，再对已校验版本调用 `marketInstallTarget(name, version)`，确认安装目标为 `dsh-codex-cli-native@<version>`。语法校验不验证 npm 是否已发布、发布时间是否真实或 bundle 是否可运行，仍需核对 npm 元数据并做经授权的独立安装验收。
+3. 将校验后的 `index.json` 提交至 `main` 根目录；用户添加上面任一地址后搜索核对。索引地址与插件仓库、npm 包页面不同；jsDelivr 镜像可能有缓存延迟。后续版本只在这份 `index.json` 中新增版本记录与真实发布时间，不改写旧记录、不另建每版索引。维护自定义索引不等于完成社区收录。
 
 普通 Node 不能把 macOS App 的 `app.asar` 当普通目录直接读取；如需检查随 App 打包的实际 schema，可使用 App 自带 Electron Node 运行时做只读检查。独立 Node 项目则需可解析到对应版本的索引校验包，不要照抄某台机器的 asar 绝对路径到发布内容中。
 
@@ -195,6 +197,6 @@ tarball: https://github.com/AndrewGPU/dsh-codex-cli-native/releases/download/v0.
 - [ ] npm 精确版本公开可读、未认证下载 / integrity 正确；安装器未自动复制宿主，两个市场实际安装源分别验证；未把 registry 发布当作社区已合并。
 - [ ] 经单独授权在独立 profile 验证实际产物；一键安装不被描述为自动下载 Codex 或自动登录。
 - [ ] 社区 YAML 只改本条，符合当前贡献规则；没有把尚未合并/同步写成已上架。
-- [ ] 自定义索引（如提供）通过目标宿主 schema 校验，Git SHA 与发布源码一致。
+- [ ] 自定义索引（npm 型）通过目标宿主 schema 校验，版本与发布时间对应 npm 实际发布，且未加入 npm 白名单。
 
 本指南的编写不代表上述发布、安装或收录操作已经执行。
