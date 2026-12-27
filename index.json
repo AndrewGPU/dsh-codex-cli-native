@@ -1,0 +1,122 @@
+{
+  "format": 1,
+  "title": "dsh-codex-cli-native releases",
+  "description": "Author-maintained backup index for the dsh-codex-cli-native npm releases.",
+  "plugins": [
+    {
+      "name": "dsh-codex-cli-native",
+      "title": "dsh-codex-cli-native",
+      "description": {
+        "en": "Use the local official Codex CLI for a separate DSH chat route.",
+        "zh": "让 DSH 通过本地官方 Codex CLI 使用独立对话路由。"
+      },
+      "author": "andrew",
+      "homepage": "https://github.com/AndrewGPU/dsh-codex-cli-native",
+      "repository": {
+        "url": "https://github.com/AndrewGPU/dsh-codex-cli-native"
+      },
+      "versions": [
+        {
+          "version": "0.2.50",
+          "publishTimestamp": 1798380257,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3 || >=0.3.0-rc.1 <0.4.0-0 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-alpha.3 || 0.4.0-rc.1"
+          }
+        },
+        {
+          "version": "0.2.49",
+          "publishTimestamp": 1798373764,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3 || >=0.3.0-rc.1 <0.4.0-0 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-alpha.3 || 0.4.0-rc.1"
+          }
+        },
+        {
+          "version": "0.2.48",
+          "publishTimestamp": 1798370494,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3 || >=0.3.0-rc.1 <0.4.0-0 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-alpha.3 || 0.4.0-rc.1"
+          }
+        },
+        {
+          "version": "0.2.47",
+          "publishTimestamp": 1798365057,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3 || >=0.3.0-rc.1 <0.4.0-0 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-alpha.3 || 0.4.0-rc.1"
+          }
+        },
+        {
+          "version": "0.2.46",
+          "publishTimestamp": 1798362386,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3 || >=0.3.0-rc.1 <0.4.0-0 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-alpha.3 || 0.4.0-rc.1"
+          }
+        },
+        {
+          "version": "0.2.45",
+          "publishTimestamp": 1798358939,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3 || >=0.3.0-rc.1 <0.4.0-0 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-alpha.3 || 0.4.0-rc.1"
+          }
+        },
+        {
+          "version": "0.2.44",
+          "publishTimestamp": 1798350922,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3 || >=0.3.0-rc.1 <0.4.0-0 || 0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-alpha.3 || 0.4.0-rc.1"
+          }
+        },
+        {
+          "version": "0.2.43",
+          "publishTimestamp": 1798288546,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3 || >=0.3.0-rc.1 <0.4.0-0 || 0.4.0-alpha.1 || 0.4.0-alpha.2"
+          }
+        },
+        {
+          "version": "0.2.42",
+          "publishTimestamp": 1798277369,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3 || >=0.3.0-rc.1 <0.4.0-0 || 0.4.0-alpha.1 || 0.4.0-alpha.2"
+          }
+        },
+        {
+          "version": "0.2.41",
+          "publishTimestamp": 1798268197,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.2.3-alpha.4 <0.2.3 || >=0.3.0-rc.1 <0.4.0-0 || 0.4.0-alpha.1"
+          }
+        }
+      ]
+    }
+  ]
+}
