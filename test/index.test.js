@@ -568,7 +568,7 @@ test('apply reports the current agent accumulated native usage and speed without
       for await (const chunk of env.adapters[0].adapter.stream({ provider: 'codex-cli-native', model: 'gpt-5-codex', sessionId: agent.session.id, signal, messages })) chunks.push(chunk);
       assert.deepEqual(chunks.filter(chunk => chunk.type === 'usage').map(chunk => [chunk.usage.totalTokens, chunk.usage.outputTokens]), [[140, 40], [220, 60]]);
     };
-    const assertMeter = async (signal, total, output, cacheRead) => {
+    const assertMeter = async (signal, total, output, cacheRead, step) => {
       const res = await env.commands[0].handler({ agent, signal });
       assert.equal(res.kind, 'success');
       const meter = new RegExp(`最近原生轮次实测：合计 ${total} token · 输出 ${output} token · 均速 (\\d+\\.\\d) tok\\/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率） · 最近真实回执：\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z`).exec(res.text);
@@ -579,20 +579,21 @@ test('apply reports the current agent accumulated native usage and speed without
       assert.ok(res.text.includes('最近单次请求输入（含缓存）60 token'), res.text);
       assert.doesNotMatch(res.text, /最近单次请求输入（含缓存）160 token/);
       assert.doesNotMatch(res.text, /本会话全部模型（已结算）|最近请求窗口：/);
+      assert.equal(/最近记账步骤：([^·\n]+)/.exec(res.text)?.[1]?.trim(), step, res.text);
     };
     const firstSignal = new AbortController().signal;
     await runStep(1, firstSignal);
-    await assertMeter(firstSignal, 220, 60, 30);
+    await assertMeter(firstSignal, 220, 60, 30, '新线程');
     // A second step in the same turn re-reports 140→220 on a fresh thread: add it to the 220 already measured.
     const secondSignal = new AbortController().signal;
     await runStep(1, secondSignal);
-    await assertMeter(secondSignal, 440, 120, 60);
+    await assertMeter(secondSignal, 440, 120, 60, '新线程');
     const nextTurnSignal = new AbortController().signal;
     await runStep(2, nextTurnSignal);
-    await assertMeter(nextTurnSignal, 220, 60, 30);
+    await assertMeter(nextTurnSignal, 220, 60, 30, '新线程');
     const otherRes = await env.commands[0].handler({ agent: other, signal: nextTurnSignal });
     assert.equal(otherRes.kind, 'success');
-    assert.doesNotMatch(otherRes.text, /最近原生轮次实测/);
+    assert.doesNotMatch(otherRes.text, /最近原生轮次实测|最近记账步骤/);
     let projectionSnapshot;
     const projectionValues = { tokenUsage: { uncachedInputTokens: 30, cacheReadTokens: 5, cacheWriteTokens: 7, outputTokens: 11, reasoningTokens: 99 }, sessionStats: { decodeTokens: 10, decodeMs: 250 }, contextPressure: { contextWindow: 128000 } };
     const projectionMeta = { tokenUsage: { error: false }, sessionStats: { error: false }, contextPressure: { error: false } };
@@ -606,6 +607,7 @@ test('apply reports the current agent accumulated native usage and speed without
     };
     const projected = await projectStatus();
     assert.match(projected, /最近原生轮次实测：合计 220 token/);
+    assert.match(projected, /最近记账步骤：新线程/);
     assert.ok(projected.includes('本会话全部模型（已结算）用量：合计 53 token · 未缓存输入 30 · 缓存读取 5 · 缓存写入 7 · 输出 11'), projected);
     assert.match(projected, /本会话全部模型（已结算）解码均速：40\.0 tok\/s（首个增量至消息提交，可能含工具等待）/);
     assert.match(projected, /最近请求窗口：128000 token/);
@@ -1236,6 +1238,7 @@ test('system-prompt/assemble neutralizes only the exact identity section on the 
 test('agent/pre-step notice leases gate silent endings by sender and active children', async () => {
   const home = await mkdtemp(join(tmpdir(), 'dsh-codex-notice-'));
   const running = (id, parentId) => ({ kind: 'child', id, parentId, activity: 'running' });
+  const inactive = (id, parentId = 'sess_parent') => ({ ...running(id, parentId), activity: 'inactive' });
   const body = 'a human-sounding body that must never decide';
   const notice = sender => ({
     role: 'user',
@@ -1253,8 +1256,12 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
     source: { kind, form: 'snapshot' },
   });
   const human = text => ({ role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } });
+  const noticesAB = () => [notice('child_a'), notice('child_b')];
+  const endedABC = () => [inactive('child_a'), inactive('child_b'), inactive('child_c')];
+  const queued = (...messages) => messages.map((message, index) => ({ ...message, id: `pending_${index}` }));
+  const pendingC = () => queued(relay('child_c'), notice('child_c'));
   try {
-    for (const [label, messages, descendants, childStatus, listError, expected] of [
+    for (const [label, messages, descendants, childStatus, listError, expected, continuation = {}] of [
       ['relay, notice and snapshot from the same sender', [relay('child_a'), notice('child_a'), snapshot()], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'stop'],
       ['external relay without a matching notice', [notice('child_a'), relay('child_c')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
       ['external relay with same-sender notice and an active child', [relay('grandchild'), notice('grandchild')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent'), running('grandchild', 'child_a')], 'running', undefined, 'EMPTY_RESPONSE'],
@@ -1264,6 +1271,12 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
       ['another child running', [notice('child_a')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'stop'],
       ['another child idle with pending inbox', [notice('child_a')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'idle', undefined, 'EMPTY_RESPONSE'],
       ['only the sender', [notice('child_a')], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
+      ['A+B notices with ended C relay and notice queued on parent next-step', noticesAB(), endedABC(), 'idle', undefined, 'stop', { nextStep: pendingC() }],
+      ['same sender notice queued on parent next-step', [notice('child_a')], [inactive('child_a')], 'idle', undefined, 'stop', { nextStep: queued(notice('child_a')) }],
+      ['unlisted sender relay queued on parent next-step', noticesAB(), endedABC(), 'idle', undefined, 'EMPTY_RESPONSE', { nextStep: queued(relay('child_outside')) }],
+      ['human input queued on parent next-step', noticesAB(), endedABC(), 'idle', undefined, 'EMPTY_RESPONSE', { nextStep: queued(human('pending human')) }],
+      ['ended C notice queued only on parent next-turn', noticesAB(), endedABC(), 'idle', undefined, 'EMPTY_RESPONSE', { nextTurn: queued(notice('child_c')) }],
+      ['same-turn prior human input blocks queued-child continuation', noticesAB(), endedABC(), 'idle', undefined, 'EMPTY_RESPONSE', { nextStep: pendingC(), priorHuman: true }],
       ['non-notice input', [human('hello')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
       ['mixed human and notice', [notice('child_a'), human('hello')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
       ['mixed human with relay and notice from the same sender', [notice('child_a'), relay('child_a'), human('hello')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
@@ -1279,7 +1292,9 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
           queueMicrotask(() => stdout.write(JSON.stringify({ method: 'turn/completed', params: { threadId: 'thr_notice', turn: { id: 'turn_notice', status: 'completed', items: [] } } }) + '\n'));
         }
       });
-      const agent = { id: 'agent_notice', session: { id: 'sess_parent' } };
+      const inbox = { nextStep: continuation.nextStep ?? [], nextTurn: continuation.nextTurn ?? [] };
+      const before = structuredClone(inbox);
+      const agent = { id: 'agent_notice', session: { id: 'sess_parent' }, inbox };
       const calls = [];
       const env = mockCtx(sub, {
         agents: { get: sid => (sid === 'sess_parent' ? agent : (descendants.some(entry => entry.id === sid) ? { status: childStatus, inbox: { hasPending: childStatus === 'idle' } } : undefined)) },
@@ -1288,12 +1303,14 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
       apply(env.ctx, { executable: '/bin/codex', codexHome: home, transport: 'auto' });
       const ac = new AbortController();
       let nextCalls = 0;
-      const result = await env.listeners.get('agent/pre-step')(
-        { agent, modelSelection: { provider: 'codex-cli-native' }, signal: ac.signal },
-        async () => { nextCalls++; return { kind: 'enter', messages }; },
+      const preStep = admitted => env.listeners.get('agent/pre-step')(
+        { agent, modelSelection: { provider: 'codex-cli-native' }, signal: ac.signal, turn: 5 },
+        async () => { nextCalls++; return { kind: 'enter', messages: admitted }; },
       );
+      if (continuation.priorHuman) await preStep([{ ...human('earlier human request'), id: 'earlier_human' }]);
+      const result = await preStep(messages);
       assert.deepEqual(result, { kind: 'enter', messages }, label);
-      assert.equal(nextCalls, 1, label);
+      assert.equal(nextCalls, continuation.priorHuman ? 2 : 1, label);
       const chunks = [];
       const stream = async () => {
         for await (const chunk of env.adapters[0].adapter.stream({
@@ -1309,6 +1326,7 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
       } else {
         await assert.rejects(stream, err => err?.code === 'EMPTY_RESPONSE', label);
       }
+      assert.deepEqual(agent.inbox, before, label);
       await env.adapters[0].adapter.dispose?.();
       env.dispose();
     }

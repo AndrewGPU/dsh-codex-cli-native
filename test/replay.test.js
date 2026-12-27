@@ -286,7 +286,8 @@ test('mixed tool arguments at the item ceiling stay paired, but one token over d
     toolResult('c1', 'ok'),
   ], { budgetTokens: 1_000 });
   const exact = build('ab');
-  assert.equal(exact.anyElided, false);
+  assert.equal(exact.anyElided, true);
+  assert.match(exact.items[0].content[0].text, /characters elided by the replay budget/);
   assert.deepEqual(exact.items.slice(-2).map(item => item.type), ['function_call', 'function_call_output']);
   const oversized = build('abc');
   assert.equal(oversized.anyElided, true);
@@ -336,7 +337,8 @@ test('oversized CJK failed tool output stays within the 400-token ceiling', () =
 
   const exactText = `${'中'.repeat(380)}abc`;
   const exact = build(toolResult('c1', exactText));
-  assert.equal(exact.anyElided, false);
+  assert.equal(exact.anyElided, true);
+  assert.match(exact.items[0].content[0].text, /characters elided by the replay budget/);
   assert.equal(outputOf(exact), exactText);
 });
 

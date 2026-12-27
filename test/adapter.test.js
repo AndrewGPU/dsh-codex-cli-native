@@ -2866,6 +2866,7 @@ test('inline resize notices bind per image occurrence when the active SDK emits 
 test('canResume rejects mid-loop system, tool schema, or prefix history edits and parkSession eviction race with dispose() leaks nothing', async () => {
   // 1. Fingerprint rejects system prompt change, tool schema change (same name), and prefix history edit
   const mocks = [];
+  let testPreface = null;
   const adapter = createAdapter(FakeLlmAdapter, {
     toolBatchSettleMs: 5,
     toolBatchMaxMs: 20,
@@ -2876,6 +2877,7 @@ test('canResume rejects mid-loop system, tool schema, or prefix history edits an
           if (method !== 'turn/start') return;
           queueMicrotask(() => {
             if (idx % 2 === 0) {
+              if (testPreface) m.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: `pre_${idx}`, delta: testPreface } });
               m.emitToolCall({ id: 'r1', params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c1', tool: 't1', arguments: '{}' } });
             } else {
               m.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: `fresh-${idx}` } });
@@ -2931,8 +2933,18 @@ test('canResume rejects mid-loop system, tool schema, or prefix history edits an
       { type: 'tool-call', id: 'c1', name: 't1', arguments: '{}' },
       { type: 'tool-call', id: 'c2', name: 't1', arguments: '{}' },
     ]],
+    ['visible text', [
+      { type: 'text', text: 'injected' },
+      { type: 'tool-call', id: 'c1', name: 't1', arguments: '{}' },
+    ]],
+    ['attachment', [
+      { type: 'image', url: 'data:image/png;base64,AQID' },
+      { type: 'tool-call', id: 'c1', name: 't1', arguments: '{}' },
+    ]],
+    ['erased preface', [{ type: 'tool-call', id: 'c1', name: 't1', arguments: '{}' }], 'erased preface'],
   ];
-  for (const [label, calls] of editedCalls) {
+  for (const [label, calls, preface] of editedCalls) {
+    testPreface = preface ?? null;
     await collect(adapter.stream(baseOptions({ sessionId: `fp_${label}`, tools: [toolSchema('t1')] })));
     const parked = mocks.at(-1);
     const resumed = await collect(adapter.stream(baseOptions({
@@ -6463,7 +6475,7 @@ test('idle parking clears prior item ids so a reused id is not silently truncate
 
   const toolMessages = [
     ...baseOptions().messages,
-    { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'read_file', arguments: '{"path":"a.txt"}' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'First answer.' }, { type: 'tool-call', id: 'call_1', name: 'read_file', arguments: '{"path":"a.txt"}' }] },
     { role: 'tool', toolCallId: 'call_1', content: [{ type: 'text', text: 'body' }] },
   ];
   const step2 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_items', tools, messages: toolMessages })));
@@ -7093,12 +7105,13 @@ test('dynamicTools dedupe and sort by name regardless of input order', async () 
   const adapter = createAdapter(FakeLlmAdapter, { open });
   const assistantOk = { role: 'assistant', content: [{ type: 'text', text: 'ok' }] };
   const next = text => ({ role: 'user', content: [{ type: 'text', text }] });
-  const readFile = required => ({ ...toolSchema('read_file'), parameters: {
+  const readFile = (required, additionalProperties) => ({ ...toolSchema('read_file'), parameters: {
     type: 'object', properties: { path: { type: 'string' }, mode: { type: 'string' } }, required,
+    ...(additionalProperties === undefined ? {} : { additionalProperties }),
   } });
   const step1 = await collect(adapter.stream(baseOptions({
     sessionId: 'sess_sort',
-    tools: [toolSchema('run_cmd', { deferLoading: true }), readFile(['path', 'mode']), toolSchema('run_cmd')],
+    tools: [toolSchema('run_cmd', { deferLoading: true }), readFile(['path', 'mode'], true), toolSchema('run_cmd')],
   })));
   assert.equal(step1.at(-1).reason.kind, 'stop');
   assert.deepEqual(
@@ -7106,8 +7119,9 @@ test('dynamicTools dedupe and sort by name regardless of input order', async () 
     ['read_file', 'run_cmd'],
   );
   assert.deepEqual(mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools[0].inputSchema.required, ['path', 'mode']);
+  assert.equal(mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools[0].inputSchema.additionalProperties, true);
 
-  // Reordered tools and required entries keep the same toolsDigest and only send the new delta.
+  // Reordered tools/required entries and the omitted open default keep the same toolsDigest.
   const step2 = await collect(adapter.stream(baseOptions({
     sessionId: 'sess_sort',
     tools: [readFile(['mode', 'path']), toolSchema('run_cmd', { deferLoading: true })],
@@ -7123,6 +7137,15 @@ test('dynamicTools dedupe and sort by name regardless of input order', async () 
   })));
   assert.equal(step3.at(-1).reason.kind, 'stop');
   assert.equal(mocks.length, 2, 'changed required set must rebuild the parked thread');
+  const step4 = await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_sort',
+    tools: [readFile(['path']), toolSchema('run_cmd', { deferLoading: true })],
+    messages: [...baseOptions().messages, assistantOk, next('next'), assistantOk, next('again'),
+      { role: 'assistant', content: [{ type: 'text', text: 'EDITED' }] }, next('edited next')],
+  })));
+  assert.equal(step4.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 3, 'edited backfilled answer must rebuild the parked thread');
+  assert.match(JSON.stringify(mocks[2].requests.find(r => r.method === 'thread/inject_items')?.params.items), /EDITED/);
   await adapter.dispose();
 });
 
@@ -7996,9 +8019,20 @@ test('trailing tool-result images bind to their own source message and keep loca
   const open = async () => mock.client;
   open.preferences = () => ({ speedMode: 'standard', outputVerbosity: 'default', reasoningSummary: 'auto', imageDetail: 'auto', idleTimeoutMs: 60000 });
   const call = (id) => ({ role: 'assistant', content: [{ type: 'tool-call', id, name: 'bash', arguments: '{"cmd":"ls"}' }] });
+  const live = { attachmentId: 'live', name: 'live.png', coordinateSpace: { width: 100, height: 100 } };
+  let liveReads = 0;
+  const fresh = { role: 'tool', toolCallId: 'dup', content: [{ type: 'text', text: 'fresh output' },
+    { type: 'image', attachment: { attachmentId: 'local', name: 'pic.png' } },
+    { type: 'image', attachment: live }] };
   const adapter = createAdapter(FakeLlmAdapter, {
     open,
-    getAttachments: () => ({ imageHostPath: ref => `/var/att/${ref.attachmentId}.png` }),
+    getAttachments: () => ({
+      imageHostPath: ref => `/var/att/${ref.attachmentId}.png`,
+      async readImageRequest(ref) {
+        if (ref.attachmentId === 'local' || ++liveReads > 1) throw new Error('local fallback');
+        return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]), width: 200, height: 200 };
+      },
+    }),
   });
   await collect(adapter.stream(baseOptions({
     messages: [
@@ -8006,7 +8040,7 @@ test('trailing tool-result images bind to their own source message and keep loca
       call('dup'),
       { role: 'tool', toolCallId: 'dup', content: [{ type: 'text', text: 'old output' }] },
       call('dup'),
-      { role: 'tool', toolCallId: 'dup', content: [{ type: 'text', text: 'fresh output' }, { type: 'image', attachment: { attachmentId: 'pic', name: 'pic.png' } }] },
+      fresh, fresh,
     ],
   })));
   const injected = mock.requests.find(r => r.method === 'thread/inject_items').params.items;
@@ -8018,6 +8052,15 @@ test('trailing tool-result images bind to their own source message and keep loca
   const context = injected.filter(item => item.type === 'message').map(item => item.content[0].text).join('\n');
   assert.ok(context.includes('[Image #1: pic.png]'));
   assert.ok(context.includes('fresh output'));
+  const results = injected.filter(item => item.type === 'message' && item.content[0].text.startsWith('[Historical tool result'));
+  const current = results[0];
+  const images = injected.flatMap(item => item.type === 'message' ? item.content : Array.isArray(item.output) ? item.output : []).filter(part => part?.type === 'input_image');
+  assert.ok(current.content[0].text.includes('[Image #2: live.png]'));
+  assert.equal(images.length, 1);
+  assert.ok(current.content.includes(images[0]));
+  assert.ok(results.length === 2 && results[1].content.length === 1 && results[1].content[0].text.includes('[Image #2: live.png]'));
+  assert.equal(liveReads, 2);
+  if (imageResizeNotice(live, 200, 200)) assert.equal(current.content[1].text, imageResizeNotice(live, 200, 200));
 });
 
 test('current-tail images are read once and bound to the emitted output item', async () => {
@@ -8099,8 +8142,8 @@ test('a leading system preamble does not shift current-turn tool-result image bi
     ],
   })));
   assert.equal(chunks.at(-1).reason.kind, 'stop');
-  // Prepared once from the full message array, then bound by message identity inside the replayed
-  // `rest` slice whose indexes were shifted by the leading system preamble.
+  // Prepared once from the full message array, then bound by round-relative index inside the
+  // replayed `rest` slice whose indexes were shifted by the leading system preamble.
   assert.deepEqual(reads, ['shot1']);
   const injected = mock.requests.find(r => r.method === 'thread/inject_items').params.items;
   const output = injected.find(item => item.type === 'function_call_output');

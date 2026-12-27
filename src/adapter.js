@@ -918,7 +918,7 @@ async function prepareTrailingToolImages(messages, fromIndex, { attachments, ima
   const total = totalImages ?? countNonOffloadedImagesFrom(messages, fromIndex);
   if (!total) return null;
   const maxBytes = perImageMaxBytes(total);
-  /** @type {Map<object, Array<{ part: object, marker: string, inline: boolean }>>} */
+  /** @type {Map<number, Array<{ part: object, marker: string, inline: boolean }>>} */
   const prepared = new Map();
   let aggregateBytes = inlineBudgetUsed;
   for (let i = Math.max(0, fromIndex); i < messages.length; i++) {
@@ -963,10 +963,9 @@ async function prepareTrailingToolImages(messages, fromIndex, { attachments, ima
     if (aggregateBytes > MAX_INLINE_IMAGE_BYTES) {
       throw codedError('Current-turn tool-result images exceed the per-turn inline image budget; start a new conversation or shorten the tool output.', 'CONTEXT_WINDOW_EXCEEDED');
     }
-    // Keyed by the message object, not by its index: the caller plans the replay over
-    // `splitLeadingInstructions(...).rest`, whose indexes differ from these full-array indexes
-    // whenever a leading system/developer preamble exists.
-    prepared.set(message, entries);
+    // Round-relative index survives prefix trimming and matched suffix slicing while keeping
+    // repeated references to one message object distinct.
+    prepared.set(i - fromIndex, entries);
   }
   return prepared;
 }
@@ -1223,6 +1222,7 @@ async function planFreshReplay({
       await inflateTrailingToolImages(replay.items, rest, {
         bindings: replay.bindings,
         prepared: trailingImages,
+        fromMessageIndex: tailKind.roundStart,
       });
     }
     return {
@@ -1268,6 +1268,7 @@ async function planFreshReplay({
     await inflateTrailingToolImages(replay.items, historyMessages, {
       bindings: replay.bindings,
       prepared: trailingImages,
+      fromMessageIndex: tailKind.roundStart,
     });
   }
   return {
@@ -1285,7 +1286,10 @@ async function planFreshReplay({
  * Those messages are recent conversation input, not archival history, so their images travel as
  * real image parts on the *exact* `function_call_output` that came from that tool message. Binding
  * by source message index (not call_id) prevents a repeated call id from rewriting an older turn's
- * output, and a call that the replay had to degrade leaves its placeholder text untouched.
+ * output, and a call that the replay had to degrade leaves its placeholder text untouched. A
+ * downgraded result keeps its prepared image and notice as user-role context without inventing a
+ * native pair. Round-relative keys keep each occurrence's prepared entries separate, including
+ * repeated same-round references to one message object; earlier history is skipped.
  *
  * The user message that started this same tool round is also current input, so its images travel
  * the same way on the replayed user item; images from any earlier round are never touched because
@@ -1297,12 +1301,13 @@ async function planFreshReplay({
  * stays as the order/source hint, so no second placeholder is added (only a marker that the
  * replay trimmed away is restored for a local image that cannot travel as a part).
  */
-async function inflateTrailingToolImages(items, messages, { bindings = [], prepared = null } = {}) {
+async function inflateTrailingToolImages(items, messages, { bindings = [], prepared = null, fromMessageIndex = 0 } = {}) {
   if (!prepared || !prepared.size) return;
   for (const binding of bindings) {
+    if (binding.messageIndex < fromMessageIndex) continue;
     const message = messages[binding.messageIndex];
     if (!message || message.role !== 'tool') continue;
-    const entries = prepared.get(message);
+    const entries = prepared.get(binding.messageIndex - fromMessageIndex);
     if (!Array.isArray(entries) || entries.length === 0) continue;
     const callId = typeof message.toolCallId === 'string' ? message.toolCallId : '';
     if (callId !== binding.callId) continue;
@@ -1327,9 +1332,8 @@ async function inflateTrailingToolImages(items, messages, { bindings = [], prepa
   for (const item of items) {
     if (item?.type !== 'message' || item.role !== 'user') continue;
     const messageIndex = replayUserMessageSourceIndex(item);
-    if (messageIndex < 0) continue;
-    const message = messages[messageIndex];
-    const entries = prepared.get(message);
+    if (messageIndex < fromMessageIndex) continue;
+    const entries = prepared.get(messageIndex - fromMessageIndex);
     if (!Array.isArray(entries) || entries.length === 0) continue;
     const keptText = (item.content ?? [])
       .filter(part => part?.type === 'input_text' && typeof part.text === 'string')
@@ -1562,15 +1566,26 @@ function buildDynamicTools(tools) {
   return { tools: result, wireToDsh };
 }
 
-// Fingerprint projection only: JSON Schema `required` is an unordered string set at the top
-// level, so hash a sorted copy and include the original DSH name. The wire tools sent to Codex
-// (names, schemas, property/enum/example/default orders) stay untouched.
+// Fingerprint projection only: explicit `additionalProperties: true` is the open default for a
+// simple DSH root object; non-standard keys keep their exact shape. The wire schema stays untouched.
+const DSH_ROOT_OBJECT_KEYS = new Set(['type', 'properties', 'required', 'additionalProperties', 'description', 'title', 'default', 'examples']);
+function openDefaultRootFingerprintSchema(schema) {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)
+    || schema.type !== 'object' || schema.additionalProperties !== true) return schema;
+  if (!Object.keys(schema).every(key => DSH_ROOT_OBJECT_KEYS.has(key))) return schema;
+  const { additionalProperties: _open, ...rest } = schema;
+  return rest;
+}
+// JSON Schema `required` is an unordered string set at the top level, so hash a sorted copy and
+// include the original DSH name. The wire tools (names, schemas, property/enum/example/default
+// orders) stay untouched.
 function dynamicToolsFingerprint(tools, wireToDsh) {
   return digestJson(tools.map(tool => {
     const required = tool.inputSchema?.required;
-    const inputSchema = Array.isArray(required) && required.length > 1 && required.every(name => typeof name === 'string')
+    const sortedSchema = Array.isArray(required) && required.length > 1 && required.every(name => typeof name === 'string')
       ? { ...tool.inputSchema, required: [...required].sort() }
       : tool.inputSchema;
+    const inputSchema = openDefaultRootFingerprintSchema(sortedSchema);
     return { ...tool, inputSchema, dshName: wireToDsh?.get(tool.name) };
   }));
 }
@@ -2311,7 +2326,7 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs
         yield { type: 'tool-call-delta', index, id: tc.callId, name: tc.tool, argumentsDelta: tc.argumentsJson };
         yield { type: 'block-end', index, block: { type: 'tool-call', id: tc.callId, name: tc.tool, arguments: tc.argumentsJson } };
       }
-      return { kind: 'tool-calls', pendingCalls, usagePending: !tokens };
+      return { kind: 'tool-calls', pendingCalls, usagePending: !tokens, visibleTextDigest: visibleTextDigestFromBlocks(blocks) };
     }
     if (method === 'error' && p?.willRetry !== true) {
       yield* settleTerminalUsage();
@@ -2338,7 +2353,7 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs
       if (!silent) throw codedError('Codex completed without an answer.', 'EMPTY_RESPONSE');
     }
     for (const { index, kind, value } of blocks.values()) yield { type: 'block-end', index, block: { type: kind, text: value } };
-    return { kind: 'stop' };
+    return { kind: 'stop', visibleTextDigest: visibleTextDigestFromBlocks(blocks) };
   }
 }
 
@@ -2627,6 +2642,33 @@ function fingerprintMatches(a, b, { allowSummaryChange = false } = {}) {
   return a.toolsDigest != null && a.toolsDigest === b.toolsDigest;
 }
 
+function visibleTextDigestFromBlocks(blocks) {
+  const texts = [];
+  for (const block of blocks.values()) {
+    if (block.kind === 'text' && typeof block.value === 'string' && block.value) texts.push(block.value);
+  }
+  return digestJson(texts);
+}
+// Ordered non-empty visible text blocks only; reasoning is ignored and other blocks/attachments
+// must rebuild.
+function assistantBackfillMatches(entry, message) {
+  if (!message || !Array.isArray(message.content)) return false;
+  const texts = [];
+  for (const block of message.content) {
+    if (!block || typeof block !== 'object') return false;
+    if (block.type === 'reasoning') continue;
+    if (block.type === 'text') {
+      if (typeof block.text !== 'string') return false;
+      if (block.text) texts.push(block.text);
+      continue;
+    }
+    if (entry.kind === 'tool-calls' && block.type === 'tool-call') continue;
+    return false;
+  }
+  const digest = digestJson(texts);
+  if (digest === null || entry.visibleTextDigest == null) return false;
+  return digest === entry.visibleTextDigest;
+}
 function canResume(entry, fingerprint, messages, snapshots, reuse) {
   if (!entry || entry.mail.isClosed() || entry.mail.hasFailure()) return null;
   if (entry.mail?.sawContextCompaction?.()) return null;
@@ -2638,10 +2680,11 @@ function canResume(entry, fingerprint, messages, snapshots, reuse) {
   if (!prefixDigest || entry.fingerprint.prefixDigest !== prefixDigest) return null;
   const assistantMsg = messages[baseCount];
   if (assistantMsg?.role !== 'assistant' || !Array.isArray(assistantMsg.content)) return null;
+  if (!assistantBackfillMatches(entry, assistantMsg)) return null;
   // One parked call consumes one block: id, the already-mapped tool name, and the
-  // original argument text. Text and reasoning blocks are ignored. No JSON
-  // normalization; the host stores that text. Delete each match so a repeated parked
-  // id cannot be answered from a different history block of the same length.
+  // original argument text. Visible text was verified above and reasoning is ignored.
+  // No JSON normalization; the host stores that text. Delete each match so a repeated
+  // parked id cannot be answered from a different history block of the same length.
   const assistantCalls = new Map();
   for (const block of assistantMsg.content) {
     if (block?.type !== 'tool-call') continue;
@@ -2687,7 +2730,10 @@ function canContinue(entry, fingerprint, messages, snapshots, reuse) {
   const prefixDigest = digestMessages(messages, baseCount, { remember: snapshots, reuse, known });
   if (!prefixDigest || entry.fingerprint.prefixDigest !== prefixDigest) return null;
   let skip = baseCount;
-  while (messages[skip]?.role === 'assistant') skip++;
+  if (messages[skip]?.role === 'assistant') {
+    if (!assistantBackfillMatches(entry, messages[skip])) return null;
+    skip++;
+  }
   if (skip >= messages.length) return null;
   const delta = messages.slice(skip);
   if (!delta.every(msg => msg?.role === 'user' || msg?.role === 'tool' || msg?.role === 'developer')) return null;
@@ -3454,6 +3500,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       };
 
       let entry, client, mail, priorBlocks, receiptIds, gen, threadId;
+      let replayTrimmed = false;
       let shouldKeepAlive = false;
       // Latest single prompt learned from a real `last` for the current yielded usage.
       // It is private to this invocation; total-only increments clear it to undefined.
@@ -3942,6 +3989,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               // function_call/function_call_output pairing stay native, and billion-context can
               // fold them because they live in `input`.
               await injectHistoryItems(client, threadId, replay.historyItems, replayMeasurement);
+              replayTrimmed = Boolean(replay.replay?.compacted || replay.replay?.anyElided);
             } catch (err) {
               // Injection is all-or-nothing: no turn starts after a partial batch. Drop the thread
               // so a half-populated ephemeral thread can never be resumed, then either fall back
@@ -4105,7 +4153,10 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             resetIdle();
             const chunk = next.value;
             if (chunk?.type === 'usage') {
-              stepLease?.recordUsage?.(chunk.usage, latestPrompt);
+              const stepKind = entry?.kind === 'idle' ? 'idle'
+                : entry?.kind === 'tool-calls' ? 'tool-calls'
+                : replayTrimmed ? 'new-trimmed' : 'new';
+              stepLease?.recordUsage?.(chunk.usage, latestPrompt, stepKind);
               yield chunk;
               continue;
             }
@@ -4168,6 +4219,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             receiptIds: new Set(),
             threadId,
             fingerprint: storedFingerprint('idle'),
+            visibleTextDigest: outcome.visibleTextDigest,
           });
           releaseSession();
           yield { type: 'finish', reason: { kind: 'stop' } };
@@ -4207,6 +4259,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               pendingCalls: outcome.pendingCalls,
               usagePending: outcome.usagePending,
               fingerprint: storedFingerprint('tool-calls'),
+              visibleTextDigest: outcome.visibleTextDigest,
             });
           }
           releaseSession();

@@ -120,6 +120,13 @@ async function status(open, signal, refreshModels, bridge) {
   }
 }
 
+const STEP_LABELS = {
+  new: '新线程',
+  'new-trimmed': '新线程（历史按预算裁剪）',
+  idle: '增量复用',
+  'tool-calls': '工具续接',
+};
+
 function createStepTracker(ctx) {
   const assemblies = new WeakMap();
   // Per-agent native metering for the current turn: the timer starts at the
@@ -308,10 +315,11 @@ function createStepTracker(ctx) {
         sealSteer: () => followUps.seal(),
       } : {}),
       ...(activeMeter ? {
-        recordUsage(usage, lastPrompt) {
+        recordUsage(usage, lastPrompt, stepKind) {
           if (meters.get(agent) !== activeMeter || activeMeter.signal !== meterSignal) return;
           activeMeter.lastPrompt = null;
           if (!Number.isFinite(usage?.totalTokens) || !Number.isFinite(usage?.outputTokens)) return;
+          activeMeter.recentStep = Object.hasOwn(STEP_LABELS, stepKind) ? STEP_LABELS[stepKind] : '';
           // Each step reports a cumulative snapshot; replace, never add again.
           activeMeter.total = before.total + usage.totalTokens;
           activeMeter.output = before.output + usage.outputTokens;
@@ -370,6 +378,14 @@ function createStepTracker(ctx) {
           && typeof entry.id === 'string');
         // Every sender must be a listed direct child; completed children stay listed.
         if (![...currentNotice.senders].every(id => children.some(entry => entry.id === id))) return false;
+        // The host consumes next-step only after this normal stop. A queued notice or relay
+        // from a listed direct child is therefore a real continuation, even if that child
+        // has already ended. Do not use this new route after human input in the same turn.
+        if (currentAdmission?.human !== true) {
+          const nextStep = agent.inbox?.nextStep;
+          if (Array.isArray(nextStep) && nextStep.some(message => isSubagentContextMessage(message)
+            && children.some(entry => entry.id === message.source.senderSessionId))) return true;
+        }
         return children.some(entry => {
           if (!(entry.activity === 'running' && !currentNotice.senders.has(entry.id))) return false;
           // Catalog activity alone also lists resident sessions; require a live agent too.
@@ -395,9 +411,10 @@ function createStepTracker(ctx) {
       ? ` · 输入缓存读取 ${meter.cacheRead} token（命中 ${(meter.cacheRead / input * 100).toFixed(1)}%）`
       : '';
     const single = Number.isSafeInteger(meter.lastPrompt) ? ` · 最近单次请求输入（含缓存）${meter.lastPrompt} token` : '';
+    const recentStep = meter.recentStep ? ` · 最近记账步骤：${meter.recentStep}` : '';
     const receipt = receiptTimeText(meter.receiptAt);
     const at = receipt ? ` · 最近真实回执：${receipt}` : '';
-    return `最近原生轮次实测：合计 ${meter.total} token · 输出 ${meter.output} token · 均速 ${(meter.output / elapsed).toFixed(1)} tok/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率）${at}${cache}${single}`;
+    return `最近原生轮次实测：合计 ${meter.total} token · 输出 ${meter.output} token · 均速 ${(meter.output / elapsed).toFixed(1)} tok/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率）${at}${cache}${single}${recentStep}`;
   }
 
   return {

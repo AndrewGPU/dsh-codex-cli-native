@@ -207,12 +207,13 @@ const resultMessageIndex = new WeakMap();
 /** Output items whose source message actually has `isError === true` (no text sniffing). */
 const failedToolResults = new WeakSet();
 /**
- * Source message index of each emitted user-role message item. Current-turn user images are bound
- * through this map so an older turn's image marker is never inflated into a real image part.
+ * Source message index of each emitted user-role message item, including downgraded tool results.
+ * Current-turn images are bound through this map by exact source index, so an older turn's image
+ * marker is never inflated into a real image part.
  */
 const userMessageSourceIndex = new WeakMap();
 
-/** Source index of a replayed user message item, or -1 when the item was not emitted from a user turn. */
+/** Source index of a replayed user-role item (including downgraded tool results), or -1 when unrecorded. */
 export function replayUserMessageSourceIndex(item) {
   return userMessageSourceIndex.get(item) ?? -1;
 }
@@ -384,10 +385,12 @@ export function buildHistoryUnits(messages, { locateAttachment } = {}) {
       // marker, otherwise a failed historical result silently reads as a successful one.
       if (callId && addResult(callId, body, i, message.isError === true)) continue;
       batch = null;
+      const item = userItem(`[Historical tool result${callId ? ` for ${callId}` : ''} — no matching call in this slice]\n${body}`);
+      userMessageSourceIndex.set(item, i);
       startUnit({
         kind: 'context',
         role: 'user',
-        items: [userItem(`[Historical tool result${callId ? ` for ${callId}` : ''} — no matching call in this slice]\n${body}`)],
+        items: [item],
       }, i);
       continue;
     }
@@ -411,15 +414,15 @@ function unitTokens(unit) {
   return unit.items.reduce((total, item) => total + itemTokens(item), 0);
 }
 
-// Does the pre-trim replay fit the current budget? Stop once it cannot, so a huge older
-// history is not priced in full just to answer this question.
-function fitsReplayBudget(units, budget, end = units.length) {
+// Tokens for the pre-trim replay when it fits `budget`; null once it cannot, so a huge older
+// history is not priced in full just to answer. Zero is a valid fitting total.
+function replayTokensIfFit(units, budget, end = units.length) {
   let total = 0;
   for (let i = end - 1; i >= 0; i--) {
     total += unitTokens(units[i]);
-    if (total > budget) return false;
+    if (total > budget) return null;
   }
-  return true;
+  return total;
 }
 
 // Per-item callers pass a ceiling of at least 400. Fair-share may pass 64, which still fits an error prefix, the original-length marker, and a tail.
@@ -730,7 +733,7 @@ export function buildHistoryReplay(messages, {
     ) start -= 1;
     protectFrom = start;
   }
-  let allFit;
+  let fitTokens;
   if (explicitProtect && protectFrom < units.length) {
     // The protected current round is already counted in keptTokens below, and currentTurnText is
     // sent separately by turn/start in the same request. Deduct both once from the real-window
@@ -743,10 +746,12 @@ export function buildHistoryReplay(messages, {
       safeWindowTokens - protectedTokens - estimateTokens(currentTurnText),
       budget,
     );
-    allFit = fitsReplayBudget(units, budget - protectedTokens, protectFrom);
+    fitTokens = replayTokensIfFit(units, budget - protectedTokens, protectFrom);
+    if (fitTokens !== null) fitTokens += protectedTokens;
   } else {
-    allFit = fitsReplayBudget(units, budget);
+    fitTokens = replayTokensIfFit(units, budget);
   }
+  const allFit = fitTokens !== null;
   let anyElided = false;
   // The per-item ceiling only protects room for the rest of the history. When every unit already
   // fits the current budget, do not pre-emptively elide a large result or degrade its call pair.
@@ -788,35 +793,40 @@ export function buildHistoryReplay(messages, {
       const ceilingForUser = Math.max(64, before - excess);
       capUnitText(unit, ceilingForUser);
       const saved = before - unitTokens(unit);
-      if (saved > 0) excess -= saved;
+      if (saved > 0) {
+        anyElided = true;
+        excess -= saved;
+      }
     }
   }
-  let cut = units.length;
-  let keptTokens = 0;
+  let cut = 0;
+  let keptTokens = allFit ? fitTokens : 0;
   // Keep the protected suffix unconditionally, then the newest remaining units as before.
   // At least the newest unit is kept even when it alone exceeds the budget.
-  for (let i = units.length - 1; i >= 0; i--) {
-    const tokens = unitTokens(units[i]);
-    if (i >= protectFrom) {
+  // A replay that already fits needs no retention count: fitTokens is its exact total.
+  if (!allFit) {
+    for (let i = units.length - 1; i >= 0; i--) {
+      const tokens = unitTokens(units[i]);
+      if (i >= protectFrom) {
+        keptTokens += tokens;
+        cut = i;
+        continue;
+      }
+      if (keptTokens + tokens > budget && i < units.length - 1) break;
       keptTokens += tokens;
       cut = i;
-      continue;
     }
-    if (keptTokens + tokens > budget && i < units.length - 1) break;
-    keptTokens += tokens;
-    cut = i;
   }
   const droppedUnits = units.slice(0, cut);
   const keptUnits = units.slice(cut);
-  let protectedOtherTokens = 0;
-  for (let i = protectFrom; i < units.length - 1; i++) protectedOtherTokens += unitTokens(units[i]);
-  if (
-    keptTokens > budget
-    && fairShareNewestBatch(keptUnits[keptUnits.length - 1], messages, budget - protectedOtherTokens, locateAttachment)
-  ) {
-    anyElided = true;
+  if (keptTokens > budget) {
+    let protectedOtherTokens = 0;
+    for (let i = protectFrom; i < units.length - 1; i++) protectedOtherTokens += unitTokens(units[i]);
+    if (fairShareNewestBatch(keptUnits[keptUnits.length - 1], messages, budget - protectedOtherTokens, locateAttachment)) {
+      anyElided = true;
+      keptTokens = keptUnits.reduce((total, unit) => total + unitTokens(unit), 0);
+    }
   }
-  keptTokens = keptUnits.reduce((total, unit) => total + unitTokens(unit), 0);
   const droppedChars = droppedUnits.reduce((total, unit) => total + unitChars(unit), 0);
   const items = [];
   if (droppedUnits.length > 0) {
