@@ -3602,6 +3602,21 @@ test('stream close and empty completion carry STREAM_CLOSED and EMPTY_RESPONSE c
     return true;
   });
 
+  const pluginMock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => pluginMock.closeWith(Object.assign(new Error('plugin interrupted'), { code: 'CODEX_PLUGIN_INTERRUPTED' })));
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const pluginAdapter = createAdapter(FakeLlmAdapter, { async open() { return pluginMock.client; } });
+  await assert.rejects(collect(pluginAdapter.stream(baseOptions())), err => {
+    assert.equal(err.code, 'CODEX_PLUGIN_INTERRUPTED');
+    assert.deepEqual(err.failure, { message: 'plugin interrupted', code: 'CODEX_PLUGIN_INTERRUPTED' });
+    assert.equal(pluginMock.requests.filter(r => r.method === 'turn/start').length, 1, 'plugin interruption must not replay turn/start');
+    return true;
+  });
+
   const tailMock = mockClient({
     async onRequest(method) {
       if (method !== 'turn/start') return;
@@ -6077,6 +6092,7 @@ test('canResume turn/steer resumes trailing user text and rejects a lost receipt
     { sessionId: 'sess_steer_closed', result: Object.assign(new Error('Codex transport closed'), { code: 'STREAM_CLOSED' }), code: 'CODEX_STEER_UNCONFIRMED' },
     { sessionId: 'sess_steer_timeout', result: Object.assign(new Error('Codex request timed out'), { code: 'TIMEOUT' }), code: 'CODEX_STEER_UNCONFIRMED' },
     { sessionId: 'sess_steer_protocol', result: Object.assign(new Error('Invalid Codex protocol'), { code: 'CODEX_PROTOCOL_MISMATCH' }), code: 'CODEX_STEER_UNCONFIRMED' },
+    { sessionId: 'sess_steer_plugin', result: Object.assign(new Error('plugin interrupted'), { code: 'CODEX_PLUGIN_INTERRUPTED' }), code: 'CODEX_STEER_UNCONFIRMED' },
     { sessionId: 'sess_steer_unsent', result: Object.assign(new Error('Codex transport is closed'), { code: 'STREAM_CLOSED', unsent: true }), code: 'STREAM_CLOSED' },
     { sessionId: 'sess_steer_rejected', result: Object.assign(new Error('Codex RPC failed'), { code: 'CODEX_REQUEST_REJECTED', rpcCode: -32600 }), code: 'CODEX_REQUEST_REJECTED' },
     { sessionId: 'sess_steer_auth', result: Object.assign(new Error('Codex login required'), { code: 'AUTH' }), code: 'AUTH' },
@@ -6277,9 +6293,9 @@ test('idle reuse fails the turn instead of replaying history after a non-recover
     { role: 'user', content: [{ type: 'text', text: 'continue' }] },
   ];
 
-  // STREAM_CLOSED and TRANSPORT without an explicit pre-send mark may already have been
-  // written. Fail the turn; do not open a fresh thread or replay history.
-  for (const code of ['STREAM_CLOSED', 'TRANSPORT']) {
+  // Shared stop errors (including a plugin interruption) without an explicit pre-send
+  // mark may already have been written. Fail the turn; do not open a fresh thread or replay history.
+  for (const code of ['STREAM_CLOSED', 'TRANSPORT', 'CODEX_PLUGIN_INTERRUPTED']) {
     const uncertain = makeAdapter(() => { throw Object.assign(new Error(`Codex transport ${code}`), { code }); });
     const sessionId = `sess_uncertain_${code}`;
     await collect(uncertain.adapter.stream(baseOptions({ sessionId })));

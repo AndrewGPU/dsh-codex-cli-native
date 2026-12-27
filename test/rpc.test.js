@@ -117,6 +117,36 @@ test('abort, stream failure and spawn failure are sanitized', async () => {
   await assert.rejects(connect({ subprocess: { spawn() { throw new Error('secret'); } } }), /failed to start/);
 });
 
+test('plugin lifetime abort is distinct from caller cancellation', async () => {
+  const message = '插件停止或重载，连接中断，请核对已执行操作再继续';
+  const cases = [
+    { first: 'lifetime', code: 'CODEX_PLUGIN_INTERRUPTED', message },
+    { first: 'caller', code: 'TRANSPORT', message: 'Codex transport cancelled' },
+  ];
+  for (const { first, code, message: expected } of cases) {
+    const f = fixture(init);
+    const lifetime = new AbortController(), caller = new AbortController();
+    const client = await connectCodex({
+      subprocess: f.subprocess, argv: ['x'], cwd: '/', env: {}, codexVersion: CODEX_VERSION,
+      signal: AbortSignal.any([lifetime.signal, caller.signal]),
+      lifetimeSignal: lifetime.signal, callerSignal: caller.signal,
+    });
+    const pending = client.request('turn/start');
+    pending.catch(() => {});
+    assert.equal(f.sent.at(-1).method, 'turn/start');
+    (first === 'lifetime' ? lifetime : caller).abort();
+    const closed = await client.closed;
+    await assert.rejects(pending, err => err === closed && err.unsent !== true);
+    assert.equal(closed.message, expected);
+    assert.equal(closed.code, code);
+    assert.deepEqual(closed.failure, { message: expected, code });
+    assert.equal(closed.stderrTail, undefined);
+    assert.equal(closed.unsent, undefined);
+    assert.equal((first === 'lifetime' ? caller : lifetime).signal.aborted, false);
+    await client.close();
+  }
+});
+
 test('initialize failure awaits child exit before rejecting, and aborts are not masked', async () => {
   let exited = false, stdinEnded = false;
   const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
@@ -161,7 +191,7 @@ test('initialize failure awaits child exit before rejecting, and aborts are not 
   const duringInit = new AbortController();
   const f = fixture(() => {});
   setTimeout(() => duringInit.abort(), 10);
-  await assert.rejects(connectCodex({ subprocess: f.subprocess, argv: ['x'], cwd: '/', codexVersion: CODEX_VERSION, signal: duringInit.signal }), { name: 'AbortError' });
+  await assert.rejects(connectCodex({ subprocess: f.subprocess, argv: ['x'], cwd: '/', codexVersion: CODEX_VERSION, signal: duringInit.signal, lifetimeSignal: duringInit.signal }), { name: 'AbortError' });
 });
 
 test('JSON-RPC error rejects sanitized without closing transport and error: null resolves', async () => {

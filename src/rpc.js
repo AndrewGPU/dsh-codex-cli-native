@@ -9,6 +9,7 @@ const MAX_PENDING = 256;
 const MAX_QUEUED_NOTIFICATIONS = 1024;
 const DEFAULT_TIMEOUT = 30000;
 const STDERR_TAIL_CHARS = 200;
+const PLUGIN_INTERRUPTED_MESSAGE = '插件停止或重载，连接中断，请核对已执行操作再继续';
 
 // Stable failure shape the DSH host keeps instead of collapsing to UNKNOWN.
 export function codedError(message, code) {
@@ -38,7 +39,7 @@ function sanitizeStderr(text) {
   return redactDiagnostic(cleaned).slice(-STDERR_TAIL_CHARS);
 }
 
-export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, signal, capabilities = null, onToolCall = null }) {
+export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, signal, lifetimeSignal = null, callerSignal = null, capabilities = null, onToolCall = null }) {
   signal?.throwIfAborted();
   if (typeof codexVersion !== 'string' || !codexVersion.trim()) throw new TypeError('Codex CLI version is required');
   let child;
@@ -112,7 +113,13 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
     child.stderr?.removeListener('error', onStderrError);
     resolveClosed(error);
   }
-  function onAbort() { stop('Codex transport cancelled', 'TRANSPORT', { includeStderr: false }); }
+  function onAbort() {
+    if (lifetimeSignal?.aborted === true && callerSignal?.aborted !== true) {
+      stop(PLUGIN_INTERRUPTED_MESSAGE, 'CODEX_PLUGIN_INTERRUPTED', { includeStderr: false });
+      return;
+    }
+    stop('Codex transport cancelled', 'TRANSPORT', { includeStderr: false });
+  }
   function write(message) {
     if (stopped) throw markUnsent(codedError('Codex transport is closed', 'STREAM_CLOSED'));
     let data;

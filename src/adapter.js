@@ -3652,7 +3652,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                   if (receipt?.turnId !== expectedTurnId) throw badProtocol('turn/steer without a matching turn id');
                 } catch (error) {
                   if (signal.aborted) throw error;
-                  if (error?.unsent !== true && ['TRANSPORT', 'STREAM_CLOSED', 'TIMEOUT', 'CODEX_PROTOCOL_MISMATCH'].includes(error?.code)) {
+                  if (error?.unsent !== true && ['TRANSPORT', 'STREAM_CLOSED', 'TIMEOUT', 'CODEX_PROTOCOL_MISMATCH', 'CODEX_PLUGIN_INTERRUPTED'].includes(error?.code)) {
                     throw steerDeliveryUnconfirmed({ afterTools: true });
                   }
                   throw error;

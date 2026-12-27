@@ -421,15 +421,21 @@ test('preferences, model_verbosity, modelContextWindow, experimentalApi, and per
     assert.deepEqual(sub.sent[0].params.capabilities, { experimentalApi: true });
     assert.deepEqual(client.config, { modelProvider: 'openai', model: 'gpt-5.4', modelContextWindow: 272000, serviceTier: null });
 
-    // Persistent client survives requestSignal abort after open() returns, and closes on lifetime abort.
+    // Persistent client survives requestSignal abort after open() returns; an in-flight
+    // request then shares the plugin-lifetime closed error once lifetime aborts.
+    const pending = client.request('turn/start', { threadId: 'thr_1' });
+    pending.catch(() => {});
     req1.abort();
     await new Promise(resolve => setTimeout(resolve, 15));
     let settled = false;
+    pending.then(() => { settled = true; }, () => { settled = true; });
     client.closed.then(() => { settled = true; });
     await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(settled, false);
     lifetime.abort();
-    assert.match((await client.closed).message, /cancelled/);
+    const closedError = await client.closed;
+    await assert.rejects(pending, err => err === closedError && err.unsent !== true);
+    assert.equal(closedError.code, 'CODEX_PLUGIN_INTERRUPTED');
     await client.close();
     await assert.rejects(stat(sub.specs[0].cwd));
 

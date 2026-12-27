@@ -898,6 +898,10 @@ export function createOpen(subprocess, config, lifetime) {
           cwd,
           env: childEnv,
           signal: persistent ? lifetime : signal,
+          // Label only plugin/fiber lifetime aborts; a caller cancellation keeps priority
+          // on the shared non-persistent signal, and persistent transports bind to lifetime alone.
+          lifetimeSignal: lifetime,
+          callerSignal: persistent ? null : requestSignal,
           capabilities,
           codexVersion: handshakeVersion,
         });
