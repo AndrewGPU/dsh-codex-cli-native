@@ -452,6 +452,33 @@ test('JSON-RPC error responses reject with CODEX_REQUEST_REJECTED and keep rpcCo
   await client.close();
 });
 
+test('marks only the exact unknown thread/inject_items variant without retaining its long detail', async () => {
+  const exact = 'Invalid request: unknown variant `thread/inject_items`, expected one ' + 'variant '.repeat(800);
+  const f = fixture((message, stdout) => {
+    init(message, stdout);
+    if (message.method === 'exact') stdout.write(JSON.stringify({ id: message.id, error: { code: -32600, message: exact } }) + '\n');
+    if (message.method === 'other') stdout.write(JSON.stringify({
+      id: message.id,
+      error: { code: -32600, message: 'Invalid request: unknown variant `other`, expected one thread/inject_items' },
+    }) + '\n');
+  });
+  const client = await connect(f);
+  await assert.rejects(client.request('exact'), err => {
+    assert.equal(err.rpcCode, -32600);
+    assert.equal(err.unsupportedInjectItems, true);
+    assert.equal(err.failure.message, err.message);
+    assert.ok(err.message.length <= 227);
+    assert.doesNotMatch(err.message, /Invalid request: unknown variant/);
+    return true;
+  });
+  await assert.rejects(client.request('other'), err => {
+    assert.equal(err.rpcCode, -32600);
+    assert.equal(err.unsupportedInjectItems, undefined);
+    return true;
+  });
+  await client.close();
+});
+
 test('JSON-RPC error message is sanitized and appended; missing message keeps original format', async () => {
   const token = 'ab'.repeat(24);
   const detail = 'pre \u001b[31mred\u001b[0m ' + 'x'.repeat(2000)

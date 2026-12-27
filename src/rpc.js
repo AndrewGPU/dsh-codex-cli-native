@@ -10,6 +10,7 @@ const MAX_QUEUED_NOTIFICATIONS = 1024;
 const DEFAULT_TIMEOUT = 30000;
 const STDERR_TAIL_CHARS = 200;
 const PLUGIN_INTERRUPTED_MESSAGE = '插件停止或重载，连接中断，请核对已执行操作再继续';
+const UNKNOWN_INJECT_ITEMS_PREFIX = 'Invalid request: unknown variant `thread/inject_items`, expected one ';
 
 // Stable failure shape the DSH host keeps instead of collapsing to UNKNOWN.
 export function codedError(message, code) {
@@ -211,10 +212,12 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
     clearTimeout(entry.timer);
     if (msg.error != null) {
       const code = Number.isSafeInteger(msg.error?.code) ? ` (${msg.error.code})` : '';
-      const detail = typeof msg.error?.message === 'string' ? sanitizeStderr(msg.error.message) : '';
+      const rawDetail = typeof msg.error?.message === 'string' ? msg.error.message : '';
+      const detail = rawDetail ? sanitizeStderr(rawDetail) : '';
       const err = codedError(`Codex RPC failed${code}${detail ? `: ${detail}` : ''}`, 'CODEX_REQUEST_REJECTED');
       if (Number.isSafeInteger(msg.error?.code)) err.rpcCode = msg.error.code;
       if (msg.error?.data?.input_error_code === 'input_too_large') err.inputErrorCode = 'input_too_large';
+      if (msg.error?.code === -32600 && rawDetail.startsWith(UNKNOWN_INJECT_ITEMS_PREFIX)) err.unsupportedInjectItems = true;
       entry.reject(err);
     } else entry.resolve(msg.result);
   }

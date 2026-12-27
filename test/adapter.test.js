@@ -8151,6 +8151,15 @@ test('trailing tool-result images bind to their own source message and keep loca
 });
 
 test('current-tail images are read once and bound to the emitted output item', async () => {
+  const freeze = value => {
+    if (value && typeof value === 'object') for (const child of Object.values(value)) freeze(child);
+    return Object.freeze(value);
+  };
+  const base = freeze(imageRef({
+    attachmentId: 'sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+    name: 'shot.png', coordinateSpace: { width: 1024, height: 1024 },
+  }));
+  const copy = freeze({ ...base, coordinateSpace: { ...base.coordinateSpace } });
   let reads = 0;
   const mock = answeringMockClient();
   const open = async () => mock.client;
@@ -8165,19 +8174,25 @@ test('current-tail images are read once and bound to the emitted output item', a
     }),
   });
   await collect(adapter.stream(baseOptions({
-    messages: [
-      { role: 'user', content: [{ type: 'text', text: 'go' }] },
+    messages: freeze([
+      { role: 'user', content: [{ type: 'text', text: 'go' }, imageBlock(base)] },
       { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' }] },
-      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'captured' }, { type: 'image', attachment: { attachmentId: 'img', name: 'shot.png' } }] },
-    ],
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'captured' }, imageBlock(copy)] },
+    ]),
   })));
   assert.equal(reads, 1);
-  const output = mock.requests.find(r => r.method === 'thread/inject_items').params.items.find(item => item.type === 'function_call_output');
+  const injected = mock.requests.find(r => r.method === 'thread/inject_items').params.items;
+  const user = injected.find(item => item.type === 'message' && item.role === 'user');
+  const output = injected.find(item => item.type === 'function_call_output');
   // The retained replay text keeps the historical image marker as the order/source hint; the real
   // image travels next to it, so the current image stays visible without a second placeholder.
   assert.deepEqual(output.output[0], { type: 'input_text', text: 'captured\n[Image #1: shot.png]' });
   assert.equal(output.output[1].type, 'input_image');
   assert.match(output.output[1].image_url, /^data:image\/png;base64,/);
+  const userImages = user.content.filter(part => part?.type === 'input_image');
+  assert.equal(userImages.length, 1);
+  assert.equal(output.output.filter(part => part?.type === 'input_image').length, 1);
+  assert.equal(userImages[0].image_url, output.output[1].image_url);
 });
 
 test('invalid blocks and an empty replayed history are rejected before any CLI starts', async () => {
@@ -9230,6 +9245,56 @@ test('inject latch follows the prepared snapshot, catalog epoch, and one cache k
   await keyedAdapter.dispose();
 });
 
+test('method-level inject errors alone latch the same cache key', async () => {
+  const cases = [
+    { message: 'Codex RPC failed (-32602): image encoding method is not supported', rpcCode: -32602, fallback: false },
+    { message: 'Codex RPC failed (-32602): unsupported method', rpcCode: -32602, fallback: false },
+    { message: 'image decoding method is not supported', fallback: false },
+    { message: 'unsupported method of image encoding', fallback: false },
+    { message: 'Invalid request: unknown variant `other`, expected one thread/inject_items', rpcCode: -32600, fallback: false },
+    { message: "method 'thread/inject_items' is not supported", fallback: true },
+    { message: '\"thread/inject_items\" not supported', fallback: true },
+    { message: '`thread/inject_items` unsupported', fallback: true },
+    { message: 'unknown method: thread/inject_items', fallback: true },
+    { message: 'method not found: thread/inject_items', fallback: true },
+    { message: 'unsupported method', fallback: true },
+    { message: 'invalid method', fallback: true },
+    {
+      message: 'Invalid request: unknown variant `thread/inject_items`, expected one ...',
+      rpcCode: -32600, unsupportedInjectItems: true, fallback: true,
+    },
+  ];
+  for (const [index, { message, rpcCode, unsupportedInjectItems, fallback }] of cases.entries()) {
+    const mock = answeringMockClient();
+    let injects = 0;
+    const request = mock.client.request.bind(mock.client);
+    mock.client.request = async (method, params) => {
+      const result = await request(method, params);
+      if (method === 'thread/inject_items' && ++injects === 1) {
+        const error = new Error(message);
+        if (rpcCode !== undefined) error.rpcCode = rpcCode;
+        if (unsupportedInjectItems) error.unsupportedInjectItems = true;
+        throw error;
+      }
+      return result;
+    };
+    const open = async () => mock.client;
+    open.cacheKey = () => `method-error-${index}`;
+    const adapter = createAdapter(FakeLlmAdapter, { open });
+    const history = historyTurn(`OLD_${index}`, `NOW_${index}`);
+    if (fallback) {
+      await collect(adapter.stream(baseOptions({ messages: history })));
+    } else {
+      await assert.rejects(collect(adapter.stream(baseOptions({ messages: history }))), err => err?.message === message);
+    }
+    await collect(adapter.stream(baseOptions({ messages: historyTurn(`OLD_${index}_2`, `NOW_${index}_2`) })));
+    assert.equal(injects, fallback ? 1 : 2, message);
+    assert.equal(mock.requests.filter(request => request.method === 'thread/start').length, fallback ? 3 : 2, message);
+    assert.equal(mock.requests.filter(request => request.method === 'turn/start').length, fallback ? 2 : 1, message);
+    await adapter.dispose();
+  }
+});
+
 test('compaction purpose drops host tools from the MCP bridge and thread start', async () => {
   const mocks = [];
   const routes = [];
@@ -9276,6 +9341,7 @@ test('compaction purpose drops host tools from the MCP bridge and thread start',
   const chunks = await collect(adapter.stream(baseOptions({
     sessionId: 'sess_compaction',
     purpose: 'compaction',
+    reasoningEffort: 'low',
     tools: [toolSchema('read_file')],
   })));
   assert.equal(chunks.find(chunk => chunk.type === 'text-delta').text, 'compacted');
@@ -9289,6 +9355,7 @@ test('compaction purpose drops host tools from the MCP bridge and thread start',
   assert.ok(bound.every(entry => entry.patch.purpose === 'compaction'), 'every bindRoute patch must carry the compaction purpose');
   const threadStart = mocks[0].requests.find(request => request.method === 'thread/start');
   assert.equal(threadStart.params.dynamicTools, undefined);
+  assert.equal(mocks[0].requests.find(request => request.method === 'turn/start').params.effort, 'low');
   assert.equal(mocks[0].closeCalls, 1, 'auxiliary compaction client is closed, never parked');
   await adapter.dispose();
 });

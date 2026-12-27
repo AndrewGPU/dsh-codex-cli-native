@@ -556,20 +556,29 @@ function imageReadonlyText(block, attachments, mapHostPath, fallback = '[image u
   return `[Image ${JSON.stringify(block.attachment?.name || 'image')}; read-only at ${JSON.stringify(path)}]`;
 }
 
-async function toCodexImageInput(block, { attachments, imageDetail, maxBytes, signal }) {
+async function toCodexImageInput(block, { attachments, imageDetail, maxBytes, signal, conversionCache }) {
   const detail = imageDetail && imageDetail !== 'auto' ? imageDetail : undefined;
   if (block.attachment) {
     if (typeof attachments?.readImageRequest === 'function') {
+      const ref = conversionCache && frozenRecord(block) ? ownData(block, 'attachment') : NO_DATA;
+      const reusableId = reusableImageId(ref);
+      const cached = conversionCache?.get(reusableId);
+      if (cached && isDeepStrictEqual(cached.ref, ref)) {
+        if (signal?.aborted) throw signal.reason;
+        return cached.converted;
+      }
       try {
         signal?.throwIfAborted?.();
         const req = await raceAbort(Promise.resolve(attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal)), signal);
         signal?.throwIfAborted?.();
         if (isValidImageResponse(req)) {
           const url = imageDataUrl(req);
-          return {
+          const converted = {
             image: { type: 'image', url, ...(detail ? { detail } : {}) },
             notice: imageResizeNotice(block.attachment, req.width, req.height),
           };
+          if (reusableId && conversionCache) conversionCache.set(reusableId, { ref, converted });
+          return converted;
         }
       } catch (err) {
         if (signal?.aborted) throw err;
@@ -585,6 +594,27 @@ async function toCodexImageInput(block, { attachments, imageDetail, maxBytes, si
     return { image: { type: 'image', url: block.url, ...(detail ? { detail } : {}) }, notice: '' };
   }
   throw codedError('Image attachment could not be loaded for Codex CLI.', 'CODEX_REQUEST_REJECTED');
+}
+
+function reusableImageId(ref) {
+  if (!frozenRecord(ref)) return undefined;
+  const dataValue = (object, key) => {
+    const descriptor = Object.getOwnPropertyDescriptor(object, key);
+    return descriptor && Object.hasOwn(descriptor, 'value') && descriptor.enumerable ? descriptor.value : NO_DATA;
+  };
+  const id = dataValue(ref, 'attachmentId');
+  if (typeof id !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(id)) return undefined;
+  for (const key of Reflect.ownKeys(ref)) {
+    const value = dataValue(ref, key);
+    if (value === NO_DATA) return undefined;
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) continue;
+    if (!frozenRecord(value)) return undefined;
+    for (const nestedKey of Reflect.ownKeys(value)) {
+      const nested = dataValue(value, nestedKey);
+      if (nested === NO_DATA || (nested !== null && (typeof nested === 'object' || typeof nested === 'function'))) return undefined;
+    }
+  }
+  return id;
 }
 
 const MAX_TURN_INPUT_CHARS = 900_000;
@@ -650,26 +680,6 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
   const systemText = system ? [system] : [], history = [], imageInputs = [], imageNotices = [];
   // Reuse only successful inline conversions of frozen, complete DSH image refs within this call.
   let imageConversionCache;
-  const dataValue = (object, key) => {
-    const descriptor = Object.getOwnPropertyDescriptor(object, key);
-    return descriptor && Object.hasOwn(descriptor, 'value') && descriptor.enumerable ? descriptor.value : NO_DATA;
-  };
-  const reusableImageId = ref => {
-    if (!frozenRecord(ref)) return undefined;
-    const id = dataValue(ref, 'attachmentId');
-    if (typeof id !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(id)) return undefined;
-    for (const key of Reflect.ownKeys(ref)) {
-      const value = dataValue(ref, key);
-      if (value === NO_DATA) return undefined;
-      if (value === null || (typeof value !== 'object' && typeof value !== 'function')) continue;
-      if (!frozenRecord(value)) return undefined;
-      for (const nestedKey of Reflect.ownKeys(value)) {
-        const nested = dataValue(value, nestedKey);
-        if (nested === NO_DATA || (nested !== null && (typeof nested === 'object' || typeof nested === 'function'))) return undefined;
-      }
-    }
-    return id;
-  };
   for (const message of messages) {
     const { role, content, toolCallId, isError } = message ?? {};
     if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(role) || !Array.isArray(content)) {
@@ -691,19 +701,11 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
           if (block.offloaded === true) {
             parts.push(offloadedVisibleText(block.attachment, attachments, mapHostPath, false));
           } else {
-            const ref = role === 'user' && frozenRecord(block) ? ownData(block, 'attachment') : NO_DATA;
-            const reusableId = reusableImageId(ref);
-            const cached = imageConversionCache?.get(reusableId);
-            let converted;
-            if (cached && isDeepStrictEqual(cached.ref, ref)) {
-              if (signal?.aborted) throw signal.reason;
-              converted = cached.converted;
-            } else {
-              converted = await toCodexImageInput(block, { attachments, imageDetail, maxBytes, signal });
-              if (reusableId && converted.image.type === 'image') {
-                (imageConversionCache ??= new Map()).set(reusableId, { ref, converted });
-              }
-            }
+            const conversionCache = role === 'user' && frozenRecord(block)
+              ? (imageConversionCache ??= new Map()) : undefined;
+            const converted = await toCodexImageInput(block, {
+              attachments, imageDetail, maxBytes, signal, conversionCache,
+            });
             const { image: codexImage, notice } = converted;
             const imageIndex = imageInputs.length + 1;
             imageInputs.push(codexImage);
@@ -826,12 +828,17 @@ const REPLAY_CONTINUE_TEXT = 'Continue the conversation from the replayed histor
 // MCP; bounding them keeps a long tool loop from tripping the 900k per-turn limit. User messages
 // are never capped: they are the request itself.
 const MAX_DELTA_CONTEXT_CHARS = 20_000;
-const UNSUPPORTED_METHOD_PATTERN = /unknown method|method not found|unsupported method|invalid method|not supported/i;
+const UNSUPPORTED_METHOD_PATTERN = /^(?:(?:unknown method|method not found|unsupported method|invalid method)(?:\s*:\s*['"`]?thread\/inject_items['"`]?)?|(?:method\s+)?['"`]?thread\/inject_items['"`]?\s+(?:is\s+|was\s+)?(?:not supported|unsupported))$/i;
 
 function injectItemsUnsupported(error) {
   if (Number.isSafeInteger(error?.rpcCode) && error.rpcCode === -32601) return true;
+  if (Number.isSafeInteger(error?.rpcCode) && error.rpcCode === -32602) return false;
   if (error?.inputErrorCode === 'input_too_large') return false;
-  return UNSUPPORTED_METHOD_PATTERN.test(String(error?.message ?? ''));
+  if (error?.unsupportedInjectItems === true) return true;
+  const message = String(error?.message ?? '')
+    .replace(/^Codex RPC failed(?:\s+\(-?\d+\))?:\s*/i, '')
+    .trim();
+  return UNSUPPORTED_METHOD_PATTERN.test(message);
 }
 
 function capDeltaMessages(messages, { preserve = false } = {}) {
@@ -945,6 +952,8 @@ async function prepareTrailingToolImages(messages, fromIndex, { attachments, ima
   const maxBytes = perImageMaxBytes(total);
   /** @type {Map<number, Array<{ part: object, marker: string, inline: boolean }>>} */
   const prepared = new Map();
+  // Reuse only successful inline conversions of frozen, complete DSH image refs within this preparation.
+  let imageConversionCache;
   let aggregateBytes = inlineBudgetUsed;
   for (let i = Math.max(0, fromIndex); i < messages.length; i++) {
     const message = messages[i];
@@ -962,7 +971,10 @@ async function prepareTrailingToolImages(messages, fromIndex, { attachments, ima
       if (block.offloaded === true) continue;
       let converted;
       try {
-        converted = await toCodexImageInput(block, { attachments, imageDetail, maxBytes, signal });
+        converted = await toCodexImageInput(block, {
+          attachments, imageDetail, maxBytes, signal,
+          conversionCache: (imageConversionCache ??= new Map()),
+        });
       } catch (err) {
         // An unreadable image must not fail the resumed turn: its historical marker stays as the
         // visible placeholder, exactly like an archived attachment in older history.
