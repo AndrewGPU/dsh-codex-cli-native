@@ -435,8 +435,17 @@ function buildToolEntries(schemas, aliasState) {
 function digestToolEntries(entries) {
   // Digest by name order so reordering the same tool set never pushes a bogus list_changed.
   const canonical = [...entries].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  // Only JSON Schema's top-level string `required` is an unordered set (the same projection as
+  // dynamicToolsFingerprint). Nested required, property/enum/default order and descriptions still
+  // change the digest; sorting a copy leaves the published tool content untouched.
   return createHash('sha256')
-    .update(JSON.stringify(canonical.map(e => [e.name, e.description, e.inputSchema])))
+    .update(JSON.stringify(canonical.map(e => {
+      const required = e.inputSchema?.required;
+      const inputSchema = Array.isArray(required) && required.length > 1 && required.every(name => typeof name === 'string')
+        ? { ...e.inputSchema, required: [...required].sort() }
+        : e.inputSchema;
+      return [e.name, e.description, inputSchema];
+    })))
     .digest('hex');
 }
 
@@ -1714,7 +1723,11 @@ export function createBridge({
       const requestId = msg.params?.requestId;
       if (requestId !== undefined) {
         // Stop the in-flight tool execution so a cancelled call cannot keep billing/generating.
-        route.inFlightCalls.get(requestId)?.abort();
+        // A cancellation belongs to the step its POST captured and may only abort a call owned by
+        // that same step; stale body reads and delayed batch entries must not cancel a re-bound
+        // step's call that reuses the request id.
+        const call = route.inFlightCalls.get(requestId);
+        if (call && call.step === stepAtRequest) call.controller.abort();
       }
       return null;
     }
@@ -1751,7 +1764,8 @@ export function createBridge({
         };
       }
       const callAbort = new AbortController();
-      route.inFlightCalls.set(msg.id, callAbort);
+      const call = { controller: callAbort, step: stepAtRequest };
+      route.inFlightCalls.set(msg.id, call);
       try {
         const callSignal = reqAbortSignal
           ? AbortSignal.any([callAbort.signal, reqAbortSignal])
@@ -1759,7 +1773,7 @@ export function createBridge({
         const result = await handleMcpToolCall(route, msg.params, callSignal, stepAtRequest);
         return { jsonrpc: '2.0', id: msg.id, result };
       } finally {
-        if (route.inFlightCalls.get(msg.id) === callAbort) route.inFlightCalls.delete(msg.id);
+        if (route.inFlightCalls.get(msg.id) === call) route.inFlightCalls.delete(msg.id);
       }
     }
     if (method === 'resources/list') {
@@ -2247,7 +2261,7 @@ export function createBridge({
     const route = routes.get(token);
     if (!route) return;
     routes.delete(token);
-    for (const controller of route.inFlightCalls.values()) {
+    for (const { controller } of route.inFlightCalls.values()) {
       try { controller.abort(); } catch { /* ignore */ }
     }
     route.inFlightCalls.clear();

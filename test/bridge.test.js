@@ -1301,7 +1301,7 @@ test('bridge aborts an in-flight tool call on notifications/cancelled', async ()
     schemas: () => [{ name: 'slow_tool', description: 'Slow', parameters: { type: 'object', properties: {} } }],
     execute(input) {
       const index = started++;
-      if (index >= 2) {
+      if (index === 2) {
         return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'reused' }] } }] };
       }
       signals[index] = input.signal;
@@ -1346,6 +1346,29 @@ test('bridge aborts an in-flight tool call on notifications/cancelled', async ()
     assert.equal(textualRes.json.result.content[0].text, 'MCP tool call was cancelled.');
     assert.equal(signals[1].aborted, true);
     assert.equal((await call(7)).json.result.content[0].text, 'reused');
+
+    const oldStep = { agent: { id: 'old' }, signal: new AbortController().signal, runInInitiator: fn => fn() };
+    const newStep = { agent: { id: 'new' }, signal: new AbortController().signal, runInInitiator: fn => fn() };
+    bridge.bindRoute(route.token, { step: oldStep });
+    const heldCancel = httpPostHeld(route.mcpUrl, {
+      jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 8 },
+    });
+    await heldCancel.ready;
+    bridge.bindRoute(route.token, { step: newStep });
+    gate = untilStarted();
+    const crossStep = call(8);
+    await gate;
+    assert.equal((await heldCancel.finish()).status, 202);
+    assert.equal(signals[3].aborted, false, 'old-step cancellation must not abort a new-step call');
+    assert.equal((await cancel(8)).status, 202);
+    assert.equal((await crossStep).json.result.content[0].text, 'MCP tool call was cancelled.');
+    assert.equal(signals[3].aborted, true, 'current-step cancellation must still abort its call');
+    gate = untilStarted();
+    const closing = call(9);
+    await gate;
+    bridge.deleteRoute(route.token);
+    assert.equal(signals[4].aborted, true, 'route deletion must still abort in-flight calls');
+    assert.equal((await closing).json.result.content[0].text, 'MCP tool call was cancelled.');
   } finally {
     await bridge.close();
   }
@@ -2167,7 +2190,18 @@ test('bridge explicit notify rebuilds in-place nested schema/description changes
   const live = [{
     name: 'evolve',
     description: 'Old',
-    parameters: { type: 'object', properties: { nested: { type: 'object', properties: { mode: { type: 'string' } } } } },
+    parameters: {
+      type: 'object',
+      properties: {
+        nested: {
+          type: 'object',
+          properties: { mode: { type: 'string' }, other: { type: 'string' } },
+          required: ['mode', 'other'],
+        },
+        sibling: { type: 'string', enum: ['b', 'a'], default: 'b' },
+      },
+      required: ['nested', 'sibling'],
+    },
   }];
   const bridge = createBridge({ getTools: () => ({ schemas: () => live }) });
   try {
@@ -2208,6 +2242,27 @@ test('bridge explicit notify rebuilds in-place nested schema/description changes
     bridge.notifyAllToolsChanged();
     await new Promise(r => setTimeout(r, 30));
     assert.equal(sseEvents.length, 2, 'notifyAllToolsChanged also forces an in-place rebuild');
+
+    const pushes = () => bridge.status().stats.mcpListChangedPushes;
+    let expected = pushes();
+    live[0].parameters.required = ['sibling', 'nested'];
+    bridge.notifyToolsChanged(route.token);
+    assert.equal(pushes(), expected, 'top-level string required reorder must not push');
+    const reordered = (await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} })).json.result.tools[0];
+    assert.deepEqual(reordered.inputSchema, { ...updated.inputSchema, required: ['sibling', 'nested'] }, 'wire keeps caller order and other fields');
+    live[0].parameters.required = ['nested'];
+    bridge.notifyToolsChanged(route.token);
+    assert.equal(pushes(), ++expected, 'changed required set must push');
+    live[0].parameters.properties.nested.required = ['other', 'mode'];
+    bridge.notifyToolsChanged(route.token);
+    assert.equal(pushes(), ++expected, 'nested required reorder must push');
+    live[0].parameters.properties['2'] = { type: 'string' };
+    live[0].parameters.required = ['nested', 2];
+    bridge.notifyToolsChanged(route.token);
+    assert.equal(pushes(), ++expected, 'non-string required must push');
+    live[0].parameters.required = [2, 'nested'];
+    bridge.notifyToolsChanged(route.token);
+    assert.equal(pushes(), ++expected, 'non-string required reorder must push');
     sseReq.destroy();
   } finally {
     await bridge.close();

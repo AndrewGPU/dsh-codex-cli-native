@@ -1024,6 +1024,40 @@ function classifyFreshTail(messages, admittedUserIds = null) {
   const isTailContext = (message, confirmed) => isStandaloneSystemReminder(message, confirmed)
     || isToolRegistryMarker(message)
     || (confirmed && isSubagentContextMessage(message) && batchIds?.has(message.id));
+  if (batchIds) {
+    let tailStart;
+    let roundStart;
+    let sawToolBoundary = false;
+    let sawSubagent = false;
+    let sawHuman = false;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (message?.role === 'user' && batchIds.has(message.id)
+        && (message.source?.kind === 'user' || isSubagentContextMessage(message))) {
+        if (sawToolBoundary) roundStart = i;
+        else tailStart = i;
+        if (message.source?.kind === 'user') sawHuman = true;
+        else sawSubagent = true;
+        continue;
+      }
+      if (message?.role === 'tool' || hasToolCall(message)) {
+        sawToolBoundary = true;
+        continue;
+      }
+      if (isTailContext(message, true)) continue;
+      break;
+    }
+    // Only an admitted subagent message enables this path; a mixed human tail without an
+    // admitted prefix before the tool round keeps the legacy extension instead.
+    if (sawSubagent && (!sawHuman || roundStart !== undefined)) {
+      if (roundStart !== undefined) {
+        return tailStart === undefined
+          ? { kind: 'tool-round', roundStart }
+          : { kind: 'tool-round', roundStart, tailStart };
+      }
+      if (tailStart !== undefined) return { kind: 'user', tailStart };
+    }
+  }
   let batchConfirmed = false;
   if (batchIds) {
     for (let i = messages.length - 1; i >= 0; i--) {

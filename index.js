@@ -130,7 +130,9 @@ function createStepTracker(ctx) {
   // step overwrites or clears it, so a lease can only use its own step's record.
   const noticeSteps = new WeakMap();
   // Stable ids admitted by this step's pre-step result (real user messages and same-batch
-  // subagent context, latest real user last), keyed by Agent. Only ids are kept, never bodies.
+  // subagent context; the latest real user stays last when present, otherwise host order),
+  // keyed by Agent. Only ids are kept, never bodies.
+  // `human` records whether the accumulated batch includes a real user id.
   const admissionSteps = new WeakMap();
 
   const noticeStep = (messages, signal, modelSelection) => {
@@ -202,15 +204,21 @@ function createStepTracker(ctx) {
               .filter(message => message.role === 'user' && message.source?.kind === 'user')
               .map(message => message.id);
             const contextIds = admitted.filter(isSubagentContextMessage).map(message => message.id);
-            const ids = realIds.length > 0 ? [...contextIds, ...realIds] : [];
             const continuation = previousAdmission && turn !== undefined
               && previousAdmission.turn === turn && previousAdmission.signal === signal;
-            if (ids.length > 0) {
-              admissionSteps.set(agent, { signal, turn, ids });
-            } else if (continuation && contextIds.length > 0 && previousAdmission.ids.length > 0) {
-              // A tool-continuation step admits only new subagent input: keep the last admitted
-              // human id last while placing those same-batch context ids before it.
-              admissionSteps.set(agent, { signal, turn, ids: [...contextIds, ...previousAdmission.ids] });
+            const priorIds = continuation ? previousAdmission.ids : [];
+            const priorHuman = Boolean(continuation && previousAdmission.human === true);
+            if (realIds.length > 0) {
+              // Same-turn pure-context ids admitted earlier in this turn precede the human request.
+              const ids = [...(priorHuman ? [] : priorIds), ...contextIds, ...realIds];
+              admissionSteps.set(agent, { signal, turn, ids, human: true });
+            } else if (contextIds.length > 0) {
+              // Keep pure subagent-input chains in host order, but once a human was admitted keep
+              // that human id last so a fresh replay never treats the human request as context.
+              const ids = priorHuman
+                ? [...contextIds, ...priorIds]
+                : [...priorIds, ...contextIds];
+              admissionSteps.set(agent, { signal, turn, ids, human: priorHuman });
             } else if (continuation) {
               // A tool-continuation step often admits only reminders or an empty batch. Carry the
               // same turn/signal batch ids so a forced fresh replay can still protect them; the
@@ -218,7 +226,7 @@ function createStepTracker(ctx) {
               admissionSteps.set(agent, previousAdmission);
             } else {
               // Keep an empty current-step record so a later confirmed follow-up can join it.
-              admissionSteps.set(agent, { signal, turn, ids: [] });
+              admissionSteps.set(agent, { signal, turn, ids: [], human: false });
             }
           }
         }
@@ -270,7 +278,11 @@ function createStepTracker(ctx) {
       const current = admissionSteps.get(agent);
       if (current !== currentAdmission || current.lease !== admissionLease
         || current.signal !== stepSignal) return;
-      if (!current.ids.includes(id)) current.ids.push(id);
+      if (!current.ids.includes(id)) {
+        current.ids.push(id);
+        // A confirmed live follow-up is a real user id and now ends the accumulated batch.
+        current.human = true;
+      }
     };
     let followUps;
     if (agent && !options?.purpose) {

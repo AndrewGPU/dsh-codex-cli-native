@@ -1546,6 +1546,71 @@ test('agent/pre-step admitted batch ids protect every current user message on a 
       assert.ok(JSON.stringify(out.injected).includes('[Image #1: sub.png]'), name);
     }
 
+    // A lone admitted relay after an old unadmitted human/tool round stays current; old tools stay history.
+    const afterToolSignal = new AbortController();
+    const afterToolRelay = relay('旧工具后新中继', [imageBlock('pic_after_tool')], 'm_relay_after_tool');
+    await preStep(19, afterToolSignal.signal, [afterToolRelay]);
+    const afterTool = await stream('sess_batch_sub_after_tool', afterToolSignal.signal,
+      [aSub, toolCall, toolImage, afterToolRelay, time]);
+    assert.deepEqual(afterTool.reads, ['pic_after_tool']);
+    assert.equal(afterTool.text, '[子代理消息]\n旧工具后新中继\n[Image #1: pic_after_tool.png]\n\ntime');
+    assert.ok(JSON.stringify(afterTool.injected).includes('tool with image') && JSON.stringify(afterTool.injected).includes('[Image #1: pic_tool.png]'));
+    // A pure relay batch with settled notice and snapshot stays current; the old relay image stays history.
+    const pureSignal = new AbortController();
+    const pureRelay = relay('本批带图中继正文', [imageBlock('pic_pure_new')], 'm_relay_pure');
+    const secondSettled = { ...settled('第二条完成通知'), id: 'm_settled_pure' };
+    await preStep(16, pureSignal.signal, [pureRelay, secondSettled, time]);
+    const pure = await stream('sess_batch_sub_pure_relay', pureSignal.signal,
+      [oldRelay, pureRelay, secondSettled, snapshot, time]);
+    assert.deepEqual(pure.reads, ['pic_pure_new']);
+    assert.equal(pure.text, '[子代理消息]\n本批带图中继正文\n[Image #1: pic_pure_new.png]\n\n第二条完成通知\n\ntmux pane context\n\ntime');
+    assert.ok(JSON.stringify(pure.injected).includes('旧中继正文') && !JSON.stringify(pure.injected).includes('本批带图中继正文'));
+    // Tool-spanning pure batches protect front/tool images; trailing relay/settled or an admitted human tail stays current.
+    const chainRelayFirst = relay('第一步纯中继正文', [imageBlock('pic_chain_first')], 'm_relay_chain_first');
+    const chainToolCall = { role: 'assistant', content: [{ type: 'tool-call', id: 'c_chain', name: 'bash', arguments: '{"cmd":"echo chain"}' }] };
+    const chainToolImage = { role: 'tool', toolCallId: 'c_chain', content: [{ type: 'text', text: 'chain tool with image' }, imageBlock('pic_chain_tool')] };
+    const chainRelaySecond = relay('第二步纯中继正文', [imageBlock('pic_chain_back')], 'm_relay_chain_second');
+    const chainSettled = { ...settled('第一条完成通知'), id: 'm_settled_chain' };
+    const humanAfterTool = user('m_human_after_tool', '真人插入正文');
+    const relayAfterHuman = relay('真人后相邻中继', [], 'm_relay_after_human');
+    const toolRoundBase = [aSub, toolCall, toolImage, chainRelayFirst, chainToolCall, chainToolImage];
+    for (const [name, turn, admittedTail, tail, expectedReads, expectedText, expectedInputTypes, excludedInjectedText] of [
+      ['relay_after_tool', 18, [chainRelaySecond, chainSettled], [chainRelaySecond, chainSettled, time],
+        ['pic_chain_back', 'pic_chain_first', 'pic_chain_tool'],
+        '[子代理消息]\n第二步纯中继正文\n[Image #1: pic_chain_back.png]\n\n第一条完成通知\n\ntime',
+        ['text', 'image'], '第二步纯中继正文'],
+      ['human_after_tool', 21, [humanAfterTool, relayAfterHuman], [humanAfterTool, relayAfterHuman, snapshot, time],
+        ['pic_chain_first', 'pic_chain_tool'],
+        '真人插入正文\n\n[子代理消息]\n真人后相邻中继\n\ntmux pane context\n\ntime',
+        ['text'], '真人插入正文'],
+    ]) {
+      const signal = new AbortController();
+      await preStep(turn, signal.signal, [chainRelayFirst]);
+      await preStep(turn, signal.signal, admittedTail);
+      const run = await stream(`sess_batch_sub_${name}`, signal.signal, [...toolRoundBase, ...tail]);
+      assert.deepEqual([...run.reads].sort(), expectedReads, name);
+      assert.equal(run.text, expectedText, name);
+      assert.deepEqual(turns.at(-1).input.map(part => part.type), expectedInputTypes, name);
+      const injected = JSON.stringify(run.injected);
+      assert.ok(injected.includes('[Image #1: sub.png]') && injected.includes('[Image #1: pic_tool.png]'), name);
+      assert.ok(injected.includes('第一步纯中继正文') && injected.includes('chain tool with image'), name);
+      assert.ok(injected.indexOf('第一步纯中继正文') < injected.indexOf('chain tool with image'), name);
+      assert.equal(injected.match(/input_image/g)?.length, 2, name);
+      assert.equal(injected.includes(excludedInjectedText), false, name);
+    }
+    // Same-turn nextStep relays after a completed answer stay current without reviving the earlier human.
+    const sameTurnSignal = new AbortController();
+    const sameTurnRelayFirst = relay('同回合新中继一', [imageBlock('pic_same_turn_first')], 'm_relay_same_turn_1');
+    const sameTurnRelaySecond = relay('同回合新中继二', [], 'm_relay_same_turn_2');
+    await preStep(20, sameTurnSignal.signal, [aSub]);
+    await preStep(20, sameTurnSignal.signal, [sameTurnRelayFirst, sameTurnRelaySecond]);
+    const sameTurn = await stream('sess_batch_sub_same_turn', sameTurnSignal.signal,
+      [aSub, { role: 'assistant', content: [{ type: 'text', text: 'completed' }] }, sameTurnRelayFirst, sameTurnRelaySecond, snapshot]);
+    assert.deepEqual(sameTurn.reads, ['pic_same_turn_first']);
+    assert.equal(sameTurn.text,
+      '[子代理消息]\n同回合新中继一\n[Image #1: pic_same_turn_first.png]\n\n[子代理消息]\n同回合新中继二\n\ntmux pane context');
+    const sameInjected = JSON.stringify(sameTurn.injected);
+    assert.ok(sameInjected.includes('completed') && sameInjected.includes('[Image #1: sub.png]') && !sameInjected.includes('同回合新中继一'));
     await env.adapters[0].adapter.dispose?.();
     env.dispose();
   } finally {
