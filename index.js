@@ -1,6 +1,6 @@
 import { LlmAdapter } from '@deepseek-ai/dsh-llm';
 import Schema from '@deepseek-ai/schemastery';
-import { createAdapter, isAccountReady, isSubagentContextMessage, PROVIDER, readAccount } from './src/adapter.js';
+import { createAdapter, isAccountReady, isAdmittedContextMessage, isSubagentContextMessage, PROVIDER, readAccount } from './src/adapter.js';
 import { createBridge } from './src/bridge.js';
 import { watchFollowUps } from './src/followup.js';
 import { createOpen } from './src/launch.js';
@@ -16,7 +16,7 @@ export const Config = Schema.object({
   reasoningSummary: Schema.union([Schema.const('auto'), Schema.const('concise'), Schema.const('detailed'), Schema.const('none')]).default('auto').volatile().description('推理摘要：auto（自动）、concise（精简）、detailed（详细）或 none（无）。'),
   imageDetail: Schema.union([Schema.const('auto'), Schema.const('low'), Schema.const('high'), Schema.const('original')]).default('auto').volatile().description('图片细节等级：auto（自动）、low（低）、high（高）或 original（原图）。'),
   transport: Schema.union([Schema.const('auto'), Schema.const('sse'), Schema.const('websocket')]).default('auto').volatile().description('传输协议偏好：auto（默认，遵循 CLI 与既有中继策略）、sse（显式 SSE）或 websocket（显式直连，绕过 billion-context 与 Fast HTTP 补写；Fast 仅请求原生 priority serviceTier，是否采用取决于服务端）。'),
-  followUpMode: Schema.union([Schema.const('queue'), Schema.const('steer')]).default('queue').volatile().description('后续消息处理偏好：queue（默认，排队等待下一轮）或 steer（当前步骤首个可见输出前注入，之后留到下一步，失败时保留）。'),
+  followUpMode: Schema.union([Schema.const('queue'), Schema.const('steer')]).default('queue').volatile().description('后续消息处理默认偏好：DSH 中选择的插话或排队优先，此设置只作默认值。queue（默认，等待下一轮）或 steer（在本步首次推理、正文或工具输出前尝试发送，失败保留；之后等下一步，MCP 桥接时可能等到本轮结束）。'),
   idleTimeoutSec: Schema.number().min(30).max(3600).step(1).default(600).volatile().description('空闲超时时间（秒，30–3600，默认 600）。'),
   toolUsageWaitMs: Schema.number().min(300).max(1500).step(1).default(1500).volatile().description('工具步骤等待 Codex 用量回执的最长时间（毫秒，300–1500，默认 1500）。仅在关闭反向 MCP 桥接（mcpBridge=false，使用 dynamicTools）后生效；Codex 的用量通知可能晚于工具调用返回，延长等待不能保证回执提前到达，最坏情况下工具调用会延迟该时长。'),
   mcpBridge: Schema.boolean().default(true).volatile().description('启用反向 Streamable HTTP MCP 桥接整轮托管（仿 dsh-agy-link），避免步间毁线程及 dsh-ops 动态工具变更导致缓存失效。'),
@@ -83,7 +83,7 @@ async function status(open, signal, refreshModels, bridge) {
     lines.push(transport === 'websocket'
       ? '传输协议：WebSocket 直连，绕过 billion-context 与 Fast HTTP 补写，失败不回退 SSE；仍保留原生 Fast / priority serviceTier 与反向 MCP 工具桥接'
       : `传输协议：${transport === 'auto' ? '自动' : 'SSE'}（配置偏好，非已运行连接的实际结果）`);
-    lines.push(`后续消息处理：${followUpMode === 'steer' ? '引导插话（当前步骤首个可见输出前注入，之后留到下一步，失败时保留）' : '排队'}（配置偏好，非运行中消息的实际投递结果）`);
+    lines.push(`后续消息处理：${followUpMode === 'steer' ? '引导插话' : '排队'}（默认偏好，DSH 单条消息的选择优先，非实际投递结果）`);
     const bridgePrefs = open.bridgePreferences?.();
     if (bridge && bridgePrefs) {
       const st = bridge.status(bridgePrefs.billionContextOrigin);
@@ -127,6 +127,31 @@ const STEP_LABELS = {
   'tool-calls': '工具续接',
 };
 
+const SETTLEMENT_OMISSION_TEXT = 'It sent you a message just before finishing, so its closing message is omitted.';
+const isHostSnapshotMessage = message => message?.source?.kind === 'runtime-context'
+  || (message?.source?.kind === 'time-context' && message?.source?.form === 'snapshot');
+/** True only for the host's standard no-closing-body settlement notice. */
+function isStandardOmittedSettlement(message) {
+  const source = message?.source;
+  if (message?.role !== 'user'
+    || source?.kind !== 'subagent-settled' || source?.form !== 'notice'
+    || source?.stopReason !== 'completed'
+    || typeof source?.senderSessionId !== 'string' || !source.senderSessionId
+    || typeof source?.summary !== 'string' || !source.summary) return false;
+  const content = message.content;
+  return Array.isArray(content) && content.length === 2
+    && content[0]?.type === 'text' && content[0].text === source.summary
+    && content[1]?.type === 'text' && content[1].text === SETTLEMENT_OMISSION_TEXT;
+}
+/** A committed, successful non-empty assistant answer (not a tool-call step). */
+function isCommittedNonEmptyAnswer(message) {
+  if (message?.role !== 'assistant' || message.source?.kind !== 'model'
+    || !Array.isArray(message.content)) return false;
+  if (message.content.some(block => block?.type === 'tool-call')) return false;
+  return message.content.some(block => block?.type === 'text'
+    && typeof block.text === 'string' && block.text.trim().length > 0);
+}
+
 function createStepTracker(ctx) {
   const assemblies = new WeakMap();
   // Per-agent native metering for the current turn: the timer starts at the
@@ -142,19 +167,27 @@ function createStepTracker(ctx) {
   // `human` records whether the accumulated batch includes a real user id.
   const admissionSteps = new WeakMap();
 
-  const noticeStep = (messages, signal, modelSelection) => {
+  const noticeStep = (messages, signal, modelSelection, turn) => {
     // Only runtime-context and time-context snapshots are not input. Settled notices
-    // and relays contribute sender ids only; silence checks each against host children.
+    // and relays contribute sender ids and scalar message ids only; never bodies.
     if (!signal || signal.aborted || modelSelection?.provider !== PROVIDER || !Array.isArray(messages)) return null;
     const senders = new Set();
+    let only;
+    let count = 0;
     for (const message of messages) {
       const source = message?.source;
-      if (source?.kind === 'runtime-context'
-        || (source?.kind === 'time-context' && source.form === 'snapshot')) continue;
+      if (isHostSnapshotMessage(message)) continue;
       if (!isSubagentContextMessage(message)) return null;
       senders.add(source.senderSessionId);
+      only = count === 0 ? message : undefined;
+      count++;
     }
-    return senders.size > 0 ? { signal, senders } : null;
+    if (senders.size === 0) return null;
+    const id = typeof only?.id === 'string' && only.id ? only.id : undefined;
+    const record = { signal, turn, senders };
+    if (count === 1 && id && only.source?.kind === 'agent-message' && only.source?.form === 'relay') record.relayId = id;
+    if (count === 1 && id && isStandardOmittedSettlement(only)) record.omissionId = id;
+    return record;
   };
 
   const extractToolContext = assembly => {
@@ -192,8 +225,9 @@ function createStepTracker(ctx) {
       })
     : null;
   const disposePreStepListener = typeof ctx.on === 'function'
-    ? ctx.on('agent/pre-step', async ({ agent, signal, modelSelection, turn }, next) => {
+    ? ctx.on('agent/pre-step', async ({ agent, signal, modelSelection, turn, step }, next) => {
         const tracked = agent && (typeof agent === 'object' || typeof agent === 'function');
+        const previousNotice = tracked ? noticeSteps.get(agent) : undefined;
         const previousAdmission = tracked ? admissionSteps.get(agent) : undefined;
         // Clear before awaiting so a step still in flight never reuses an older notice.
         if (tracked) {
@@ -203,14 +237,26 @@ function createStepTracker(ctx) {
         const result = typeof next === 'function' ? await next() : undefined;
         // Only the host's actual admitted input counts; denials and empty results stay cleared.
         if (tracked && result?.kind === 'enter' && Array.isArray(result.messages)) {
-          const record = noticeStep(result.messages, signal, modelSelection);
-          if (record) noticeSteps.set(agent, record);
+          const record = noticeStep(result.messages, signal, modelSelection, turn);
+          if (record) {
+            const relayId = previousNotice?.relayId;
+            const previousAnsweredRelay = typeof relayId === 'string' && relayId
+              && previousAdmission?.human === false
+              && Array.isArray(previousAdmission.ids) && previousAdmission.ids.includes(relayId);
+            const adjacent = turn !== undefined && previousNotice && (
+              (previousNotice.turn === turn && previousNotice.signal === signal)
+              || (step === 1 && Number.isFinite(previousNotice.turn) && turn === previousNotice.turn + 1
+                && previousNotice.signal !== signal && previousNotice.signal?.aborted !== true)
+            );
+            if (record.omissionId && previousAnsweredRelay && adjacent) record.previousRelayId = relayId;
+            noticeSteps.set(agent, record);
+          }
           if (modelSelection?.provider === PROVIDER && !signal?.aborted) {
             const admitted = result.messages.filter(message => typeof message?.id === 'string' && message.id);
             const realIds = admitted
               .filter(message => message.role === 'user' && message.source?.kind === 'user')
               .map(message => message.id);
-            const contextIds = admitted.filter(isSubagentContextMessage).map(message => message.id);
+            const contextIds = admitted.filter(isAdmittedContextMessage).map(message => message.id);
             const continuation = previousAdmission && turn !== undefined
               && previousAdmission.turn === turn && previousAdmission.signal === signal;
             const priorIds = continuation ? previousAdmission.ids : [];
@@ -223,8 +269,9 @@ function createStepTracker(ctx) {
               const ids = [...priorIds.filter(id => !fresh.has(id)), ...fresh];
               admissionSteps.set(agent, { signal, turn, ids, human: true });
             } else if (contextIds.length > 0) {
-              // Keep pure subagent-input chains in host order, but once a human was admitted keep
-              // that human id last so a fresh replay never treats the human request as context.
+              // Keep pure admitted-context chains (subagent relays and PTC deferred images) in host
+              // order, but once a human was admitted keep that human id last so a fresh replay never
+              // treats the human request as context.
               const ids = priorHuman
                 ? [...contextIds, ...priorIds]
                 : [...priorIds, ...contextIds];
@@ -233,7 +280,7 @@ function createStepTracker(ctx) {
               // A tool-continuation step often admits only reminders or an empty batch. Carry the
               // same turn/signal batch ids so a forced fresh replay can still protect them; the
               // adapter extends only when the last id matches the current unfinished round.
-              admissionSteps.set(agent, previousAdmission);
+              admissionSteps.set(agent, { signal, turn, ids: [...previousAdmission.ids], human: previousAdmission.human === true });
             } else {
               // Keep an empty current-step record so a later confirmed follow-up can join it.
               admissionSteps.set(agent, { signal, turn, ids: [], human: false });
@@ -282,6 +329,7 @@ function createStepTracker(ctx) {
     const admission = agent ? admissionSteps.get(agent) : undefined;
     const currentAdmission = admission && stepSignal && admission.signal === stepSignal && !options?.purpose ? admission : undefined;
     const admissionLease = currentAdmission ? {} : undefined;
+    const retryAttempt = currentAdmission?.lease !== undefined;
     if (currentAdmission) currentAdmission.lease = admissionLease;
     const admitFollowUp = id => {
       if (!agent || !admissionLease || typeof id !== 'string' || !id || !stepSignal || stepSignal.aborted) return;
@@ -298,6 +346,12 @@ function createStepTracker(ctx) {
     if (agent && !options?.purpose) {
       try {
         followUps = watchFollowUps(ctx, { agent, signal, mode: followUpMode, onAdmitted: admitFollowUp });
+        // A same-step retry (agent/request-finish retry) skips pre-step, so this
+        // admission record still carries the previous attempt's lease. Keep the
+        // retry watcher sealed before bind: input left in next-step (after the
+        // first block or a failed/unconfirmed steer) stays with the host. A real
+        // pre-step creates a fresh record, reopens steering, and starts a new lease.
+        if (retryAttempt) followUps.seal();
       } catch { /* follow-up watching is best-effort; the native route still streams */ }
     }
     const meter = agent && !options?.purpose ? meters.get(agent) : undefined;
@@ -360,6 +414,10 @@ function createStepTracker(ctx) {
       },
       async mayEndSilently() {
         if (options?.purpose || !agent || !currentNotice || noticeSteps.get(agent) !== currentNotice) return false;
+        // Adapter calls this only after the current step had no valid answer. Its relay must not
+        // back a later step's answered check, even when another child or queued notice allows
+        // this step to end silently.
+        currentNotice.relayId = undefined;
         if (!stepSignal || currentNotice.signal !== stepSignal || stepSignal.aborted || signal?.aborted) return false;
         const rootId = agent.session?.id;
         if (typeof rootId !== 'string' || !rootId) return false;
@@ -381,6 +439,34 @@ function createStepTracker(ctx) {
           && typeof entry.id === 'string');
         // Every sender must be a listed direct child; completed children stay listed.
         if (![...currentNotice.senders].every(id => children.some(entry => entry.id === id))) return false;
+        // A child that delivered its closing answer as a relay can finish with a standard
+        // omitted-closing notice and nothing new to say. Only the immediately previous step's
+        // relay (or the adjacent next-turn first step's inherited relay) of the same direct
+        // child, followed by a committed non-empty answer and this step's single admitted
+        // omission notice at the request tail (snapshots ignored), is silent.
+        const allowsOmittedSettlement = () => {
+          if (!currentAdmission || currentAdmission.human === true) return false;
+          const { previousRelayId, omissionId } = currentNotice;
+          if (typeof previousRelayId !== 'string' || !previousRelayId
+            || typeof omissionId !== 'string' || !omissionId || currentNotice.senders.size !== 1) return false;
+          const sender = [...currentNotice.senders][0];
+          const request = Array.isArray(options?.messages) ? options.messages : null;
+          if (!request) return false;
+          let index = request.length;
+          const previous = () => {
+            while (--index >= 0 && isHostSnapshotMessage(request[index]));
+            return request[index];
+          };
+          const noticeMessage = previous();
+          if (!noticeMessage || noticeMessage.id !== omissionId || !isStandardOmittedSettlement(noticeMessage)
+            || noticeMessage.source?.senderSessionId !== sender) return false;
+          if (!isCommittedNonEmptyAnswer(previous())) return false;
+          const relayMessage = previous();
+          return relayMessage?.id === previousRelayId && relayMessage.role === 'user'
+            && relayMessage.source?.kind === 'agent-message' && relayMessage.source?.form === 'relay'
+            && relayMessage.source?.senderSessionId === sender;
+        };
+        if (allowsOmittedSettlement()) return true;
         // The host consumes next-step only after this normal stop. A queued notice or relay
         // from a listed direct child is therefore a real continuation, even if that child
         // has already ended. Do not use this new route after human input in the same turn.

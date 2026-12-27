@@ -1009,6 +1009,13 @@ export function isSubagentContextMessage(message) {
   return (source.kind === 'subagent-settled' && source.form === 'notice')
     || (source.kind === 'agent-message' && source.form === 'relay');
 }
+// Host-admitted input that may ride the current user's tail or unfinished tool round: a subagent
+// relay or a PTC deferred user message. Only an exact admitted batch id carries these; an
+// unconfirmed message with the same source kind stays an ordinary boundary.
+export function isAdmittedContextMessage(message) {
+  return isSubagentContextMessage(message)
+    || (message?.role === 'user' && message.source?.kind === 'ptc-mode');
+}
 // Runtime-only tool-registry bookkeeping (never model instructions or user text).
 function isToolRegistryMarker(message) {
   return message?.role === 'developer' && message.source?.kind === 'tool-registry'
@@ -1043,11 +1050,12 @@ function classifyFreshTail(messages, admittedUserIds = null) {
   const batchLastId = batchIds ? admittedUserIds[admittedUserIds.length - 1] : undefined;
   const hasToolCall = message => message?.role === 'assistant' && Array.isArray(message.content)
     && message.content.some(block => block?.type === 'tool-call');
-  // Only a batch confirmed by the host may carry DSH subagent input alongside the real user's
-  // tail or unfinished tool round; without it, subagent input keeps the existing boundary.
+  // Only a batch confirmed by the host may carry admitted context input (subagent relay or PTC
+  // deferred user message) alongside the real user's tail or unfinished tool round; without it,
+  // that input keeps the existing boundary.
   const isTailContext = (message, confirmed) => isStandaloneSystemReminder(message, confirmed)
     || isToolRegistryMarker(message)
-    || (confirmed && isSubagentContextMessage(message) && batchIds?.has(message.id));
+    || (confirmed && isAdmittedContextMessage(message) && batchIds?.has(message.id));
   if (batchIds) {
     let tailStart;
     let roundStart;
@@ -1057,7 +1065,7 @@ function classifyFreshTail(messages, admittedUserIds = null) {
     for (let i = messages.length - 1; i >= 0; i--) {
       const message = messages[i];
       if (message?.role === 'user' && batchIds.has(message.id)
-        && (message.source?.kind === 'user' || isSubagentContextMessage(message))) {
+        && (message.source?.kind === 'user' || isAdmittedContextMessage(message))) {
         if (sawToolBoundary) roundStart = i;
         else tailStart = i;
         if (message.source?.kind === 'user') sawHuman = true;
@@ -1104,8 +1112,8 @@ function classifyFreshTail(messages, admittedUserIds = null) {
       if (isToolRegistryMarker(message)) continue;
       if (message?.role !== 'user') break;
       if (batchIds.has(message.id)
-        && (message.source?.kind === 'user' || isSubagentContextMessage(message))) start = i;
-      else if (message.source == null || isSubagentContextMessage(message)
+        && (message.source?.kind === 'user' || isAdmittedContextMessage(message))) start = i;
+      else if (message.source == null || isAdmittedContextMessage(message)
         || !isStandaloneSystemReminder(message, batchConfirmed)) break;
     }
     return start;
@@ -1114,12 +1122,12 @@ function classifyFreshTail(messages, admittedUserIds = null) {
   while (reminderStart > 0 && isTailContext(messages[reminderStart - 1], batchConfirmed)) reminderStart--;
   const substantiveIndex = reminderStart - 1;
   const substantive = messages[substantiveIndex];
-  // A confirmed unfinished round followed by new real subagent input keeps that input as the
+  // A confirmed unfinished round followed by new admitted context input keeps that input as the
   // current tail; the round before it remains protected history.
   let trailingRelayStart;
   if (batchConfirmed) {
     for (let i = reminderStart; i < messages.length; i++) {
-      if (isSubagentContextMessage(messages[i])) {
+      if (isAdmittedContextMessage(messages[i])) {
         trailingRelayStart = i;
         break;
       }
@@ -1135,7 +1143,7 @@ function classifyFreshTail(messages, admittedUserIds = null) {
       const message = messages[i];
       if (message?.role === 'user') {
         if (!isStandaloneSystemReminder(message, batchConfirmed)) {
-          if (batchConfirmed && (message.source?.kind === 'user' || isSubagentContextMessage(message)) && batchIds.has(message.id)) {
+          if (batchConfirmed && (message.source?.kind === 'user' || isAdmittedContextMessage(message)) && batchIds.has(message.id)) {
             batchRoundStart = i;
             continue;
           }
@@ -1597,25 +1605,53 @@ function buildDynamicTools(tools) {
 }
 
 // Fingerprint projection only: explicit `additionalProperties: true` is the open default for a
-// simple DSH root object; non-standard keys keep their exact shape. The wire schema stays untouched.
-const DSH_ROOT_OBJECT_KEYS = new Set(['type', 'properties', 'required', 'additionalProperties', 'description', 'title', 'default', 'examples']);
-function openDefaultRootFingerprintSchema(schema) {
+// simple DSH object; non-standard keys keep their exact shape. Recurse only through `properties`
+// of simple whitelisted objects (never combinations, arrays, $defs, additionalProperties schemas
+// or data keywords), copying only a changed node. The wire schema stays untouched.
+const DSH_SIMPLE_OBJECT_KEYS = new Set(['type', 'properties', 'required', 'additionalProperties', 'description', 'title', 'default', 'examples']);
+const SCHEMA_REFERENCE_KEYS = new Set(['$ref', '$dynamicRef', '$recursiveRef']);
+function hasSchemaReference(value, seen = new Set(), depth = 0) {
+  if (depth >= MAX_SCHEMA_DEPTH) return true;
+  if (!value || typeof value !== 'object' || seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) return value.some(item => hasSchemaReference(item, seen, depth + 1));
+  return Object.keys(value).some(key => SCHEMA_REFERENCE_KEYS.has(key) || hasSchemaReference(value[key], seen, depth + 1));
+}
+function openDefaultSimpleFingerprintSchema(schema) {
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)
-    || schema.type !== 'object' || schema.additionalProperties !== true) return schema;
-  if (!Object.keys(schema).every(key => DSH_ROOT_OBJECT_KEYS.has(key))) return schema;
-  const { additionalProperties: _open, ...rest } = schema;
-  return rest;
+    || schema.type !== 'object' || !Object.keys(schema).every(key => DSH_SIMPLE_OBJECT_KEYS.has(key))) return schema;
+  let mapped;
+  const properties = schema.properties;
+  if (properties && typeof properties === 'object' && !Array.isArray(properties)) {
+    for (const [name, child] of Object.entries(properties)) {
+      const next = openDefaultSimpleFingerprintSchema(child);
+      if (next !== child) {
+        mapped ??= { ...properties };
+        mapped[name] = next;
+      }
+    }
+  }
+  if (!mapped && schema.additionalProperties !== true) return schema;
+  const out = { ...schema };
+  if (mapped) out.properties = mapped;
+  if (out.additionalProperties === true) delete out.additionalProperties;
+  return out;
 }
 // JSON Schema `required` is an unordered string set at the top level, so hash a sorted copy and
 // include the original DSH name. The wire tools (names, schemas, property/enum/example/default
 // orders) stay untouched.
 function dynamicToolsFingerprint(tools, wireToDsh) {
   return digestJson(tools.map(tool => {
-    const required = tool.inputSchema?.required;
-    const sortedSchema = Array.isArray(required) && required.length > 1 && required.every(name => typeof name === 'string')
-      ? { ...tool.inputSchema, required: [...required].sort() }
-      : tool.inputSchema;
-    const inputSchema = openDefaultRootFingerprintSchema(sortedSchema);
+    const original = tool.inputSchema;
+    const required = original?.required;
+    const sortedRequired = Array.isArray(required) && required.length > 1 && required.every(name => typeof name === 'string')
+      ? [...required].sort()
+      : null;
+    const sortedSchema = sortedRequired && sortedRequired.some((name, index) => name !== required[index])
+      ? { ...original, required: sortedRequired }
+      : original;
+    const projected = openDefaultSimpleFingerprintSchema(sortedSchema);
+    const inputSchema = projected !== original && hasSchemaReference(original) ? original : projected;
     return { ...tool, inputSchema, dshName: wireToDsh?.get(tool.name) };
   }));
 }
@@ -3461,8 +3497,14 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         openOpts = { ...(openOpts || {}), transport: prefs.transport };
         const hasInspect = typeof open.inspectCodexHome === 'function';
         const readCodexInfo = async () => {
-          if (prefetchedCodexInfo !== undefined) return prefetchedCodexInfo;
-          return hasInspect ? await open.inspectCodexHome() : null;
+          const info = prefetchedCodexInfo !== undefined
+            ? prefetchedCodexInfo
+            : hasInspect
+              ? await raceAbort(Promise.resolve(open.inspectCodexHome()), openSignal)
+              : null;
+          // The inspection can settle just as the turn is cancelled; never proceed to spawn.
+          openSignal?.throwIfAborted?.();
+          return info;
         };
         // Without a bridge nothing can be relayed: inspect only when `disableMcpServers` needs
         // the home, otherwise open immediately without paying for an inspection.
@@ -3541,6 +3583,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       let onWarmAbort = null;
       let warmClientClosed = false;
       let recycled = false;
+      let terminalFailure;
       try {
         resetIdle();
         signal.throwIfAborted();
@@ -3788,7 +3831,9 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 // outputVerbosity, bridge flags, and Codex's config.toml (upstream + MCP servers)
                 // are baked into the CLI argv at spawn, so they belong in the pool key; otherwise
                 // editing config.toml could keep hitting a warm CLI with stale argv for 90 s.
-                const warmCodexInfo = typeof open.inspectCodexHome === 'function' ? await open.inspectCodexHome() : undefined;
+                const warmCodexInfo = typeof open.inspectCodexHome === 'function'
+                  ? await raceAbort(Promise.resolve(open.inspectCodexHome()), acquireSignal)
+                  : undefined;
                 acquireSignal.throwIfAborted();
                 const configSignature = buildConfigSignature(warmCodexInfo, toolMode, prefs.idleTimeoutMs);
                 // A relay route changes the spawned CLI argv, so warm clients with and without a
@@ -4294,13 +4339,10 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           return;
         }
       } catch (error) {
-        if (options.signal?.aborted) throw codedError('Codex turn cancelled.', 'CODEX_TURN_INTERRUPTED');
-        if (controller.signal.aborted) throw controller.signal.reason;
-        if (typeof error?.message === 'string' && error.message.includes('unsupported interactive action')) throw badAction('unsupported interactive action request');
-        if (error?.inputErrorCode === 'input_too_large') {
-          throw codedError('Codex input exceeded CLI length limit. Compact or shorten the conversation before trying again.', 'CONTEXT_WINDOW_EXCEEDED');
-        }
-        throw error;
+        // Keep the original error (including an undefined throw) until the existing
+        // finally has stopped idle monitoring, unbound the route and settled a late
+        // steer receipt. Failure mapping below runs only after that cleanup.
+        terminalFailure = { error };
       } finally {
         snapshots.length = 0;
         clearIdle();
@@ -4312,6 +4354,16 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           if (onWarmAbort) signal.removeEventListener('abort', onWarmAbort);
           if (!recycled && !warmClientClosed) await client?.close();
         }
+      }
+      if (terminalFailure !== undefined) {
+        const error = terminalFailure.error;
+        if (options.signal?.aborted) throw codedError('Codex turn cancelled.', 'CODEX_TURN_INTERRUPTED');
+        if (controller.signal.aborted) throw controller.signal.reason;
+        if (typeof error?.message === 'string' && error.message.includes('unsupported interactive action')) throw badAction('unsupported interactive action request');
+        if (error?.inputErrorCode === 'input_too_large') {
+          throw codedError('Codex input exceeded CLI length limit. Compact or shorten the conversation before trying again.', 'CONTEXT_WINDOW_EXCEEDED');
+        }
+        throw error;
       }
       releaseSession();
       yield { type: 'finish', reason: { kind: 'stop' } };

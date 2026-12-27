@@ -1640,7 +1640,7 @@ function answerTurn(text = 'Hello.', before = []) {
 }
 
 function steerHarness({ message, start = answerTurn(), steer, attachments, current = () => true, afterBind } = {}) {
-  const fx = { pending: undefined, seals: 0, usages: [] };
+  const fx = { pending: undefined, seals: 0, usages: [], leaseCloses: 0 };
   fx.sealed = new Promise(resolve => { fx.reachedSeal = resolve; });
   fx.closing = new Promise(resolve => { fx.closeStarted = resolve; });
   fx.mock = mockClient({
@@ -1661,7 +1661,7 @@ function steerHarness({ message, start = answerTurn(), steer, attachments, curre
       },
       sealSteer() { fx.seals++; fx.reachedSeal(); return fx.pending; },
       recordUsage(usage) { fx.usages.push(usage); },
-      async close() { fx.closeStarted(); await fx.pending; },
+      async close() { fx.leaseCloses++; fx.closeStarted(); await fx.pending; },
     }),
   });
   return fx;
@@ -1842,6 +1842,42 @@ test('steer: an unconfirmed receipt still fails explicitly when empty completion
   assert.equal(fx.mock.closeCalls, 0, 'the lease is closing while the steer receipt is still pending');
   receipt.resolve({ turnId: 'turn_other' });
   await assert.rejects(run, { code: 'CODEX_STEER_UNCONFIRMED' });
+  assert.equal(fx.mock.closeCalls, 1);
+  await fx.adapter.dispose();
+});
+
+test('steer: a retryable failure settles a late steer receipt first', { timeout: 1000 }, async () => {
+  const failed = { method: 'turn/completed', params: {
+    threadId: 'thr_1', turn: { id: 'turn_1', status: 'failed', error: { codexErrorInfo: 'contextWindowExceeded' }, items: [] },
+  } };
+  const steerSent = Promise.withResolvers(), receipt = Promise.withResolvers();
+  let fx;
+  fx = steerHarness({
+    start: steerStart(() => {}),
+    steer: () => { fx.mock.emit(failed); steerSent.resolve(); return receipt.promise; },
+  });
+  const run = collect(fx.adapter.stream(baseOptions({ sessionId: 'sess_race_wrong' })));
+  await steerSent.promise;
+  await fx.closing;
+  assert.equal(fx.mock.closeCalls, 0, 'close waits for the steer receipt');
+  receipt.resolve({ turnId: 'turn_other' });
+  await assert.rejects(run, { code: 'CODEX_STEER_UNCONFIRMED' });
+  assert.equal(fx.mock.requests.filter(r => r.method === 'turn/steer').length, 1);
+  assert.equal(fx.leaseCloses, 1);
+  assert.equal(fx.mock.closeCalls, 1);
+  await fx.adapter.dispose();
+
+  const ac = new AbortController(), cancelSent = Promise.withResolvers();
+  fx = steerHarness({
+    start: steerStart(() => {}),
+    steer: () => { fx.mock.emit(failed); cancelSent.resolve(); return new Promise(() => {}); },
+  });
+  const cancelled = collect(fx.adapter.stream(baseOptions({ sessionId: 'sess_race_cancel', signal: ac.signal })));
+  await cancelSent.promise;
+  await fx.closing;
+  ac.abort();
+  await assert.rejects(cancelled, { code: 'CODEX_TURN_INTERRUPTED' });
+  assert.equal(fx.leaseCloses, 1);
   assert.equal(fx.mock.closeCalls, 1);
   await fx.adapter.dispose();
 });
@@ -4391,6 +4427,25 @@ test('aborting during warm client startup rejects at once, passes the turn signa
   resolveOpen();
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(mock.closeCalls, 1); // the client that arrived after the abort is closed, not leaked
+});
+
+test('aborting while startup inspection hangs rejects at once and spawns no CLI', { timeout: 1000 }, async () => {
+  for (const warm of [false, true]) {
+    const ac = new AbortController(), gate = Promise.withResolvers(), started = Promise.withResolvers();
+    let openCalls = 0;
+    const open = async () => { openCalls++; };
+    if (warm) open.cacheKey = () => 'k1';
+    open.inspectCodexHome = () => { started.resolve(); return gate.promise; };
+    const adapter = createAdapter(FakeLlmAdapter, { open });
+    const pending = collect(adapter.stream(baseOptions({ signal: ac.signal })));
+    await started.promise;
+    ac.abort();
+    await assert.rejects(pending, { code: 'CODEX_TURN_INTERRUPTED' });
+    gate.resolve({ mcpServers: [] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(openCalls, 0);
+    await adapter.dispose();
+  }
 });
 
 test('a pooled client that dies while idle is evicted and closed', async () => {
@@ -7111,8 +7166,14 @@ test('dynamicTools dedupe and sort by name regardless of input order', async () 
   const adapter = createAdapter(FakeLlmAdapter, { open });
   const assistantOk = { role: 'assistant', content: [{ type: 'text', text: 'ok' }] };
   const next = text => ({ role: 'user', content: [{ type: 'text', text }] });
-  const readFile = (required, additionalProperties) => ({ ...toolSchema('read_file'), parameters: {
-    type: 'object', properties: { path: { type: 'string' }, mode: { type: 'string' } }, required,
+  const readFile = (required, additionalProperties, nestedAdditionalProperties = additionalProperties) => ({ ...toolSchema('read_file'), parameters: {
+    type: 'object', properties: {
+      path: { type: 'string' }, mode: { type: 'string' },
+      nested: {
+        type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' } }, required: ['a', 'b'],
+        ...(nestedAdditionalProperties === undefined ? {} : { additionalProperties: nestedAdditionalProperties }),
+      },
+    }, required,
     ...(additionalProperties === undefined ? {} : { additionalProperties }),
   } });
   const step1 = await collect(adapter.stream(baseOptions({
@@ -7126,6 +7187,7 @@ test('dynamicTools dedupe and sort by name regardless of input order', async () 
   );
   assert.deepEqual(mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools[0].inputSchema.required, ['path', 'mode']);
   assert.equal(mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools[0].inputSchema.additionalProperties, true);
+  assert.equal(mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools[0].inputSchema.properties.nested.additionalProperties, true);
 
   // Reordered tools/required entries and the omitted open default keep the same toolsDigest.
   const step2 = await collect(adapter.stream(baseOptions({
@@ -7152,6 +7214,25 @@ test('dynamicTools dedupe and sort by name regardless of input order', async () 
   assert.equal(step4.at(-1).reason.kind, 'stop');
   assert.equal(mocks.length, 3, 'edited backfilled answer must rebuild the parked thread');
   assert.match(JSON.stringify(mocks[2].requests.find(r => r.method === 'thread/inject_items')?.params.items), /EDITED/);
+  // An independent session proves a nested closed object still differs from an omitted default.
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_nested_class', tools: [readFile(['path', 'mode'], undefined, false)] })));
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_nested_class', tools: [readFile(['path', 'mode'])],
+    messages: [...baseOptions().messages, assistantOk, next('next')] })));
+  assert.equal(mocks.length, 5, 'nested:false versus omitted must rebuild the parked thread');
+  // Any reference keyword anywhere in the wire schema keeps the original fingerprint.
+  for (const ref of ['$ref', '$dynamicRef', '$recursiveRef']) {
+    const refTool = additional => ({ ...toolSchema('read_file'), parameters: {
+      type: 'object', required: ['a', 'b'],
+      properties: {
+        a: { type: 'object', properties: {}, ...(additional ? { additionalProperties: true } : {}) },
+        b: { type: 'array', items: { anyOf: [{ [ref]: '#/properties/a' }], unevaluatedProperties: false } },
+      },
+    } });
+    const before = mocks.length, sessionId = `sess_ref_${ref}`;
+    await collect(adapter.stream(baseOptions({ sessionId, tools: [refTool(true)] })));
+    await collect(adapter.stream(baseOptions({ sessionId, tools: [refTool(false)], messages: [...baseOptions().messages, assistantOk, next('next')] })));
+    assert.equal(mocks.length - before, 2, `${ref} must keep the original fingerprint`);
+  }
   await adapter.dispose();
 });
 

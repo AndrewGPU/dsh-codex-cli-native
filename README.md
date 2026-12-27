@@ -75,7 +75,7 @@ npm install dsh-codex-cli-native@0.2.49
 
 ## 使用与配置
 
-1. 安装完成后，打开 **插件** → **原生 Codex CLI** 配置页（均支持保存后立即生效，无需重启）：
+1. 安装完成后，打开 **插件** → **原生 Codex CLI** 配置页（保存后无需重启，插话偏好在每次请求准备时读取）：
    - `executable`：Codex CLI 路径（留空在 macOS 优先用 `ChatGPT.app` 内置 CLI，否则找 PATH 中的 `codex`）。
    - `codexHome`：`CODEX_HOME` 绝对路径（留空用 `~/.codex`，不可写 `~`）。
    - `speedMode`：速度模式（`standard` / `fast`，默认 `fast`）。选中模型后可点输入框旁的闪电按钮切换；会话运行时等到空闲再保存，等待期间再点可撤销。这是配置偏好，仅对之后新发起的 stream/新 turn 生效，不回溯活跃 turn；Fast 会为所有 Codex CLI 模型请求 `priority` serviceTier，后端实际是否采用取决于该服务端。
@@ -83,7 +83,7 @@ npm install dsh-codex-cli-native@0.2.49
    - `reasoningSummary`：推理摘要模式（`auto` / `concise` / `detailed` / `none`）。
    - `imageDetail`：图片细节度（`auto` / `low` / `high` / `original`）。
    - `transport`：传输协议（`auto` / `sse` / `websocket`，默认 `auto`）。`auto` 走 CLI 和既有中继；显式 `websocket` 直连、失败不回退 SSE，不经过 `billion-context` 及需 HTTP 请求体改写的自定义 Fast 中继，仍请求原生 `priority` 并保留反向 MCP。
-   - `followUpMode`：后续消息处理（`queue` / `steer`，默认 `queue`）。`steer` 在每个 DSH 步骤首个可见输出前尝试插入，之后交给宿主下一步处理，不强制中止正在执行的工具。未发送或 RPC 明确拒绝时按正常流程投递；写入后回执缺失/不匹配或传输中断时，本轮以 `CODEX_STEER_UNCONFIRMED` 停止且不自动重发。若队列中仍有待发输入，继续前先核对队列与工具结果，必要时撤回。
+   - `followUpMode`：后续消息处理默认偏好（`queue` / `steer`，默认 `queue`）。运行中 Enter/发送键按 DSH「繁忙时的发送行为」，有草稿时 Cmd/Ctrl+Enter 用相反方式，已排队消息点输入框上方队列的「插话发送」；DSH 的逐条选择优先，此设置只作默认值。`steer` 在本步首个推理、正文或工具输出前尝试，不打断正在执行的工具；之后等下一步，MCP 桥接时可能等到本轮结束。队列条目消失不等于已确认送达；回执缺失/不匹配或传输中断时，本轮以 `CODEX_STEER_UNCONFIRMED` 停止且不自动重发，请先核对，不要立即重发。
    - `idleTimeoutSec`：空闲超时秒数（`30`–`3600` 整数，默认 `600`）。
    - `toolUsageWaitMs`：关闭 `mcpBridge` 时，工具调用步骤等待 Codex 用量回执的最长毫秒数（`300`–`1500` 整数，默认 `1500`，可下调回 `300`）。回执可能晚于工具结果到达，延长等待不保证提前收到，但可提高归属到本步的机会；最坏情况下工具调用会延迟该时长（默认 1.5 秒）。启用 `mcpBridge` 后整轮在 turn 内完成，不逐拍等待。
    - `mcpBridge`：是否启用反向 Streamable HTTP MCP 桥接整轮托管（默认 `true`），同时屏蔽用户 `config.toml` 中其他第三方 MCP 服务以避免冲突与额外进程开销。DSH 与 Token Monitor 主面板读取已结算用量；ephemeral 不另写 Codex 桌面日志。开启时可能整轮才结算（含工具等待）；关闭时按 DSH 步骤结算，迟到的回执可能并入下一步，tok/s 可能偏高。

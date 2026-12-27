@@ -60,16 +60,17 @@ async function resolveCodex(subprocess, executable, signal) {
   }
 }
 
-// Cache only the latest successful probe per path, keyed by (mtimeMs, size). A changed
-// or unstattable file (e.g. a virtual test command) always re-probes.
-const versionProbeCache = new Map(); // path -> { mtimeMs, size, version }
+// Cache only the latest successful probe per path, keyed by the full file signature. A
+// changed or unstattable file (e.g. a virtual test command) always re-probes.
+const versionProbeCache = new Map(); // path -> { signature, version }
 // stderr warnings are drained and ignored; stdout must be the complete official line.
 async function readCodexVersion(subprocess, path, codexHome, signal) {
   signal.throwIfAborted();
   const fileStat = await stat(path).catch(() => null);
   signal.throwIfAborted();
-  const cached = fileStat ? versionProbeCache.get(path) : null;
-  if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
+  const signature = fileStat ? inspectFileSignature(fileStat) : null;
+  const cached = signature ? versionProbeCache.get(path) : null;
+  if (cached && cached.signature === signature) {
     versionProbeCache.delete(path);
     versionProbeCache.set(path, cached);
     return cached.version;
@@ -121,7 +122,7 @@ async function readCodexVersion(subprocess, path, codexHome, signal) {
   if (!match) throw unavailable();
   if (fileStat) {
     versionProbeCache.delete(path);
-    versionProbeCache.set(path, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, version: match[1] });
+    versionProbeCache.set(path, { signature, version: match[1] });
     while (versionProbeCache.size > VERSION_CACHE_MAX) versionProbeCache.delete(versionProbeCache.keys().next().value);
   }
   return match[1];
@@ -754,7 +755,7 @@ export function createOpen(subprocess, config, lifetime) {
           })
         : Promise.resolve(null);
       // Independent preflight work runs together; the version probe only waits for the
-      // resolved executable. readCodexVersion validates the file's (mtimeMs, size).
+      // resolved executable. readCodexVersion validates the file's signature.
       const [path, home, , inspected, codexVersion, catalogPath, desktopVersion] = await Promise.all([
         pathPromise,
         stat(codexHome).catch(() => null),

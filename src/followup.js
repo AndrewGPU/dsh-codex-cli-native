@@ -1,7 +1,8 @@
-// Watches input during one generation step: queue moves next-step to next-turn;
-// steer offers newly inserted input once bound until seal(), which leaves all
-// later (and any unsent) input in the host's native next-step lane. close(toolsPending)
-// preserves routing across the tool gap. The caller creates one watcher per step.
+// Watches input during one generation step: queue moves non-UI next-step input to
+// next-turn while owner RPC steers use the shared live path; steer offers newly
+// inserted input once bound. seal() leaves all later (and any unsent) input in
+// the host's native next-step lane. close(toolsPending) preserves routing across
+// the tool gap. The caller creates one watcher per step.
 export function watchFollowUps(ctx, { agent, signal, mode, onAdmitted } = {}) {
   if (mode !== 'queue' && mode !== 'steer') {
     throw new TypeError(`watchFollowUps: invalid mode "${String(mode)}"`);
@@ -10,9 +11,19 @@ export function watchFollowUps(ctx, { agent, signal, mode, onAdmitted } = {}) {
     throw new TypeError('watchFollowUps: ctx.on and agent.inbox are required');
   }
 
-  // Old or already-claimed ids: neither re-delivery nor our own move can loop.
+  // The owner's UI-origin prompt identity distinguishes an explicit DSH lane choice.
+  const isRpcHuman = message => {
+    const source = message?.source;
+    return source?.kind === 'user'
+      && typeof source.rpcId === 'string' && source.rpcId.length > 0
+      && source.principal === undefined;
+  };
+
+  // Pre-existing non-UI ids start known; handled RPC ids join them to prevent loops.
   const known = new Set();
-  for (const message of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) known.add(message.id);
+  for (const message of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) {
+    if (!isRpcHuman(message)) known.add(message.id);
+  }
 
   const pending = [];
   let sender;
@@ -52,6 +63,13 @@ export function watchFollowUps(ctx, { agent, signal, mode, onAdmitted } = {}) {
       while (!closed && !stopped && !sealed && !signal?.aborted && sender && pending.length > 0) {
         const message = pending.shift();
         if (!present(message)) continue; // truly withdrawn while waiting
+        // An owner RPC steer may not overtake an earlier human next-step item
+        // that is still waiting for the host's normal delivery.
+        if (isRpcHuman(message)
+          && agent.inbox.nextStep.find(item => item?.source?.kind === 'user') !== message) {
+          stopped = true;
+          return;
+        }
         active = message;
         let accepted = false;
         try { accepted = (await sender(message, present)) === true; } catch { /* unconfirmed */ }
@@ -151,6 +169,19 @@ export function watchFollowUps(ctx, { agent, signal, mode, onAdmitted } = {}) {
     }
     if (known.has(message.id)) return;
     if (!present(message)) return;
+    if (isRpcHuman(message)) {
+      // An explicit next-turn queue stays queued; do not mark it, so a later
+      // host move to next-step is handled once as a fresh steer attempt.
+      if (agent.inbox.nextTurn.includes(message)) return;
+      known.add(message.id);
+      // Respect the host's next-step lane: use the shared steer path before the
+      // first block; closed, sealed, stopped or failed input stays with the host.
+      if (!closed && !gap && !sealed && !stopped) {
+        pending.push(message);
+        pump();
+      }
+      return;
+    }
     if (mode === 'queue') {
       if (closed && !gap) return;
       // Remember a direct next-turn arrival so a later host steer to next-step
@@ -181,7 +212,7 @@ export function watchFollowUps(ctx, { agent, signal, mode, onAdmitted } = {}) {
   // visible block may be released. Pending (unsent) input is never removed from
   // the host inbox; new input was already routed to next-step at insertion.
   function seal() {
-    if (mode !== 'steer' || closed || gap || signal?.aborted) return;
+    if (closed || gap || signal?.aborted) return;
     if (!sealed) {
       sealed = true;
       sender = undefined; // no further steer RPC, including a later bind
@@ -223,6 +254,12 @@ export function watchFollowUps(ctx, { agent, signal, mode, onAdmitted } = {}) {
     while (running) await running;
     pending.length = 0;
     if (failure !== undefined) throw failure;
+  }
+
+  // Pre-watcher next-step RPC input (arrived during preparation) is offered
+  // once through the same insertion entry, in queue order.
+  for (const message of agent.inbox.nextStep) {
+    if (isRpcHuman(message)) onInserted({ agent, message });
   }
 
   off = ctx.on('agent/inbox/inserted', onInserted);

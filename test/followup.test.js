@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { watchFollowUps } from '../src/followup.js';
 
 const msg = (id, text = id, kind = 'user') => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind } });
+const rpcMsg = (id, text = id) => ({ ...msg(id, text), source: { kind: 'user', rpcId: `rpc-${id}` } });
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const gate = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 
@@ -234,4 +235,39 @@ test('close(true): each mode routes new user input until this session emits step
   s.insert('next-turn', msg('after-step'));
   assert.deepEqual(s.q['next-step'], [msg('c'), msg('d')]); assert.deepEqual(s.q['next-turn'], [msg('after-step')]);
   assert.equal(sends, 0, 'gap never calls steer'); assert.deepEqual(s.logs, []);
+});
+
+test('rpc user steers honor the host lane in both modes', { timeout: 1000 }, async () => {
+  for (const mode of ['queue', 'steer']) {
+    const pre = rpcMsg('pre');
+    const manual = rpcMsg('manual');
+    manual.content.push({ type: 'image', attachment: { attachmentId: 'img_1', mediaType: 'image/png' } });
+    const stay = rpcMsg('stay');
+    const h = host({ nextStep: [pre], nextTurn: [manual, stay] });
+    const w = watchFollowUps(h.ctx, { agent: h.agent, mode });
+    const sent = [];
+    w.bind(m => { sent.push(m.id); return true; });
+    await flush();
+    assert.deepEqual(sent, ['pre'], 'pre-watcher next-step RPC is steered');
+    assert.deepEqual(h.q['next-turn'].map(m => m.id), ['manual', 'stay'], 'explicit next-turn stays queued');
+    const queued = h.q['next-turn'][0];
+    h.agent.inbox.remove(queued.id);
+    h.insert('next-step', queued);
+    await flush();
+    assert.deepEqual(sent, ['pre', 'manual'], 'manual move to next-step is steered');
+    h.insert('next-step', rpcMsg('direct'));
+    h.insert('next-turn', rpcMsg('queued'));
+    await flush();
+    assert.deepEqual(sent, ['pre', 'manual', 'direct']);
+    assert.deepEqual(h.q['next-turn'].map(m => m.id), ['stay', 'queued'], 'ordinary next-turn RPC stays queued');
+    assert.deepEqual(h.logs.map(l => l.message.id), ['pre', 'manual', 'direct']);
+    assert.deepEqual(h.logs[1].message.content.at(-1), { type: 'image', attachment: { attachmentId: 'img_1', mediaType: 'image/png' } });
+    w.seal();
+    h.insert('next-step', rpcMsg('late'));
+    await flush();
+    assert.deepEqual(sent, ['pre', 'manual', 'direct'], 'post-seal RPC is not sent');
+    assert.deepEqual(h.q['next-step'].map(m => m.id), ['late'], 'post-seal RPC stays in next-step');
+    assert.deepEqual(h.q['next-turn'].map(m => m.id), ['stay', 'queued']);
+    await w.close();
+  }
 });

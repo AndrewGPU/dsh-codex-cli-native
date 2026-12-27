@@ -1256,6 +1256,33 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
     source: { kind, form: 'snapshot' },
   });
   const human = text => ({ role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } });
+  const omittedText = 'It sent you a message just before finishing, so its closing message is omitted.';
+  const omitted = (sender, id, extra = []) => ({
+    id, role: 'user',
+    content: [{ type: 'text', text: `${sender} finished` }, { type: 'text', text: omittedText }, ...extra],
+    source: { kind: 'subagent-settled', form: 'notice', summary: `${sender} finished`, stopReason: 'completed', senderSessionId: sender },
+  });
+  const answer = (text = 'committed answer', id = 'm_notice_answer') => ({
+    id, role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text }],
+  });
+  const relayA = { ...relay('child_a'), id: 'm_notice_relay' };
+  const answerA = answer();
+  const omittedA = omitted('child_a', 'm_notice_omitted');
+  const omittedB = omitted('child_b', 'm_notice_omitted_b');
+  const omittedBad = omitted('child_a', 'm_notice_bad', [{ type: 'text', text: 'diagnostic' }]);
+  const earlierHuman = { ...human('earlier human request'), id: 'earlier_human' };
+  const settlementCase = (label, expected, { messages, descendants, omittedMessage = omittedA, childStatus = 'idle', ...extra } = {}) => [
+    label,
+    messages ?? [relayA, answerA, omittedMessage],
+    descendants ?? [inactive('child_a')],
+    childStatus, undefined, expected,
+    {
+      priorSteps: [{ admitted: [relayA] }],
+      finalAdmitted: [omittedMessage],
+      turnTexts: ['committed answer'],
+      ...extra,
+    },
+  ];
   const noticesAB = () => [notice('child_a'), notice('child_b')];
   const endedABC = () => [inactive('child_a'), inactive('child_b'), inactive('child_c')];
   const queued = (...messages) => messages.map((message, index) => ({ ...message, id: `pending_${index}` }));
@@ -1281,7 +1308,51 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
       ['mixed human and notice', [notice('child_a'), human('hello')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
       ['mixed human with relay and notice from the same sender', [notice('child_a'), relay('child_a'), human('hello')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
       ['query failure', [notice('child_a')], [], 'running', new Error('listing failed'), 'EMPTY_RESPONSE'],
+      settlementCase('relay answer then standard omitted settlement', 'stop', {
+        messages: [relayA, answerA, omittedA, snapshot()],
+        finalAdmitted: [omittedA, snapshot()],
+      }),
+      settlementCase('adjacent next-turn first step with new signal', 'stop', {
+        turn: 6, step: 1, finalSignal: new AbortController().signal,
+      }),
+      settlementCase('commentary-only relay step does not back next omitted settlement', 'EMPTY_RESPONSE', {
+        messages: [relayA, answer('progress'), omittedA], childStatus: 'running',
+        descendants: [inactive('child_a'), inactive('child_b')],
+        turnTexts: [], turnCommentary: ['progress'],
+        priorDescendants: [[running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], [inactive('child_a')]],
+      }),
+      settlementCase('omitted settlement without previous relay step', 'EMPTY_RESPONSE', { priorSteps: [], turnTexts: [] }),
+      settlementCase('omitted settlement after whitespace answer', 'EMPTY_RESPONSE', { messages: [relayA, answer('   '), omittedA] }),
+      settlementCase('omitted settlement from another direct child', 'EMPTY_RESPONSE', {
+        omittedMessage: omittedB, descendants: [inactive('child_a'), inactive('child_b')],
+      }),
+      settlementCase('nonstandard omitted settlement with diagnostic', 'EMPTY_RESPONSE', { omittedMessage: omittedBad }),
+      settlementCase('same-turn human blocks omitted settlement', 'EMPTY_RESPONSE', {
+        messages: [earlierHuman, relayA, answerA, omittedA], priorHuman: true,
+      }),
+      settlementCase('cross-turn omitted settlement (only turn changed)', 'EMPTY_RESPONSE', { turn: 6, step: 1 }),
+      settlementCase('cross-signal omitted settlement (only signal changed)', 'EMPTY_RESPONSE', {
+        step: 1, finalSignal: new AbortController().signal,
+      }),
+      settlementCase('skipped-turn omitted settlement', 'EMPTY_RESPONSE', {
+        turn: 7, step: 1, finalSignal: new AbortController().signal,
+      }),
+      settlementCase('aborted previous turn blocks next-turn omitted settlement', 'EMPTY_RESPONSE', {
+        turn: 6, step: 1, finalSignal: new AbortController().signal, abortPriorSignal: true,
+      }),
+      settlementCase('previous turn with an extra new result', 'EMPTY_RESPONSE', {
+        priorSteps: [{ admitted: [relayA, relay('child_b')] }],
+        descendants: [inactive('child_a'), inactive('child_b')],
+        turn: 6, step: 1, finalSignal: new AbortController().signal,
+      }),
+      settlementCase('previous-turn human blocks next-turn omitted settlement', 'EMPTY_RESPONSE', {
+        messages: [earlierHuman, relayA, answerA, omittedA], priorHuman: true,
+        turn: 6, step: 1, finalSignal: new AbortController().signal,
+      }),
     ]) {
+      let turnIndex = 0;
+      const turnTexts = continuation.turnTexts ?? [];
+      const turnCommentary = continuation.turnCommentary ?? [];
       const sub = mockSubprocess((msg, stdout) => {
         if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'apiKey' } } }) + '\n');
         if (msg.method === 'model/list') stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ model: 'gpt-5-codex', inputModalities: ['text'] }], nextCursor: null } }) + '\n');
@@ -1289,42 +1360,62 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
         if (msg.method === 'thread/inject_items' || msg.method === 'thread/delete') stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
         if (msg.method === 'turn/start') {
           stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn_notice', status: 'inProgress', items: [] } } }) + '\n');
-          queueMicrotask(() => stdout.write(JSON.stringify({ method: 'turn/completed', params: { threadId: 'thr_notice', turn: { id: 'turn_notice', status: 'completed', items: [] } } }) + '\n'));
+          const index = turnIndex++;
+          const text = turnTexts[index];
+          const commentary = turnCommentary[index];
+          queueMicrotask(() => {
+            if (text) stdout.write(JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId: 'thr_notice', turnId: 'turn_notice', itemId: `m_notice_${index + 1}`, delta: text } }) + '\n');
+            if (commentary) stdout.write(JSON.stringify({ method: 'item/completed', params: { item: { type: 'agentMessage', id: `m_commentary_${index + 1}`, phase: 'commentary', text: commentary } } }) + '\n');
+            stdout.write(JSON.stringify({ method: 'turn/completed', params: { threadId: 'thr_notice', turn: { id: 'turn_notice', status: 'completed', items: [] } } }) + '\n');
+          });
         }
       });
       const inbox = { nextStep: continuation.nextStep ?? [], nextTurn: continuation.nextTurn ?? [] };
       const before = structuredClone(inbox);
       const agent = { id: 'agent_notice', session: { id: 'sess_parent' }, inbox };
       const calls = [];
+      let listCall = 0;
+      const stepDescendants = continuation.priorDescendants ?? [];
       const env = mockCtx(sub, {
         agents: { get: sid => (sid === 'sess_parent' ? agent : (descendants.some(entry => entry.id === sid) ? { status: childStatus, inbox: { hasPending: childStatus === 'idle' } } : undefined)) },
-        subagents: { async listDescendants(rootId, signal) { calls.push([rootId, signal]); if (listError) throw listError; return descendants; } },
+        subagents: { async listDescendants(rootId, signal) { calls.push([rootId, signal]); if (listError) throw listError; return stepDescendants[listCall++] ?? descendants; } },
       });
       apply(env.ctx, { executable: '/bin/codex', codexHome: home, transport: 'auto' });
       const ac = new AbortController();
       let nextCalls = 0;
-      const preStep = admitted => env.listeners.get('agent/pre-step')(
-        { agent, modelSelection: { provider: 'codex-cli-native' }, signal: ac.signal, turn: 5 },
+      const preStep = (admitted, turn = 5, stepSignal = ac.signal, step) => env.listeners.get('agent/pre-step')(
+        { agent, modelSelection: { provider: 'codex-cli-native' }, signal: stepSignal, turn, step },
         async () => { nextCalls++; return { kind: 'enter', messages: admitted }; },
       );
       if (continuation.priorHuman) await preStep([{ ...human('earlier human request'), id: 'earlier_human' }]);
-      const result = await preStep(messages);
-      assert.deepEqual(result, { kind: 'enter', messages }, label);
-      assert.equal(nextCalls, continuation.priorHuman ? 2 : 1, label);
       const chunks = [];
-      const stream = async () => {
+      const stream = async (requestMessages = messages, streamSignal = ac.signal) => {
         for await (const chunk of env.adapters[0].adapter.stream({
-          provider: 'codex-cli-native', model: 'gpt-5-codex', sessionId: 'sess_parent', signal: ac.signal, messages,
+          provider: 'codex-cli-native', model: 'gpt-5-codex', sessionId: 'sess_parent', signal: streamSignal, messages: requestMessages,
         })) chunks.push(chunk);
       };
+      for (const prior of continuation.priorSteps ?? []) {
+        const priorResult = await preStep(prior.admitted);
+        assert.deepEqual(priorResult, { kind: 'enter', messages: prior.admitted }, label);
+        await stream(prior.admitted);
+        assert.equal(chunks.at(-1)?.type, 'finish', label);
+        assert.equal(chunks.at(-1)?.reason.kind, 'stop', label);
+        chunks.length = 0;
+      }
+      if (continuation.abortPriorSignal) ac.abort();
+      const finalAdmitted = continuation.finalAdmitted ?? messages;
+      const finalSignal = continuation.finalSignal ?? ac.signal;
+      const result = await preStep(finalAdmitted, continuation.turn ?? 5, finalSignal, continuation.step);
+      assert.deepEqual(result, { kind: 'enter', messages: finalAdmitted }, label);
+      assert.equal(nextCalls, (continuation.priorHuman ? 1 : 0) + (continuation.priorSteps?.length ?? 0) + 1, label);
       if (expected === 'stop') {
-        await stream();
+        await stream(messages, finalSignal);
         assert.equal(chunks.at(-1)?.type, 'finish', label);
         assert.equal(chunks.at(-1)?.reason.kind, 'stop', label);
         assert.equal(calls.length, 1, label);
         assert.equal(calls[0][0], 'sess_parent', label);
       } else {
-        await assert.rejects(stream, err => err?.code === 'EMPTY_RESPONSE', label);
+        await assert.rejects(() => stream(messages, finalSignal), err => err?.code === 'EMPTY_RESPONSE', label);
       }
       assert.deepEqual(agent.inbox, before, label);
       await env.adapters[0].adapter.dispose?.();
@@ -1335,10 +1426,85 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
   }
 });
 
+test('a same-step retry keeps live steering closed until a real pre-step', { timeout: 10000 }, async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-codex-retry-seal-'));
+  try {
+    const steers = [], admitted = [];
+    let currentTurnId, turns = 0;
+    const releaseFirst = Promise.withResolvers();
+    const sub = mockSubprocess((msg, stdout) => {
+      const reply = result => stdout.write(`${JSON.stringify({ id: msg.id, result })}\n`);
+      const event = (method, params) => stdout.write(`${JSON.stringify({ method, params })}\n`);
+      if (msg.method === 'account/read') reply({ account: { type: 'apiKey' } });
+      else if (msg.method === 'model/list') reply({ data: [{ model: 'gpt-5-codex', inputModalities: ['text', 'image'] }], nextCursor: null });
+      else if (msg.method === 'thread/start') reply({ thread: { id: 'thr_retry', ephemeral: true }, model: msg.params.model, modelProvider: 'openai', approvalPolicy: 'never', sandbox: { type: 'readOnly', networkAccess: false } });
+      else if (msg.method === 'thread/delete' || msg.method === 'thread/inject_items') reply({});
+      else if (msg.method === 'turn/steer') { steers.push(msg.params); reply({ turnId: currentTurnId }); }
+      else if (msg.method === 'turn/start') {
+        const turnId = `turn_retry_${++turns}`;
+        currentTurnId = turnId;
+        reply({ turn: { id: turnId, status: 'inProgress', items: [] } });
+        queueMicrotask(() => {
+          event('item/agentMessage/delta', { threadId: 'thr_retry', turnId, itemId: 'm_retry', delta: 'ok' });
+          const done = () => event('turn/completed', { threadId: 'thr_retry', turn: { id: turnId, status: 'completed', items: [] } });
+          if (turns === 1) releaseFirst.promise.then(done); else done();
+        });
+      }
+    });
+    const q = { 'next-turn': [], 'next-step': [] };
+    const agent = {
+      id: 'agent_retry',
+      session: { id: 'sess_retry', append: (type, message) => admitted.push(message.id) },
+      inbox: {
+        get nextTurn() { return q['next-turn']; }, get nextStep() { return q['next-step']; },
+        append(target, message) { const copy = structuredClone(message); q[target].push(copy); env.listeners.get('agent/inbox/inserted')?.({ agent, message: copy }); },
+        remove(id) { for (const queue of [q['next-step'], q['next-turn']]) { const at = queue.findIndex(m => m.id === id); if (at >= 0) { queue.splice(at, 1); return true; } } return false; },
+      },
+    };
+    const env = mockCtx(sub, { agents: { get: sid => (sid === 'sess_retry' ? agent : undefined) } });
+    apply(env.ctx, { executable: '/bin/codex', codexHome: home, transport: 'auto' });
+    const ac = new AbortController();
+    const user = { id: 'm_user', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] };
+    const preStep = messages => env.listeners.get('agent/pre-step')(
+      { agent, modelSelection: { provider: 'codex-cli-native' }, turn: 1, signal: ac.signal },
+      async () => ({ kind: 'enter', messages }),
+    );
+    const options = { provider: 'codex-cli-native', model: 'gpt-5-codex', sessionId: 'sess_retry', signal: ac.signal, messages: [user] };
+    const rpc = id => ({ id, role: 'user', source: { kind: 'user', rpcId: `rpc-${id}` }, content: [{ type: 'text', text: id }] });
+    const run = async () => { for await (const chunk of env.adapters[0].adapter.stream(options)) void chunk; };
+
+    await preStep([user]);
+    const first = env.adapters[0].adapter.stream(options)[Symbol.asyncIterator]();
+    for (let next = await first.next(); !next.done && next.value?.type !== 'block-start'; next = await first.next());
+    agent.inbox.append('next-step', rpc('ui_steer'));
+    releaseFirst.resolve();
+    while (!(await first.next()).done) { /* drain */ }
+    assert.equal(steers.length, 0);
+    assert.deepEqual(q['next-step'].map(message => message.id), ['ui_steer']);
+
+    await run(); // same-step retry (no new pre-step) must not reopen live steering
+    assert.equal(steers.length, 0);
+    assert.deepEqual(q['next-step'].map(message => message.id), ['ui_steer']);
+
+    agent.inbox.remove('ui_steer');
+    await preStep([]); // same turn/signal, empty batch, real pre-step opens a fresh step
+    agent.inbox.append('next-step', rpc('next_steer'));
+    await run();
+    assert.equal(steers.length, 1);
+    assert.match(JSON.stringify(steers[0].input), /next_steer/);
+    assert.deepEqual(q['next-step'], []);
+    assert.deepEqual(admitted, ['next_steer']); // confirmed and recorded exactly once
+    await env.adapters[0].adapter.dispose?.();
+    env.dispose();
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test('agent/pre-step admitted batch ids protect every current user message on a fresh replay', async () => {
   const home = await mkdtemp(join(tmpdir(), 'dsh-codex-batch-'));
   try {
-    const turns = [], injected = [], reads = [];
+    const turns = [], injected = [], reads = [], readTargets = [];
     const sub = mockSubprocess((msg, stdout) => {
       const reply = result => stdout.write(`${JSON.stringify({ id: msg.id, result })}\n`);
       const event = (method, params) => stdout.write(`${JSON.stringify({ method, params })}\n`);
@@ -1371,8 +1537,9 @@ test('agent/pre-step admitted batch ids protect every current user message on a 
       },
       attachments: {
         imageHostPath: ref => (ref.attachmentId.startsWith('local') ? `/host/${ref.attachmentId}.png` : undefined),
-        async readImageRequest(ref) {
+        async readImageRequest(ref, target) {
           reads.push(ref.attachmentId);
+          readTargets.push(target);
           if (ref.attachmentId.startsWith('local')) throw new Error('read unavailable');
           if (ref.attachmentId.startsWith('missing')) throw new Error('attachment gone');
           return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
@@ -1676,6 +1843,34 @@ test('agent/pre-step admitted batch ids protect every current user message on a 
       [aSub, toolCall, toolImage, leadHuman, followReminder]);
     assert.deepEqual(split.reads, ['pic_human']);
     assert.equal((JSON.stringify(split.injected).match(/"type":"input_image"/g) ?? []).length, 0);
+    // PTC deferred images are admitted context like relays: keep the current round's images once.
+    const ptc = (id, image) => ({ id, role: 'user', source: { kind: 'ptc-mode' }, content: [imageBlock(image)] });
+    const ptcTwo = [ptc('m_ptc_a', 'pic_ptc_a'), ptc('m_ptc_b', 'pic_ptc_b')];
+    const ptcFollow = user('m_ptc_follow', 'PTC 后真人追问');
+    const ptcSignal = new AbortController();
+    await preStep(40, ptcSignal.signal, [aSub]);
+    await preStep(40, ptcSignal.signal, [...ptcTwo, ptcFollow]);
+    readTargets.length = 0;
+    const ptcRun = await stream('sess_batch_ptc', ptcSignal.signal,
+      [aSub, toolCall, toolImage, chainToolCall, chainToolImage, ...ptcTwo, ptcFollow]);
+    assert.deepEqual([...ptcRun.reads].sort(), ['pic_chain_tool', 'pic_ptc_a', 'pic_ptc_b', 'pic_sub', 'pic_tool']);
+    assert.equal(ptcRun.text, '[Image #1: pic_ptc_a.png]\n\n[Image #2: pic_ptc_b.png]\n\nPTC 后真人追问');
+    assert.equal((JSON.stringify(ptcRun.injected).match(/"type":"input_image"/g) ?? []).length, 3);
+    assert.equal(JSON.stringify(ptcRun.injected).includes('pic_ptc_a'), false);
+    assert.ok(readTargets.every(target => target.maxImageBytes === 2_000_000));
+    // Completed answers and unadmitted PTC sources stay history without reviving old images.
+    for (const [name, batches, body, marker] of [
+      ['done', [ptcTwo, [ptcFollow]], [aSub, toolCall, toolImage, ...ptcTwo, { role: 'assistant', content: [{ type: 'text', text: 'done' }] }, ptcFollow], '[Image #1: pic_ptc_a.png]'],
+      ['unknown', [[ptcFollow]], [aSub, toolCall, toolImage, ptc('m_ptc_unknown', 'pic_ptc_unknown'), ptcFollow], '[Image #1: pic_ptc_unknown.png]'],
+    ]) {
+      const signal = new AbortController();
+      await preStep(41, signal.signal, [aSub]);
+      for (const batch of batches) await preStep(41, signal.signal, batch);
+      const run = await stream(`sess_batch_ptc_${name}`, signal.signal, body);
+      assert.deepEqual(run.reads, [], name);
+      assert.equal((JSON.stringify(run.injected).match(/"type":"input_image"/g) ?? []).length, 0, name);
+      assert.ok(JSON.stringify(run.injected).includes(marker), name);
+    }
     await env.adapters[0].adapter.dispose?.();
     env.dispose();
   } finally {

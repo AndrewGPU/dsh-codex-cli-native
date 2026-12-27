@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -807,11 +807,13 @@ test('parseCodexTomlSummary reads top-level service_tier only', () => {
   assert.equal(parseCodexTomlSummary('[profiles.dev]\nservice_tier = "priority"\n').serviceTier, null);
 });
 
-test('readCodexVersion caches a real executable by mtimeMs/size and re-probes after changes', async () => {
+test('readCodexVersion caches a real executable by file signature and re-probes after changes', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-codex-version-cache-'));
   try {
     const executable = join(root, 'codex-cli');
+    const fixed = new Date('2024-01-01T00:00:00Z');
     await writeFile(executable, '#!/bin/sh\necho codex-cli 1.2.3\n', { mode: 0o755 });
+    await utimes(executable, fixed, fixed);
     let probes = 0;
     const sub = mockSubprocess(
       { config: { model_provider: 'openai', web_search: 'disabled' } },
@@ -828,10 +830,25 @@ test('readCodexVersion caches a real executable by mtimeMs/size and re-probes af
     assert.equal(await launchVersion(), '1.1.0');
     assert.equal(sub.versionSpecs.length, 1);
 
-    // New contents change the size (and mtime), invalidating the cached probe.
+    // New contents change the size, invalidating the cached probe.
     await writeFile(executable, '#!/bin/sh\necho codex-cli 2.0.0\necho changed\n', { mode: 0o755 });
+    await utimes(executable, fixed, fixed);
     assert.equal(await launchVersion(), '1.2.0');
     assert.equal(sub.versionSpecs.length, 2);
+
+    // A same-size atomic replacement with the same mtime changes only inode/ctime;
+    // the full file signature must still invalidate the cached probe.
+    const beforeAtomic = await stat(executable);
+    const replacement = join(root, 'codex-cli.new');
+    await writeFile(replacement, '#!/bin/sh\necho codex-cli 3.0.0\necho changed\n', { mode: 0o755 });
+    await utimes(replacement, fixed, fixed);
+    await rename(replacement, executable);
+    const afterAtomic = await stat(executable);
+    assert.equal(afterAtomic.size, beforeAtomic.size);
+    assert.equal(afterAtomic.mtimeMs, beforeAtomic.mtimeMs);
+    assert.ok(afterAtomic.ino !== beforeAtomic.ino || afterAtomic.ctimeMs !== beforeAtomic.ctimeMs);
+    assert.equal(await launchVersion(), '1.3.0');
+    assert.equal(sub.versionSpecs.length, 3);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
