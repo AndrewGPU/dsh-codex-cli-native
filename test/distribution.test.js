@@ -14,8 +14,11 @@ test('public npm metadata keeps host peers external and disables automatic host 
   assert.equal(pkg.engines.dsh, pkg.peerDependencies['@deepseek-ai/dsh-llm']);
   assert.ok(pkg.engines.dsh.split(' || ').includes('0.4.0-alpha.1'));
   assert.ok(pkg.engines.dsh.split(' || ').includes('0.4.0-alpha.2'));
+  assert.ok(pkg.engines.dsh.split(' || ').includes('0.4.0-alpha.3'));
+  assert.ok(pkg.engines.dsh.split(' || ').includes('0.4.0-rc.1'));
   assert.ok(pkg.peerDependencies['@deepseek-ai/schemastery'].split(' || ').includes('3.20.2-alpha.3'));
   assert.ok(pkg.peerDependencies['@deepseek-ai/schemastery'].split(' || ').includes('3.20.2-alpha.4'));
+  assert.ok(pkg.peerDependencies['@deepseek-ai/schemastery'].split(' || ').includes('3.21.0'));
   assert.deepEqual(pkg.peerDependenciesMeta, {
     '@deepseek-ai/dsh-llm': { optional: true },
     '@deepseek-ai/schemastery': { optional: true },

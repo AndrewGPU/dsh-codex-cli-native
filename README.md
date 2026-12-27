@@ -19,10 +19,10 @@
 ## 支持的能力
 
 - **对话与多模态**：文本流式输出、取消、图片与附件输入。
-- **DSH 工具调用与反向 MCP 桥接**：默认启用本地回环 Streamable HTTP MCP 桥（`host_tools`，仿 `dsh-agy-link`），将整个工具循环留在 Codex 单次 turn 内完成并通过 `notifications/tools/list_changed` 动态同步 `dsh-ops` 激活的工具，不再因步间宿主注入消息或工具集变更销毁线程；关闭 `mcpBridge` 时仍保留 `dynamicTools` 兼容路径，并在 `canResume` 中通过 `turn/steer` 容忍工具结果后的宿主注入消息。`ops_discover_tools` 仍受宿主 step/toolSet 门控：被发现不等于当前 MCP 轮次立即可用，也不承诺对所有未来插件生效。DSH `0.4.0-alpha.1` / `0.4.0-alpha.2` 的 MCP 只发布已请求授权、本步已声明且仍为原定义的工具；本步新加或替换的待下一步。PTC 不展开底层工具。旧版仍走原有 `schemas` / `toolSet` 路径。
+- **DSH 工具调用与反向 MCP 桥接**：默认启用本地回环 Streamable HTTP MCP 桥（`host_tools`，仿 `dsh-agy-link`），将整个工具循环留在 Codex 单次 turn 内完成并通过 `notifications/tools/list_changed` 动态同步 `dsh-ops` 激活的工具，不再因步间宿主注入消息或工具集变更销毁线程；关闭 `mcpBridge` 时仍保留 `dynamicTools` 兼容路径，并在 `canResume` 中通过 `turn/steer` 容忍工具结果后的宿主注入消息。`ops_discover_tools` 仍受宿主 step/toolSet 门控：被发现不等于当前 MCP 轮次立即可用，也不承诺对所有未来插件生效。DSH `0.4.0-alpha.1` / `0.4.0-alpha.2` / `0.4.0-alpha.3` / `0.4.0-rc.1` 的 MCP 只发布已请求授权、本步已声明且仍为原定义的工具；本步新加或替换的待下一步。PTC 不展开底层工具。旧版仍走原有 `schemas` / `toolSet` 路径。
 - **`billion-context` 统计与无损压缩中继**：默认自动发现本机运行中的 `billion-context`（`~/.local/state/billion-context/proxy-origin`），通过本地回环中继将 Codex CLI 的 Responses API 流量经 `bili-proxy` 转发，并附带中继会话、压缩、模型和窗口参数（同时关闭 provider WebSocket 以保证完整历史压缩兼容；`transport=websocket` 时不经过本中继）；代理未运行时自动降级直连。中继来源标记同步为 `Codex Desktop`（`x-bili-plugin`），`billion-context` 0.1.219 部分依赖原宿主名的压缩后状态恢复、辅助请求识别和输出预算处理可能不同。
 - **模型与控制项**：自动发现 CLI 模型目录与 `config.toml` 默认模型，支持推理档位（effort）与推理摘要、加速模式（`fast` / `priority`，含输入框闪电快捷按钮）、输出详略度、图片细节度、空闲超时，以及 `/codex-cli-status` 状态/额度检查与模型刷新。
-- **跨轮线程复用**：同一 DSH 会话在同一 CLI 子进程内复用同一个 `thread/start` 的 ephemeral 线程（`ephemeral: true`），后续轮只发送新增消息而不重放整段历史；模型/速度档/详略度/推理摘要/系统提示/工具集（`dynamicTools` 模式）/历史前缀发生变化，或发前已确认线程不可用时，回退到新线程并按已有预算重放：直连重建且整段可容纳时保留完整工具文本，超预算历史仍可能摘要或截短，历史图片按引用回看；当前轮不为节省 token 主动裁掉，实际传输上限仍生效。尝试投递后回执不明则只报错、不自动重发。推理档位（effort）随 `turn/start` 逐轮覆盖，不因此重建线程。线程闲置超时或被淘汰（最多 8 个）后不再复用，需新开；插件不发送 `thread/delete`。观察到 Codex 原生 `contextCompaction` 或 `thread/compacted` 后不再复用该线程。启动参数把 `model_auto_compact_token_limit` 抬到 9007199254740991，避免原生自动压缩。上游 provider、地址、MCP 服务或工具超时变化后也不再复用该线程。`purpose === 'compaction'` 的摘要请求不附带工具。带 `options.purpose` 的辅助调用（如 DSH 0.3 的 session-title / compaction）不读取或改写主会话 parked 线程，仍可复用 warm pool，并且不会把辅助请求绑定到主会话的 billion-context 会话头。
+- **跨轮线程复用**：同一 DSH 会话在同一 CLI 子进程内复用同一个 `thread/start` 的 ephemeral 线程（`ephemeral: true`），后续轮只发送新增消息而不重放整段历史；模型/速度档/详略度/系统提示/工具集（`dynamicTools` 模式）/历史前缀发生变化，或发前已确认线程不可用时，回退到新线程并按已有预算重放：直连重建且整段可容纳时保留完整工具文本，超预算历史仍可能摘要或截短，历史图片按引用回看；当前轮不为节省 token 主动裁掉，实际传输上限仍生效。尝试投递后回执不明则只报错、不自动重发。推理档位（effort）随 `turn/start` 逐轮覆盖，不因此重建线程；推理摘要在已结束上一轮、下轮明确指定非 auto 时允许增量复用，显式改回 auto 及工具续步中更改仍按旧规则重建。线程闲置超时或被淘汰（最多 8 个）后不再复用，需新开；插件不发送 `thread/delete`。观察到 Codex 原生 `contextCompaction` 或 `thread/compacted` 后不再复用该线程。启动参数把 `model_auto_compact_token_limit` 抬到 9007199254740991，避免原生自动压缩。上游 provider、地址、MCP 服务或工具超时变化后也不再复用该线程。`purpose === 'compaction'` 的摘要请求不附带工具。带 `options.purpose` 的辅助调用（如 DSH 0.3 的 session-title / compaction）不读取或改写主会话 parked 线程，仍可复用 warm pool，并且不会把辅助请求绑定到主会话的 billion-context 会话头。
 
 ## 安装前置
 
@@ -34,12 +34,14 @@
 
 | DSH 版本 | 声明与验证边界 |
 | --- | --- |
-| `0.4.0-alpha.2`（优先） | 精确声明；配套 `@deepseek-ai/schemastery` `3.20.2-alpha.4`。本次验证真实安装版 LLM/Cordis/工具服务、合成搜索数据与官方 CLI `0.180.0-alpha.5.1` 空账户握手；新版直接利用卸载清理与按实际预览的截图坐标提示。仅 macOS 验证，不扩大 Linux/Windows 边界，不承诺登录聊天或未来版本。 |
-| `0.4.0-alpha.1` | 精确声明；配套 `@deepseek-ai/schemastery` `3.20.2-alpha.3`。不扩成 `0.4.x`；工具授权过滤适用于 `.1` / `.2`。 |
+| `0.4.0-rc.1` | 精确声明；配套 `@deepseek-ai/schemastery` `3.21.0`。真实 Cordis + LlmRuntime 本地离线注册与卸载冒烟已通过（非桌面或实账聊天）。 |
+| `0.4.0-alpha.3` | 精确声明；配套 `@deepseek-ai/schemastery` `3.20.2-alpha.4`。真实 Cordis + LlmRuntime 本地离线注册与卸载冒烟已通过（非桌面或实账聊天）。 |
+| `0.4.0-alpha.2` | 精确声明；配套 `@deepseek-ai/schemastery` `3.20.2-alpha.4`。历史验证真实安装版 LLM/Cordis/工具服务、合成搜索数据与官方 CLI `0.180.0-alpha.5.1` 空账户握手；新版直接利用卸载清理与按实际预览的截图坐标提示。仅 macOS 验证，不扩大 Linux/Windows 边界，不承诺登录聊天或未来版本。 |
+| `0.4.0-alpha.1` | 精确声明；配套 `@deepseek-ai/schemastery` `3.20.2-alpha.3`。不扩成 `0.4.x`；工具授权过滤适用于 `.1` / `.2` / `.3` / `rc.1`。 |
 | `0.3.x` | 声明范围 `>=0.3.0-rc.1 <0.4.0-0`。历史基线 `0.3.0-rc.2`（macOS arm64，真宿主 peers，接口与全套回归；schemastery `3.20.0`）。 |
 | `0.2.x` | 声明范围 `>=0.2.2-rc.5 <0.3.0-0` 或 `>=0.2.3-alpha.4 <0.2.3`。历史基线 `0.2.3-alpha.4`（macOS arm64；旧代际走缺失能力回退）。 |
 
-`@deepseek-ai/schemastery` 范围为 `~3.19.0 || ~3.20.0-alpha.3 || 3.20.2-alpha.3 || 3.20.2-alpha.4`。**声明范围不等于每个版本均已实测**；仅验证旧版依赖不代表整版验收。升级时先比对宿主源码差异，再校验实际安装包并做兼容回归；旧版只有确有实际冲突，才与清单一起收窄。
+`@deepseek-ai/schemastery` 范围为 `~3.19.0 || ~3.20.0-alpha.3 || 3.20.2-alpha.3 || 3.20.2-alpha.4 || 3.21.0`。**声明范围不等于每个版本均已实测**；仅验证旧版依赖不代表整版验收。升级时先比对宿主源码差异，再校验实际安装包并做兼容回归；旧版只有确有实际冲突，才与清单一起收窄。
 
 - **依赖边界**：插件没有 npm runtime `dependencies`，官方 host peers 由 DSH 提供；安装器将这两项 peer 标为 optional，避免 npm 在空目录自动复制宿主，但不表示运行时可缺少 DSH / peer API。`billion-context` 是可选增强，不是安装前置，未运行时自动直连。
 
@@ -81,7 +83,7 @@ npm install dsh-codex-cli-native@0.2.43
    - `reasoningSummary`：推理摘要模式（`auto` / `concise` / `detailed` / `none`）。
    - `imageDetail`：图片细节度（`auto` / `low` / `high` / `original`）。
    - `transport`：传输协议（`auto` / `sse` / `websocket`，默认 `auto`）。`auto` 走 CLI 和既有中继；显式 `websocket` 直连、失败不回退 SSE，不经过 `billion-context` 及需 HTTP 请求体改写的自定义 Fast 中继，仍请求原生 `priority` 并保留反向 MCP。
-   - `followUpMode`：后续消息处理（`queue` / `steer`，默认 `queue`）。`steer` 在每个 DSH 步骤首个可见输出前尝试插入，之后交给宿主下一步处理，不强制中止正在执行的工具。未发送或 RPC 明确拒绝时按正常流程投递；已发出但回执缺失/不匹配、写入后传输中断且仍为当前待处理项时，本轮以 `CODEX_STEER_UNCONFIRMED` 停止且不自动重发。若仍有回执不明或用户停止后留下的待发输入，继续或再次发送会同时处理它们；先查队列与工具结果，必要时撤回。
+   - `followUpMode`：后续消息处理（`queue` / `steer`，默认 `queue`）。`steer` 在每个 DSH 步骤首个可见输出前尝试插入，之后交给宿主下一步处理，不强制中止正在执行的工具。未发送或 RPC 明确拒绝时按正常流程投递；写入后回执缺失/不匹配或传输中断时，本轮以 `CODEX_STEER_UNCONFIRMED` 停止且不自动重发。若队列中仍有待发输入，继续前先核对队列与工具结果，必要时撤回。
    - `idleTimeoutSec`：空闲超时秒数（`30`–`3600` 整数，默认 `600`）。
    - `toolUsageWaitMs`：关闭 `mcpBridge` 时，工具调用步骤等待 Codex 用量回执的最长毫秒数（`300`–`1500` 整数，默认 `1500`，可下调回 `300`）。回执可能晚于工具结果到达，延长等待不保证提前收到，但可提高归属到本步的机会；最坏情况下工具调用会延迟该时长（默认 1.5 秒）。启用 `mcpBridge` 后整轮在 turn 内完成，不逐拍等待。
    - `mcpBridge`：是否启用反向 Streamable HTTP MCP 桥接整轮托管（默认 `true`），同时屏蔽用户 `config.toml` 中其他第三方 MCP 服务以避免冲突与额外进程开销。DSH 与 Token Monitor 主面板读取已结算用量；ephemeral 不另写 Codex 桌面日志。开启时可能整轮才结算（含工具等待）；关闭时按 DSH 步骤结算，迟到的回执可能并入下一步，tok/s 可能偏高。
@@ -129,11 +131,14 @@ DSH 界面里的失败提示会带上稳定的 `code`，便于区分「Codex 越
 | `CODEX_STREAM_LIMIT` | 单轮事件缓冲或回答文本超出插件上限 | 否 |
 | `CODEX_THREAD_CLOSED` | Codex 线程在本轮完成前被关闭 | 否 |
 | `CODEX_THREAD_ROLLBACK` | Codex 线程回滚失败，需新开一轮 | 否 |
+| `CODEX_THREAD_COMPACTED` | 复用准备或工具回复期间上游压缩线程，停止后续投递且不自动重发；可能已有部分工具回复发出 | 否，先核对待处理输入与工具结果 |
 | `CODEX_UNAVAILABLE` | Codex 服务暂时不可用（过载、容量或 flex 档不可用） | 是，稍后重试 |
 | `CODEX_HOOK_DENIED` | Codex inference hook 拒绝了本轮 | 否 |
 | `CODEX_POLICY_VIOLATION` | Codex 策略（网络安全/生物/对齐）拒绝了本轮 | 否 |
 | `CODEX_TURN_NOT_STEERABLE` | 当前轮次已不可再注入输入，需新开一轮 | 否 |
-| `CODEX_STEER_UNCONFIRMED` | `turn/steer` 已发出但回执缺失/不匹配，或写入后传输中断；消息与附件仍在 DSH 队列，可能已到达当前轮，本轮已停止且未自动重发 | 否，先检查待处理队列和工具执行结果再决定 |
+| `CODEX_SESSION_BUSY` | 普通生成时同会话已有请求在处理，拒绝第二次请求 | 否，不自动排队重发；建议等待原请求完成后核对 |
+| `CODEX_STEER_UNCONFIRMED` | `turn/steer` 发出后回执缺失/不匹配或传输中断；消息/工具回复可能已到达，本轮已停止且未自动重发 | 否，先检查待处理队列、输入和工具执行结果 |
+| `CODEX_TOOL_REPLY_UNCONFIRMED` | 动态工具回复写入结果未明或部分已发，停止后续投递且不自动重发 | 否，先核对工具结果和待处理输入 |
 | `CODEX_CLI_NOT_FOUND` | 本机找不到 Codex CLI 可执行文件 | 否，检查 executable 设置 |
 | `CODEX_CONFIG_INVALID` | codexHome 等插件配置非法或目录不存在 | 否，修正配置后重试 |
 | `TIMEOUT` | Codex 在约定时间内没有响应 | 是 |

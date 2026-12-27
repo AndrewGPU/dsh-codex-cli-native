@@ -1813,7 +1813,10 @@ test('steer: uncertain receipts and failures do not retry; unsent and explicit r
     if (expectedCode) {
       await assert.rejects(run, error => {
         assert.equal(error.code, expectedCode, label);
-        assert.match(error.message, /did not confirm delivery.*attachments remain pending.*pending input and tool results.*without retrying the steer/s, label);
+        assert.match(error.message, /did not confirm delivery/, label);
+        assert.match(error.message, /attachments may already have reached/, label);
+        assert.match(error.message, /without retrying/, label);
+        assert.equal('cause' in error, false, label);
         return true;
       });
       assert.equal(fx.mock.closeCalls, 1, label);
@@ -1843,7 +1846,7 @@ test('steer: an unconfirmed receipt still fails explicitly when empty completion
   await fx.adapter.dispose();
 });
 
-test('steer: an uncertain result after the message is no longer current keeps normal completion', { timeout: 1000 }, async () => {
+test('steer: an uncertain result after the message is no longer current still fails without retry', { timeout: 1000 }, async () => {
   const steerSent = Promise.withResolvers(), receipt = Promise.withResolvers();
   let current = true;
   const fx = steerHarness({
@@ -1854,9 +1857,9 @@ test('steer: an uncertain result after the message is no longer current keeps no
   await steerSent.promise;
   current = false; // the host edited or withdrew the message while the steer RPC was in flight
   receipt.resolve({ turnId: 'turn_other' });
-  const chunks = await run;
-  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  await assert.rejects(run, { code: 'CODEX_STEER_UNCONFIRMED' });
   assert.equal(fx.mock.requests.filter(r => r.method === 'turn/steer').length, 1);
+  assert.equal(fx.mock.closeCalls, 1);
   await fx.adapter.dispose();
 });
 
@@ -2562,79 +2565,46 @@ test('priorBlocks item updated in item/completed and repeated in turn/completed.
   assert.equal(mock.requests.some(r => r.method === 'thread/delete'), false);
 });
 
-test('tc.reply() throwing synchronously mid-batch falls back cleanly to a fresh ephemeral thread', async () => {
-  const mocks = [];
+test('tc.reply() throwing synchronously mid-batch fails without opening a second thread or replaying history', async () => {
+  let opens = 0;
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => {
+        for (const id of ['r1', 'r2']) {
+          mock.emitToolCall({ id, params: { threadId: 'thr_1', turnId: 'turn_1', callId: `c${id.slice(1)}`, tool: 'read_file', arguments: '{}' } });
+        }
+      });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+    onToolReply({ id }) {
+      if (id === 'r2') throw new Error('EPIPE broken pipe');
+    },
+  });
   const adapter = createAdapter(FakeLlmAdapter, {
     toolBatchSettleMs: 60,
     toolBatchMaxMs: 250,
-    async open() {
-      const idx = mocks.length;
-      const m = mockClient({
-        async onRequest(method) {
-          if (method !== 'turn/start') return;
-          if (idx > 0) {
-            queueMicrotask(() => {
-              m.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm_fresh', delta: 'recovered-fresh' } });
-              m.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
-            });
-          }
-          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
-        },
-      });
-      if (idx === 0) {
-        let capturedHandler;
-        const origSet = m.client.setToolCallHandler;
-        m.client.setToolCallHandler = fn => { capturedHandler = fn; origSet(fn); };
-        const origReq = m.client.request;
-        m.client.request = async (method, params) => {
-          const res = await origReq(method, params);
-          if (method === 'turn/start') {
-            queueMicrotask(() => {
-              capturedHandler({
-                id: 'r1',
-                params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c1', tool: 'read_file', arguments: '{}' },
-                reply: () => true,
-              });
-              capturedHandler({
-                id: 'r2',
-                params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c2', tool: 'read_file', arguments: '{}' },
-                reply: () => { throw new Error('EPIPE broken pipe'); },
-              });
-            });
-          }
-          return res;
-        };
-      }
-      mocks.push(m);
-      return m.client;
-    },
+    async open() { opens++; return mock.client; },
   });
-
   const tools = [toolSchema('read_file')];
+  const messages = [
+    ...baseOptions().messages,
+    { role: 'assistant', content: ['c1', 'c2'].map(id => ({ type: 'tool-call', id, name: 'read_file', arguments: '{}' })) },
+    ...['c1', 'c2'].map(id => ({ role: 'tool', toolCallId: id, isError: false, content: [{ type: 'text', text: 'ok' }] })),
+  ];
   const step1 = await collect(adapter.stream(baseOptions({ sessionId: 'sess_throw', tools })));
   assert.equal(step1.at(-1).reason.kind, 'tool-calls');
-  assert.equal(mocks[0].closeCalls, 0);
-
-  const step2 = await collect(adapter.stream(baseOptions({
-    sessionId: 'sess_throw',
-    tools,
-    messages: [
-      ...baseOptions().messages,
-      {
-        role: 'assistant',
-        content: [
-          { type: 'tool-call', id: 'c1', name: 'read_file', arguments: '{}' },
-          { type: 'tool-call', id: 'c2', name: 'read_file', arguments: '{}' },
-        ],
-      },
-      { role: 'tool', toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'ok1' }] },
-      { role: 'tool', toolCallId: 'c2', isError: false, content: [{ type: 'text', text: 'ok2' }] },
-    ],
-  })));
-  assert.equal(mocks.length, 2);
-  assert.equal(mocks[0].closeCalls, 1);
-  assert.equal(step2.find(c => c.type === 'text-delta').text, 'recovered-fresh');
-  assert.equal(step2.at(-1).reason.kind, 'stop');
+  assert.equal(mock.closeCalls, 0);
+  await assert.rejects(collect(adapter.stream(baseOptions({ sessionId: 'sess_throw', tools, messages }))), err => {
+    assert.equal(err.code, 'CODEX_TOOL_REPLY_UNCONFIRMED');
+    assert.deepEqual(err.failure, { message: err.message, code: err.code });
+    assert.equal('cause' in err, false);
+    return true;
+  });
+  assert.equal(opens, 1);
+  assert.equal(mock.closeCalls, 1);
+  assert.deepEqual(mock.requests.map(r => r.method), ['account/read', 'model/list', 'thread/start', 'turn/start']);
+  await adapter.dispose();
 });
 
 test('pre-ack item/tool/call accepts matching turnId and fails closed on mismatched turnId', async () => {
@@ -3903,6 +3873,264 @@ test('cache badges are display-only and same-model; raw context and live/receipt
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('native compaction during async image preparation stops parked reuse before turn/start, reply, or steer', async () => {
+  const compact = ({ mock }) => mock.emit({ method: 'thread/compacted', params: { threadId: 'thr_1' } });
+  const cases = [
+    { kind: 'idle', trigger: compact, code: 'CODEX_THREAD_COMPACTED' },
+    { kind: 'dynamic', trigger: compact, code: 'CODEX_THREAD_COMPACTED' },
+    { kind: 'dynamic', trigger: ({ mock }) => mock.emit({ method: 'thread/closed', params: { threadId: 'thr_1' } }), code: 'CODEX_THREAD_CLOSED' },
+    { kind: 'idle', trigger: async ({ mock }) => { mock.closeWith(Object.assign(new Error('Codex request timed out'), { code: 'TIMEOUT' })); await Promise.resolve(); }, code: 'TIMEOUT' },
+    { kind: 'idle', abort: true, trigger: ({ mock, ac }) => { compact({ mock }); ac.abort(); }, code: 'CODEX_TURN_INTERRUPTED' },
+  ];
+  for (const { kind, trigger, code, abort } of cases) {
+    const ac = new AbortController();
+    let opens = 0, reads = 0;
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        if (kind === 'dynamic') {
+          return steerStart(m => m.emitToolCall({ id: 'req_1', params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c1', tool: 'read_file', arguments: '{"path":"a.txt"}' } }))(mock);
+        }
+        return answerTurn()(mock);
+      },
+    });
+    const adapter = createAdapter(FakeLlmAdapter, {
+      async open() { opens++; return mock.client; },
+      toolBatchSettleMs: 0,
+      toolBatchMaxMs: 0,
+      getAttachments: () => ({
+        async readImageRequest() {
+          reads++;
+          await trigger({ mock, ac });
+          return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
+        },
+      }),
+    });
+    const opts = { sessionId: 'sess_async', ...(kind === 'dynamic' ? { tools: [toolSchema('read_file')] } : {}) };
+    const first = await collect(adapter.stream(baseOptions(opts)));
+    if (kind === 'dynamic') assert.equal(first.at(-1).reason.kind, 'tool-calls');
+    const image = imageBlock({ attachmentId: 'img', mediaType: 'image/png' });
+    const messages = kind === 'idle'
+      ? [...baseOptions().messages, { role: 'assistant', content: [{ type: 'text', text: 'Hello.' }] },
+          { role: 'user', content: [{ type: 'text', text: 'look' }, image] }]
+      : [...baseOptions().messages,
+          { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read_file', arguments: '{"path":"a.txt"}' }] },
+          { role: 'tool', toolCallId: 'c1', toolName: 'read_file', content: [image] },
+          { role: 'user', content: [{ type: 'text', text: 'after' }] }];
+    const run = collect(adapter.stream(baseOptions({ ...opts, ...(abort ? { signal: ac.signal } : {}), messages })));
+    await assert.rejects(run, err => {
+      assert.equal(err.code, code);
+      assert.deepEqual(err.failure, { message: err.message, code });
+      return true;
+    });
+    assert.deepEqual({
+      opens, reads,
+      threadStarts: mock.requests.filter(r => r.method === 'thread/start').length,
+      turnStarts: mock.requests.filter(r => r.method === 'turn/start').length,
+      replies: mock.toolReplies.length,
+      steers: mock.requests.filter(r => r.method === 'turn/steer').length,
+      closeCalls: mock.closeCalls,
+    }, { opens: 1, reads: 1, threadStarts: 1, turnStarts: 1, replies: 0, steers: 0, closeCalls: 1 });
+    await adapter.dispose();
+    assert.equal(mock.closeCalls, 1);
+  }
+});
+
+test('native compaction after a tool reply stops remaining replies and steering, including a lone last reply with no extra input', async () => {
+  const tools = [toolSchema('read_file')];
+  for (const { calls, extra } of [{ calls: 1, extra: false }, { calls: 2, extra: true }]) {
+    const mock = mockClient({
+      async onRequest(method, params) {
+        if (method === 'turn/start') {
+          queueMicrotask(() => {
+            for (let i = 1; i <= calls; i++) {
+              mock.emitToolCall({ id: `req_${i}`, params: { threadId: 'thr_1', turnId: 'turn_1', callId: `c${i}`, tool: 'read_file', arguments: '{"path":"a.txt"}' } });
+            }
+          });
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        }
+        if (method === 'turn/steer') return { turnId: params.expectedTurnId };
+      },
+      onToolReply({ totalReplies }) {
+        if (totalReplies === 1) mock.emit({ method: 'thread/compacted', params: { threadId: 'thr_1' } });
+      },
+    });
+    const adapter = createAdapter(FakeLlmAdapter, {
+      open: async () => mock.client,
+      toolBatchSettleMs: 5,
+      toolBatchMaxMs: 50,
+    });
+    const first = await collect(adapter.stream(baseOptions({ sessionId: 'sess_reply_compact', tools })));
+    assert.equal(first.at(-1).reason.kind, 'tool-calls');
+    const ids = Array.from({ length: calls }, (_, i) => `c${i + 1}`);
+    const messages = [
+      ...baseOptions().messages,
+      { role: 'assistant', content: ids.map(id => ({ type: 'tool-call', id, name: 'read_file', arguments: '{"path":"a.txt"}' })) },
+      ...ids.map(id => ({ role: 'tool', toolCallId: id, toolName: 'read_file', content: [{ type: 'text', text: 'ok' }] })),
+      ...(extra ? [{ role: 'user', content: [{ type: 'text', text: 'after tools' }] }] : []),
+    ];
+    await assert.rejects(collect(adapter.stream(baseOptions({ sessionId: 'sess_reply_compact', tools, messages }))), err => {
+      assert.equal(err.code, 'CODEX_THREAD_COMPACTED');
+      assert.deepEqual(err.failure, { message: err.message, code: 'CODEX_THREAD_COMPACTED' });
+      return true;
+    });
+    assert.deepEqual({
+      threadStarts: mock.requests.filter(r => r.method === 'thread/start').length,
+      replyIds: mock.toolReplies.map(r => r.id),
+      steers: mock.requests.filter(r => r.method === 'turn/steer').length,
+      closeCalls: mock.closeCalls,
+    }, { threadStarts: 1, replyIds: ['req_1'], steers: 0, closeCalls: 1 });
+    await adapter.dispose();
+    assert.equal(mock.closeCalls, 1);
+  }
+});
+
+test('a steer whose attachment read observes compaction returns false and sends no RPC', { timeout: 1000 }, async () => {
+  const gate = Promise.withResolvers();
+  let reads = 0;
+  const fx = steerHarness({
+    message: { role: 'user', content: [imageBlock({ attachmentId: 'img', mediaType: 'image/png' })] },
+    start: () => ({ turn: { id: 'turn_1', status: 'inProgress', items: [] } }),
+    attachments: () => ({ async readImageRequest() { reads++; return await gate.promise; } }),
+    afterBind: fx => {
+      fx.mock.emit({ method: 'thread/compacted', params: { threadId: 'thr_1' } });
+      gate.resolve({ mediaType: 'image/png', data: new Uint8Array([1]) });
+    },
+  });
+  const run = collect(fx.adapter.stream(baseOptions({ sessionId: 'sess_steer_compact' })));
+  await gate.promise;
+  assert.equal(await fx.pending, false);
+  // Nothing has been emitted yet, so the steer was not sealed; only compaction can suppress it.
+  fx.mock.emit(answerDelta());
+  fx.mock.emit(answerCompleted());
+  const chunks = await run;
+  assert.equal(reads, 1);
+  assert.equal(fx.mock.requests.some(r => r.method === 'turn/steer'), false);
+  assert.equal(fx.mock.requests.filter(r => r.method === 'turn/start').length, 1);
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  await fx.adapter.dispose();
+});
+
+test('session lock is taken before inspection awaits, rejects concurrent work before enterStep/open, and releases at finish before the old iterator returns', async () => {
+  const gate = Promise.withResolvers(), reached = Promise.withResolvers();
+  let pendingInspect = gate.promise, opens = 0;
+  const enters = [];
+  const open = async () => { opens++; return answeringMockClient({ uniqueTurnIds: true }).client; };
+  open.inspectCodexHome = async () => {
+    if (!pendingInspect) return;
+    const wait = pendingInspect;
+    pendingInspect = null;
+    reached.resolve();
+    await wait;
+  };
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    enterStep: ({ sessionId }) => { enters.push(sessionId); return { async close() {} }; },
+  });
+  const stop = async opts => assert.equal((await collect(adapter.stream(baseOptions(opts)))).at(-1).reason.kind, 'stop');
+  const first = adapter.stream(baseOptions({ sessionId: 'sess_guard' }));
+  const firstNext = first.next();
+  await reached.promise;
+  await assert.rejects(collect(adapter.stream(baseOptions({ sessionId: 'sess_guard' }))), { code: 'CODEX_SESSION_BUSY' });
+  assert.deepEqual({ opens, enters }, { opens: 0, enters: [] });
+  await stop({ sessionId: 'sess_guard', purpose: 'session-title' });
+  await stop({ sessionId: 'sess_other' });
+  await stop({});
+  assert.equal(opens, 3);
+  assert.deepEqual(enters, ['sess_other'], 'auxiliary and no-session streams skip enterStep');
+  gate.resolve();
+  let firstFinish;
+  for (let next = await firstNext; !next.done; next = await first.next()) {
+    if (next.value.type === 'finish') { firstFinish = next.value; break; }
+  }
+  assert.equal(firstFinish.type, 'finish');
+  const history = [];
+  const continued = extra => {
+    if (history.length) history.push({ role: 'assistant', content: [{ type: 'text', text: 'ok' }] });
+    history.push({ role: 'user', content: [{ type: 'text', text: extra }] });
+    return [...baseOptions().messages, ...history];
+  };
+  // The second stream reuses the parked client and pauses at its first yield; the old first
+  // iterator's return must not release this live stream's lock.
+  const second = adapter.stream(baseOptions({ sessionId: 'sess_guard', messages: continued('second') }));
+  const secondFirst = await second.next();
+  assert.equal(secondFirst.done, false);
+  await first.return();
+  await assert.rejects(collect(adapter.stream(baseOptions({ sessionId: 'sess_guard' }))), { code: 'CODEX_SESSION_BUSY' });
+  const secondChunks = [secondFirst.value];
+  for (let next = await second.next(); !next.done; next = await second.next()) secondChunks.push(next.value);
+  assert.equal(secondChunks.at(-1).type, 'finish');
+  assert.equal(opens, 4, 'all reuse goes through the parked client');
+  await stop({ sessionId: 'sess_guard', messages: continued('third') });
+  await adapter.dispose();
+  assert.equal(opens, 4);
+});
+
+test('session lock releases after enterStep failure, turn error, cancellation, and early consumer return', async () => {
+  let failEnter = true;
+  const make = onTurn => {
+    let opens = 0;
+    const adapter = createAdapter(FakeLlmAdapter, {
+      async open() {
+        opens++;
+        const mock = mockClient({ async onRequest(method, params) { if (method === 'turn/start') return await onTurn(mock, params); } });
+        return mock.client;
+      },
+      enterStep: () => { if (failEnter) { failEnter = false; throw new Error('enter-failed'); } return { async close() {} }; },
+    });
+    return { adapter, opens: () => opens };
+  };
+  const retry = async (target, sessionId) => {
+    assert.equal((await collect(target.adapter.stream(baseOptions({ sessionId })))).at(-1).reason.kind, 'stop');
+    await target.adapter.dispose();
+  };
+
+  const enter = make(answerTurn());
+  await assert.rejects(collect(enter.adapter.stream(baseOptions({ sessionId: 'sess_enter' }))), /enter-failed/);
+  assert.equal(enter.opens(), 0, 'enterStep failure happens before any client opens');
+  await retry(enter, 'sess_enter');
+  assert.equal(enter.opens(), 1);
+
+  let failTurn = true;
+  const errored = make(mock => {
+    if (!failTurn) return answerTurn()(mock);
+    failTurn = false;
+    throw new Error('boom');
+  });
+  await assert.rejects(collect(errored.adapter.stream(baseOptions({ sessionId: 'sess_err' }))), /boom/);
+  await retry(errored, 'sess_err');
+  assert.equal(errored.opens(), 2);
+
+  const ac = new AbortController();
+  const started = Promise.withResolvers();
+  let holdTurn = true;
+  const cancelledCase = make(mock => {
+    if (!holdTurn) return answerTurn()(mock);
+    holdTurn = false;
+    started.resolve();
+    return new Promise(resolve => ac.signal.addEventListener('abort', () => resolve({ turn: { id: 'turn_1', status: 'inProgress', items: [] } }), { once: true }));
+  });
+  const running = collect(cancelledCase.adapter.stream(baseOptions({ sessionId: 'sess_cancel_cleanup', signal: ac.signal })));
+  await started.promise;
+  ac.abort();
+  await assert.rejects(running, { code: 'CODEX_TURN_INTERRUPTED' });
+  await retry(cancelledCase, 'sess_cancel_cleanup');
+  assert.equal(cancelledCase.opens(), 2);
+
+  let returnedOnce = true;
+  const returned = make(mock => {
+    if (!returnedOnce) return answerTurn()(mock);
+    returnedOnce = false;
+    queueMicrotask(() => mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'partial' } }));
+    return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+  });
+  const iterator = returned.adapter.stream(baseOptions({ sessionId: 'sess_return' }));
+  assert.equal((await iterator.next()).done, false);
+  await iterator.return();
+  await retry(returned, 'sess_return');
+  assert.equal(returned.opens(), 2);
 });
 
 test('warm text-only client reuse, abort closes warm client, and dispose drains pool', async () => {
@@ -5843,8 +6071,17 @@ test('canResume turn/steer resumes trailing user text and rejects a lost receipt
   // A lost or mismatched steer receipt cannot prove non-delivery; never replay the turn.
   const steerCases = [
     { sessionId: 'sess_steer', result: { turnId: 'turn_1' } },
-    { sessionId: 'sess_steer_bad', result: { turnId: 'turn_other' }, code: 'CODEX_PROTOCOL_MISMATCH' },
-    { sessionId: 'sess_steer_throw', result: Object.assign(new Error('Codex transport write failed'), { code: 'TRANSPORT' }), code: 'TRANSPORT' },
+    { sessionId: 'sess_steer_empty', result: {}, code: 'CODEX_STEER_UNCONFIRMED' },
+    { sessionId: 'sess_steer_bad', result: { turnId: 'turn_other' }, code: 'CODEX_STEER_UNCONFIRMED' },
+    { sessionId: 'sess_steer_throw', result: Object.assign(new Error('Codex transport write failed'), { code: 'TRANSPORT' }), code: 'CODEX_STEER_UNCONFIRMED' },
+    { sessionId: 'sess_steer_closed', result: Object.assign(new Error('Codex transport closed'), { code: 'STREAM_CLOSED' }), code: 'CODEX_STEER_UNCONFIRMED' },
+    { sessionId: 'sess_steer_timeout', result: Object.assign(new Error('Codex request timed out'), { code: 'TIMEOUT' }), code: 'CODEX_STEER_UNCONFIRMED' },
+    { sessionId: 'sess_steer_protocol', result: Object.assign(new Error('Invalid Codex protocol'), { code: 'CODEX_PROTOCOL_MISMATCH' }), code: 'CODEX_STEER_UNCONFIRMED' },
+    { sessionId: 'sess_steer_unsent', result: Object.assign(new Error('Codex transport is closed'), { code: 'STREAM_CLOSED', unsent: true }), code: 'STREAM_CLOSED' },
+    { sessionId: 'sess_steer_rejected', result: Object.assign(new Error('Codex RPC failed'), { code: 'CODEX_REQUEST_REJECTED', rpcCode: -32600 }), code: 'CODEX_REQUEST_REJECTED' },
+    { sessionId: 'sess_steer_auth', result: Object.assign(new Error('Codex login required'), { code: 'AUTH' }), code: 'AUTH' },
+    { sessionId: 'sess_steer_native', result: Object.assign(new Error('Codex native action denied'), { code: 'CODEX_NATIVE_ACTION' }), code: 'CODEX_NATIVE_ACTION' },
+    { sessionId: 'sess_steer_unknown', result: Object.assign(new Error('unexpected failure marker'), { code: 'CODEX_TURN_FAILED' }), code: 'CODEX_TURN_FAILED' },
   ];
   const tools = [{ name: 'read_file', description: 'Read file', parameters: { type: 'object', properties: {} } }];
   const step2Messages = [
@@ -5899,8 +6136,22 @@ test('canResume turn/steer resumes trailing user text and rejects a lost receipt
       assert.equal(steers[0].expectedTurnId, 'turn_1');
       assert.equal(steers[0].input[0].text, '[host notice: subagent finished]\n\nconst s = "中文\\nquote";\nconsole.log(s);');
     } else {
-      await assert.rejects(step2, { code: item.code });
+      await assert.rejects(step2, error => {
+        assert.equal(error.code, item.code);
+        if (item.code === 'CODEX_STEER_UNCONFIRMED') {
+          assert.match(error.message, /One or more tool replies may already have reached Codex/);
+          assert.match(error.message, /additional input may have reached/);
+          assert.match(error.message, /without retrying/);
+          assert.equal('cause' in error, false);
+          if (item.result instanceof Error) {
+            assert.equal(error.message.includes(item.result.message), false, 'raw upstream detail must not leak');
+          }
+        }
+        return true;
+      });
       assert.equal(mocks.length, 1);
+      assert.equal(steers.length, 1, 'uncertain or rejected turn/steer is not retried');
+      assert.equal(mocks[0].toolReplies.length, 1, 'tool replies are not replayed');
       assert.equal(mocks[0].requests.filter(r => r.method === 'turn/start').length, 1);
       assert.equal(mocks[0].closeCalls, 1);
     }
@@ -6564,34 +6815,43 @@ test('sends baseInstructions, ephemeral:true, clears fast serviceTier in standar
 });
 
 test('changing reasoningEffort mid-session reuses parked thread without calling thread/start again', async () => {
-  let turnCount = 0;
-  const mock = mockClient({
-    async onRequest(method) {
-      if (method !== 'turn/start') return;
-      const myTurn = ++turnCount;
-      queueMicrotask(() => {
-        mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: `turn_${myTurn}`, itemId: `m_${myTurn}`, delta: `r${myTurn}` } });
-        mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: `turn_${myTurn}`, status: 'completed', items: [] } } });
-      });
-      return { turn: { id: `turn_${myTurn}`, status: 'inProgress', items: [] } };
-    },
-  });
-  const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client });
+  let summary = 'auto';
+  const mock = answeringMockClient({ uniqueTurnIds: true });
+  const open = async () => mock.client;
+  open.preferences = () => ({ reasoningSummary: summary });
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const next = (messages, text) => [...messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+    { role: 'user', content: [{ type: 'text', text }] },
+  ];
+  let history = next(baseOptions().messages, 'go low');
   await collect(adapter.stream(baseOptions({ sessionId: 'sess_effort', reasoningEffort: 'high' })));
   await collect(adapter.stream(baseOptions({
     sessionId: 'sess_effort',
     reasoningEffort: 'low',
-    messages: [
-      ...baseOptions().messages,
-      { role: 'assistant', content: [{ type: 'text', text: 'r1' }] },
-      { role: 'user', content: [{ type: 'text', text: 'go low' }] },
-    ],
+    messages: history,
   })));
   assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 1);
-  const turns = mock.requests.filter(r => r.method === 'turn/start');
-  assert.equal(turns.length, 2);
-  assert.equal(turns[0].params.effort, 'high');
-  assert.equal(turns[1].params.effort, 'low');
+  let turns = mock.requests.filter(r => r.method === 'turn/start');
+  assert.deepEqual(turns.map(t => t.params.effort), ['high', 'low']);
+
+  summary = 'concise';
+  history = next(history, 'go concise');
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_effort', messages: history })));
+  turns = mock.requests.filter(r => r.method === 'turn/start');
+  assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 1);
+  assert.equal(turns[2].params.summary, 'concise');
+  assert.deepEqual(turns[2].params.input, [{ type: 'text', text: 'go concise', text_elements: [] }]);
+  assert.equal(mock.requests.some(r => r.method === 'thread/inject_items'), false);
+
+  summary = 'auto';
+  history = next(history, 'back to auto');
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_effort', messages: history })));
+  turns = mock.requests.filter(r => r.method === 'turn/start');
+  assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 2);
+  assert.equal(turns.length, 4);
+  assert.equal('summary' in turns[3].params, false);
+  assert.equal(mock.requests.some(r => r.method === 'thread/inject_items'), true);
   await adapter.dispose();
 });
 

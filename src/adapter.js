@@ -607,10 +607,29 @@ function codedError(message, code) {
 }
 
 // A steer request that may already have reached Codex cannot be safely replayed.
-// Keep the caller's message in the DSH inbox and stop this step without auto-retry.
-const steerDeliveryUnconfirmed = () => codedError(
-  'Codex did not confirm delivery of the steering message; it may already have reached the current turn. The message and its attachments remain pending in DSH. Check pending input and tool results before continuing; this step was stopped without retrying the steer.',
+// Stop this step without auto-retry and let the caller check pending input.
+const steerDeliveryUnconfirmed = ({ afterTools = false } = {}) => codedError(
+  afterTools
+    ? 'Codex did not confirm delivery of the steering input or the preceding tool replies. One or more tool replies may already have reached Codex, and the additional input may have reached the current turn. Check pending input and tool results; this step was stopped without retrying.'
+    : 'Codex did not confirm delivery of the steering message; the message and its attachments may already have reached the current turn. Check pending input and tool results; this step was stopped without retrying.',
   'CODEX_STEER_UNCONFIRMED',
+);
+
+const threadCompactedDuringReuse = delivered => codedError(
+  delivered
+    ? 'Codex compacted the thread while tool replies were being delivered. One or more tool replies may already have reached Codex. No remaining replies or steering were sent, and no tool results were replayed. Check pending input and tool results before continuing.'
+    : 'Codex compacted the thread while this request was being prepared. Nothing was sent on the failed thread and the request was not retried; check pending input and tool results before continuing.',
+  'CODEX_THREAD_COMPACTED',
+);
+const sessionBusy = () => codedError(
+  'A Codex turn is already active for this session. The new request was rejected before starting and was not queued or retried; wait for the active turn to finish before continuing.',
+  'CODEX_SESSION_BUSY',
+);
+const toolReplyUnconfirmed = delivered => codedError(
+  delivered > 0
+    ? 'Codex did not confirm delivery of all tool replies. Earlier replies may already have been sent; no further replies or steering were sent and this turn was not retried.'
+    : 'Codex did not confirm delivery of a tool reply. The turn was not retried; check pending input and tool results before continuing.',
+  'CODEX_TOOL_REPLY_UNCONFIRMED',
 );
 
 function splitOversizedHistory(history, itemStrings) {
@@ -1601,6 +1620,15 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     notify();
   };
   const isInteractiveDenial = error => typeof error?.message === 'string' && error.message.includes('unsupported interactive action');
+  // Closed/failure mapping is shared by mailbox.next() and the parked reuse barrier.
+  const closedFailure = () => {
+    const closedCode = typeof closedError?.code === 'string' && closedError.code ? closedError.code : 'STREAM_CLOSED';
+    const detail = typeof closedError?.stderrTail === 'string' && closedError.stderrTail ? ` (${redactDiagnostic(closedError.stderrTail)})` : '';
+    const body = closedCode !== 'STREAM_CLOSED' && typeof closedError?.message === 'string' && closedError.message
+      ? closedError.message
+      : 'Codex exited before completing the turn. Check your CLI sign-in and quota.';
+    return isInteractiveDenial(closedError) ? badAction('unsupported interactive action request') : codedError(`${redactDiagnostic(body)}${detail}`, closedCode);
+  };
   const hasTurn = event => (event.method === 'turn/completed' || event.method === 'turn/started') ? event.params?.turn?.id : event.params?.turnId;
   function guard(event) {
     if (event.method === '__dsh/toolCall') return;
@@ -1745,6 +1773,11 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     setClosedCallback(cb) { onCloseCallback = cb; },
     isClosed() { return closed; },
     hasFailure() { return Boolean(failure); },
+    reuseError(delivered = 0) {
+      if (failure) return failure;
+      if (closed) return closedFailure();
+      return contextCompacted ? threadCompactedDuringReuse(delivered > 0) : null;
+    },
     sawContextCompaction() { return contextCompacted; },
     pushBack(event) {
       const size = eventByteSize(event);
@@ -1809,14 +1842,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
           }
           continue;
         }
-        if (closed) {
-          const closedCode = typeof closedError?.code === 'string' && closedError.code ? closedError.code : 'STREAM_CLOSED';
-          const detail = typeof closedError?.stderrTail === 'string' && closedError.stderrTail ? ` (${redactDiagnostic(closedError.stderrTail)})` : '';
-          const body = closedCode !== 'STREAM_CLOSED' && typeof closedError?.message === 'string' && closedError.message
-            ? closedError.message
-            : 'Codex exited before completing the turn. Check your CLI sign-in and quota.';
-          throw isInteractiveDenial(closedError) ? badAction('unsupported interactive action request') : codedError(`${redactDiagnostic(body)}${detail}`, closedCode);
-        }
+        if (closed) throw closedFailure();
         if (deadline !== undefined) {
           const remaining = deadline - Date.now();
           if (remaining <= 0) return null;
@@ -2480,12 +2506,12 @@ function digestMessages(messages, count = messages?.length ?? 0, { remember, reu
   }
 }
 
-function fingerprintMatches(a, b) {
+function fingerprintMatches(a, b, { allowSummaryChange = false } = {}) {
   if (a.cacheKey !== b.cacheKey
     || a.model !== b.model
     || a.speedMode !== b.speedMode
     || a.outputVerbosity !== b.outputVerbosity
-    || a.reasoningSummary !== b.reasoningSummary
+    || (!allowSummaryChange && a.reasoningSummary !== b.reasoningSummary)
     || a.systemDigest !== b.systemDigest
     || a.toolMode !== b.toolMode
     || (a.transport ?? 'sse') !== (b.transport ?? 'sse')
@@ -2548,7 +2574,12 @@ function canResume(entry, fingerprint, messages, snapshots, reuse) {
 function canContinue(entry, fingerprint, messages, snapshots, reuse) {
   if (!entry || entry.mail.isClosed() || entry.mail.hasFailure()) return null;
   if (entry.mail?.sawContextCompaction?.()) return null;
-  if (!fingerprintMatches(entry.fingerprint, fingerprint)) return null;
+  // Only an idle thread about to start a new turn may apply an explicit non-auto summary
+  // override at that turn/start without rebuilding. Omitting "auto" would leave a previous
+  // thread override in place, so that change still rebuilds.
+  const allowSummaryChange = fingerprint.reasoningSummary !== 'auto'
+    && VALID_REASONING_SUMMARIES.has(fingerprint.reasoningSummary);
+  if (!fingerprintMatches(entry.fingerprint, fingerprint, { allowSummaryChange })) return null;
   const baseCount = entry.fingerprint.baseMessageCount;
   if (messages.length <= baseCount) return null;
   const known = entry.fingerprint.digestCount === baseCount ? entry.fingerprint.prefixDigest : null;
@@ -2660,6 +2691,8 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
   let catalogEpoch = 0;
   let disposed = false;
   const parked = new Map();
+  // sessionId -> unique lease for the one ordinary generation stream allowed to run for it.
+  const activeSessions = new Map();
   // The currentKey whose CLI rejected thread/inject_items. null means nothing is latched.
   // open.cacheKey() is the hot-swappable executable+home; with no cacheKey, currentKey is ''.
   // Switching keys probes again; only the last unsupported key is retained.
@@ -2991,6 +3024,25 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       yield* this.streamWithPreferences(options, null);
     }
     async *streamWithPreferences(options, pinnedSnapshot = null) {
+      const sessionId = text(options?.sessionId) ? options.sessionId : null;
+      const auxiliaryPurpose = text(options?.purpose) ? options.purpose : null;
+      let releaseSession = () => {};
+      if (sessionId && !auxiliaryPurpose) {
+        if (activeSessions.has(sessionId)) throw sessionBusy();
+        const sessionLease = {};
+        activeSessions.set(sessionId, sessionLease);
+        // Identity-bound release cannot unlock a newer stream for this session.
+        releaseSession = () => {
+          if (activeSessions.get(sessionId) === sessionLease) activeSessions.delete(sessionId);
+        };
+      }
+      try {
+        yield* this.streamCore(options, pinnedSnapshot, releaseSession);
+      } finally {
+        releaseSession();
+      }
+    }
+    async *streamCore(options, pinnedSnapshot = null, releaseSession = () => {}) {
       const { model, reasoningEffort } = options;
       if (options.provider !== PROVIDER || !text(model)) throw codedError('Select an exact Codex CLI Native model.', 'CODEX_REQUEST_REJECTED');
       if (!Array.isArray(options.messages)) throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
@@ -3127,9 +3179,8 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         const expectedTurnId = mail?.currentTurnId?.();
         const ownerMail = mail, ownerClient = client, ownerThread = threadId;
         if (!text(expectedTurnId) || typeof ownerClient?.request !== 'function' || !text(ownerThread) || leaseReleased || signal.aborted) return;
-        const failUnconfirmed = (message, isCurrent) => {
+        const failUnconfirmed = () => {
           if (signal.aborted) return false;
-          if (typeof isCurrent !== 'function' || !isCurrent(message)) return false;
           if (ownerMail.currentTurnId?.() !== expectedTurnId) return false;
           controller.abort(steerDeliveryUnconfirmed());
           return true;
@@ -3154,8 +3205,8 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             } catch { return false; }
             // turn/steer sends input only; the overflow section exists only in developerInstructions.
             if (!serialized || serialized.overflowed) return false;
-            // Sealing can happen while serialization awaits attachments: never submit an RPC afterwards.
-            if (steerSealed || leaseReleased || signal.aborted || ownerMail.isClosed() || ownerMail.hasFailure() || ownerMail.currentTurnId?.() !== expectedTurnId) return false;
+            // Sealing, closure, or compaction can happen while attachments are read: never submit an RPC afterwards.
+            if (steerSealed || leaseReleased || signal.aborted || ownerMail.isClosed() || ownerMail.hasFailure() || ownerMail.sawContextCompaction?.() || ownerMail.currentTurnId?.() !== expectedTurnId) return false;
             // Recheck the live inbox object after async preparation: a withdrawn or
             // same-id edited message must not be sent, and the replacement stays queued.
             if (typeof isCurrent === 'function' && !isCurrent(message)) return false;
@@ -3164,7 +3215,9 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               // The receipt settles an already-sent steer even if close() set leaseReleased
               // meanwhile: confirming it lets the host dedupe the inbox copy instead of resending.
               if (receipt?.turnId !== expectedTurnId) {
-                failUnconfirmed(message, isCurrent);
+                // The write was already attempted; uncertainty must stop the step even if
+                // the host edited or withdrew its queued copy meanwhile.
+                failUnconfirmed();
                 return false;
               }
               steered.push(message);
@@ -3172,7 +3225,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             } catch (error) {
               // unsent and explicit RPC rejection cannot have applied input; keep the
               // existing safe path. Anything else after the write may have been applied.
-              if (error?.unsent !== true && error?.code !== 'CODEX_REQUEST_REJECTED') failUnconfirmed(message, isCurrent);
+              if (error?.unsent !== true && error?.code !== 'CODEX_REQUEST_REJECTED') failUnconfirmed();
               return false;
             }
           });
@@ -3357,8 +3410,18 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 await closeEntry(candidate);
                 throw codedError('Conversation input exceeds the 900,000 character per-turn limit; start a new conversation or shorten the message.', 'CONTEXT_WINDOW_EXCEEDED');
               }
+              let preSendClose = false;
               try {
                 signal.throwIfAborted();
+                const blocked = candidate.mail.reuseError();
+                if (blocked) {
+                  // A parked connection closed before any request is a pure pre-send failure;
+                  // rpc.js would report it unsent so a fresh thread can be prepared below.
+                  preSendClose = candidate.mail.isClosed()
+                    && !candidate.mail.hasFailure()
+                    && !candidate.mail.sawContextCompaction();
+                  throw blocked;
+                }
                 client = candidate.client;
                 mail = candidate.mail;
                 threadId = candidate.threadId;
@@ -3381,7 +3444,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 // TRANSPORT also mean the bytes may already have been written; an unknown or shared
                 // stop error fails the turn instead of replaying history and billing it twice.
                 const recoverableThreadError = !signal.aborted
-                  && err?.unsent === true
+                  && (preSendClose || err?.unsent === true)
                   && (err?.code === 'STREAM_CLOSED' || err?.code === 'TRANSPORT');
                 client = undefined;
                 mail = undefined;
@@ -3440,28 +3503,43 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 threadId = undefined;
                 throw codedError('Conversation input exceeds the 900,000 character per-turn limit; start a new conversation or shorten the message.', 'CONTEXT_WINDOW_EXCEEDED');
               }
-              signal.throwIfAborted();
               // 同轮前一步无有效用量时，保留工具执行期间首个迟到的用量，交现有累计去重逻辑。
               if (!candidate.usagePending) mail.discardStaleUsage();
               let accepted = true;
+              let delivered = 0;
+              const assertDeliverable = () => {
+                signal.throwIfAborted();
+                const blocked = mail.reuseError?.(delivered);
+                if (blocked) throw blocked;
+              };
               for (let i = 0; i < candidate.pendingCalls.length; i++) {
+                assertDeliverable();
                 try {
                   if (candidate.pendingCalls[i].reply(responses[i]) === false) {
                     accepted = false;
                     break;
                   }
+                  delivered++;
                 } catch (err) {
                   if (signal.aborted) throw err;
-                  accepted = false;
-                  break;
+                  // A throwing reply may already have written bytes: never re-send the batch.
+                  // An independent mailbox failure or closure keeps its original code; a
+                  // compaction observed here cannot wait because the reply outcome is unknown.
+                  if (mail.hasFailure() || mail.isClosed()) {
+                    const blocked = mail.reuseError?.(delivered);
+                    if (blocked) throw blocked;
+                  }
+                  throw toolReplyUnconfirmed(delivered);
                 }
               }
+              // Covers the last reply, no extra input, and false/rejected replies alike.
+              assertDeliverable();
+              if (!accepted && delivered > 0) throw toolReplyUnconfirmed(delivered);
               if (accepted && extraSerialized) {
                 const expectedTurnId = candidate.turnId ?? mail.currentTurnId?.();
-                if (!text(expectedTurnId)) {
-                  accepted = false;
-                } else {
-                  // A lost or mismatched steer receipt cannot prove non-delivery; never replay the turn.
+                if (!text(expectedTurnId)) throw badProtocol('turn/steer without a turn id');
+                // A lost or mismatched steer receipt cannot prove non-delivery; never replay the turn.
+                try {
                   const sent = Promise.resolve(client.request('turn/steer', {
                     threadId,
                     expectedTurnId,
@@ -3471,6 +3549,12 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                   sent.catch(() => {});
                   const receipt = await raceAbort(sent, signal);
                   if (receipt?.turnId !== expectedTurnId) throw badProtocol('turn/steer without a matching turn id');
+                } catch (error) {
+                  if (signal.aborted) throw error;
+                  if (error?.unsent !== true && ['TRANSPORT', 'STREAM_CLOSED', 'TIMEOUT', 'CODEX_PROTOCOL_MISMATCH'].includes(error?.code)) {
+                    throw steerDeliveryUnconfirmed({ afterTools: true });
+                  }
+                  throw error;
                 }
               }
               if (accepted) {
@@ -3984,6 +4068,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             threadId,
             fingerprint: storedFingerprint('idle'),
           });
+          releaseSession();
           yield { type: 'finish', reason: { kind: 'stop' } };
           return;
         }
@@ -4023,6 +4108,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
               fingerprint: storedFingerprint('tool-calls'),
             });
           }
+          releaseSession();
           yield { type: 'finish', reason: { kind: 'tool-calls' } };
           return;
         }
@@ -4046,6 +4132,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           if (!recycled && !warmClientClosed) await client?.close();
         }
       }
+      releaseSession();
       yield { type: 'finish', reason: { kind: 'stop' } };
     }
   }();
