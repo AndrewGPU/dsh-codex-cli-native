@@ -1,6 +1,6 @@
 import { LlmAdapter } from '@deepseek-ai/dsh-llm';
 import Schema from '@deepseek-ai/schemastery';
-import { createAdapter, isAccountReady, PROVIDER, readAccount } from './src/adapter.js';
+import { createAdapter, isAccountReady, isSubagentContextMessage, PROVIDER, readAccount } from './src/adapter.js';
 import { createBridge } from './src/bridge.js';
 import { watchFollowUps } from './src/followup.js';
 import { createOpen } from './src/launch.js';
@@ -129,8 +129,8 @@ function createStepTracker(ctx) {
   // The last admitted step's notice-only input, keyed weakly by Agent. Each
   // step overwrites or clears it, so a lease can only use its own step's record.
   const noticeSteps = new WeakMap();
-  // Stable ids of the real user messages admitted by this step's pre-step result, keyed by
-  // Agent. Only ids are kept (never message bodies); a lease uses it only for its own signal.
+  // Stable ids admitted by this step's pre-step result (real user messages and same-batch
+  // subagent context, latest real user last), keyed by Agent. Only ids are kept, never bodies.
   const admissionSteps = new WeakMap();
 
   const noticeStep = (messages, signal, modelSelection) => {
@@ -142,11 +142,8 @@ function createStepTracker(ctx) {
       const source = message?.source;
       if (source?.kind === 'runtime-context'
         || (source?.kind === 'time-context' && source.form === 'snapshot')) continue;
-      if (message?.role !== 'user') return null;
-      if (typeof source?.senderSessionId !== 'string' || !source.senderSessionId) return null;
-      if ((source.kind === 'subagent-settled' && source.form === 'notice')
-        || (source.kind === 'agent-message' && source.form === 'relay')) senders.add(source.senderSessionId);
-      else return null;
+      if (!isSubagentContextMessage(message)) return null;
+      senders.add(source.senderSessionId);
     }
     return senders.size > 0 ? { signal, senders } : null;
   };
@@ -200,14 +197,21 @@ function createStepTracker(ctx) {
           const record = noticeStep(result.messages, signal, modelSelection);
           if (record) noticeSteps.set(agent, record);
           if (modelSelection?.provider === PROVIDER && !signal?.aborted) {
-            const ids = result.messages
-              .filter(message => message?.role === 'user' && message.source?.kind === 'user'
-                && typeof message.id === 'string' && message.id)
+            const admitted = result.messages.filter(message => typeof message?.id === 'string' && message.id);
+            const realIds = admitted
+              .filter(message => message.role === 'user' && message.source?.kind === 'user')
               .map(message => message.id);
+            const contextIds = admitted.filter(isSubagentContextMessage).map(message => message.id);
+            const ids = realIds.length > 0 ? [...contextIds, ...realIds] : [];
+            const continuation = previousAdmission && turn !== undefined
+              && previousAdmission.turn === turn && previousAdmission.signal === signal;
             if (ids.length > 0) {
               admissionSteps.set(agent, { signal, turn, ids });
-            } else if (turn !== undefined && previousAdmission
-              && previousAdmission.turn === turn && previousAdmission.signal === signal) {
+            } else if (continuation && contextIds.length > 0 && previousAdmission.ids.length > 0) {
+              // A tool-continuation step admits only new subagent input: keep the last admitted
+              // human id last while placing those same-batch context ids before it.
+              admissionSteps.set(agent, { signal, turn, ids: [...contextIds, ...previousAdmission.ids] });
+            } else if (continuation) {
               // A tool-continuation step often admits only reminders or an empty batch. Carry the
               // same turn/signal batch ids so a forced fresh replay can still protect them; the
               // adapter extends only when the last id matches the current unfinished round.

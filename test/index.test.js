@@ -1348,12 +1348,15 @@ test('agent/pre-step admitted batch ids protect every current user message on a 
     const agent = { id: 'agent_batch', session: { id: 'sess_batch' } };
     const env = mockCtx(sub, {
       agents: {
-        get: sid => (['sess_batch', 'sess_batch_mismatch', 'sess_batch_two', 'sess_batch_done'].includes(sid)
+        get: sid => (sid.startsWith('sess_batch')
           ? agent : undefined),
       },
       attachments: {
+        imageHostPath: ref => (ref.attachmentId.startsWith('local') ? `/host/${ref.attachmentId}.png` : undefined),
         async readImageRequest(ref) {
           reads.push(ref.attachmentId);
+          if (ref.attachmentId.startsWith('local')) throw new Error('read unavailable');
+          if (ref.attachmentId.startsWith('missing')) throw new Error('attachment gone');
           return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
         },
       },
@@ -1439,6 +1442,110 @@ test('agent/pre-step admitted batch ids protect every current user message on a 
     for (const text of [skillText, modelText, snapshotText]) {
       assert.equal(done.injected.filter(item => item.type === 'message' && item.content[0]?.text === text).length, 1);
     }
+    // Same-batch DSH subagent input rides with the admitted human image request without becoming
+    // a system reminder; without admission or after a completed answer it stays a boundary.
+    const relay = (text, extra = [], id = 'm_relay') => ({ id, role: 'user', content: [{ type: 'text', text: '[子代理消息]' }, { type: 'text', text }, ...extra],
+      source: { kind: 'agent-message', form: 'relay', senderSessionId: 'sess_child' } });
+    const settled = text => ({ id: 'm_settled', role: 'user', content: [{ type: 'text', text }],
+      source: { kind: 'subagent-settled', form: 'notice', summary: 'done', senderSessionId: 'sess_child' } });
+    const time = { id: 'm_time', role: 'user', source: { kind: 'time-context', form: 'snapshot' }, content: [{ type: 'text', text: 'time' }] };
+    const aSub = user('m_sub', '图片请求正文', [{ type: 'image', attachment: { attachmentId: 'pic_sub', name: 'sub.png' } }]);
+    const noticeText = '子代理完成正文', relayText = '多块中继正文';
+    for (const [name, message, body] of [['notice', settled(noticeText), noticeText], ['relay', relay(relayText), `[子代理消息]\n${relayText}`]]) {
+      const messages = [aSub, message, time], signal = new AbortController();
+      await preStep(5, signal.signal, messages);
+      const out = await stream(`sess_batch_sub_${name}`, signal.signal, messages);
+      assert.deepEqual([out.reads, out.injected, out.text, turns.at(-1).input.map(p => p.type)],
+        [['pic_sub'], [], `图片请求正文\n[Image #1: sub.png]\n\n${body}\n\ntime`, ['text', 'image']], name);
+    }
+    const roundSignal = new AbortController();
+    await preStep(6, roundSignal.signal, [aSub]);
+    await preStep(6, roundSignal.signal, [settled(noticeText)]);
+    const round = await stream('sess_batch_sub_round', roundSignal.signal, [aSub, settled(noticeText), toolCall, toolResult]);
+    assert.deepEqual(round.reads, ['pic_sub']);
+    assert.equal(round.text, 'Continue the conversation from the replayed history above.');
+    assert.deepEqual(round.injected.map(item => item.type === 'message'
+      ? item.content.map(part => part.type === 'input_text' ? part.text : part.type)
+      : item.type === 'function_call' ? `call:${item.call_id}` : `result:${item.output}`), [
+      ['图片请求正文\n[Image #1: sub.png]', 'input_image'], [noticeText], 'call:c1', 'result:skill tool result',
+    ]);
+    // A later relay after an unfinished admitted tool round stays current input: the protected
+    // earlier round keeps A/tool images, while relay images use the tail serializer in order.
+    const imageBlock = id => ({ type: 'image', attachment: { attachmentId: id, name: `${id}.png` } });
+    const toolImage = { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'tool with image' }, imageBlock('pic_tool')] };
+    const relaySignal = new AbortController();
+    const tailRun = [aSub, toolCall, toolImage, relay('第一条中继', [imageBlock('pic_relay')], 'm_relay_1'), time, relay('第二条中继', [], 'm_relay_2')];
+    await preStep(9, relaySignal.signal, [aSub]);
+    await preStep(9, relaySignal.signal, [tailRun[3], time, tailRun[5]]);
+    const relayed = await stream('sess_batch_sub_tail', relaySignal.signal, tailRun);
+    assert.deepEqual([...relayed.reads].sort(), ['pic_relay', 'pic_sub', 'pic_tool']);
+    assert.deepEqual(relayed.injected.map(item => item.type), ['message', 'function_call', 'function_call_output']);
+    assert.deepEqual([relayed.injected[1].call_id, relayed.injected[2].call_id], ['c1', 'c1']);
+    assert.equal(relayed.injected[0].content[1].type, 'input_image');
+    assert.ok(relayed.injected[2].output.some(part => part.type === 'input_image'));
+    assert.deepEqual(turns.at(-1).input.map(part => part.type), ['text', 'image']);
+    assert.equal(turns.at(-1).input[0].text,
+      '[子代理消息]\n第一条中继\n[Image #1: pic_relay.png]\n\ntime\n\n[子代理消息]\n第二条中继');
+    assert.equal(JSON.stringify(relayed.injected).includes('第一条中继'), false);
+    const localSignal = new AbortController();
+    const localRelay = relay('本地图片中继', [imageBlock('local_relay')]);
+    await preStep(10, localSignal.signal, [aSub, localRelay]);
+    const localRun = await stream('sess_batch_sub_local', localSignal.signal, [aSub, toolCall, toolResult, localRelay, time]);
+    assert.deepEqual([...localRun.reads].sort(), ['local_relay', 'pic_sub']);
+    assert.equal(turns.at(-1).input.some(part => part.type === 'localImage' && part.path === '/host/local_relay.png'), true);
+    const missingSignal = new AbortController();
+    const missingRelay = relay('缺失图片中继', [imageBlock('missing_relay')]);
+    await preStep(11, missingSignal.signal, [aSub, missingRelay]);
+    await assert.rejects(stream('sess_batch_sub_missing', missingSignal.signal, [aSub, toolCall, toolResult, missingRelay, time]),
+      err => err.code === 'CODEX_REQUEST_REJECTED' && /Image attachment could not be loaded/.test(err.message));
+    // Same-batch leading relay + human, with trailing pure tool-registry metadata.
+    const toolRegistryMeta = { role: 'developer', source: { kind: 'tool-registry' },
+      content: [{ type: 'tool-addition', toolName: 'x' }, { type: 'tool-removal', toolName: 'y' }] };
+    const oldRelay = relay('旧中继正文', [imageBlock('pic_old')], 'm_relay_old');
+    const leadRelay = relay('前置中继正文', [imageBlock('pic_lead')], 'm_relay_lead');
+    const leadHuman = user('m_human_lead', '同批真人正文', [imageBlock('pic_human')]);
+    const leadSignal = new AbortController();
+    await preStep(12, leadSignal.signal, [leadRelay, leadHuman]);
+    const leadRun = await stream('sess_batch_sub_lead', leadSignal.signal, [oldRelay, leadRelay, leadHuman, toolRegistryMeta]);
+    assert.deepEqual([...leadRun.reads].sort(), ['pic_human', 'pic_lead']);
+    assert.equal(leadRun.text, '[子代理消息]\n前置中继正文\n[Image #1: pic_lead.png]\n\n同批真人正文\n[Image #2: pic_human.png]');
+    assert.ok(JSON.stringify(leadRun.injected).includes('旧中继正文'));
+    assert.equal(JSON.stringify(turns.at(-1).input).includes('旧中继正文'), false);
+    const leadRoundSignal = new AbortController();
+    await preStep(13, leadRoundSignal.signal, [leadRelay, leadHuman]);
+    const leadRound = await stream('sess_batch_sub_lead_round', leadRoundSignal.signal, [leadRelay, leadHuman, toolCall, toolResult, toolRegistryMeta]);
+    assert.deepEqual([...leadRound.reads].sort(), ['pic_human', 'pic_lead']);
+    assert.deepEqual(leadRound.injected.map(item => item.type), ['message', 'message', 'function_call', 'function_call_output']);
+    assert.equal(leadRound.injected[0].content[1].type, 'input_image');
+    assert.equal(leadRound.injected[1].content[1].type, 'input_image');
+    assert.deepEqual([leadRound.injected[2].call_id, leadRound.injected[3].call_id], ['c1', 'c1']);
+    const realDeveloper = { role: 'developer', content: [{ type: 'text', text: '真实开发者文本' }] };
+    const developerSignal = new AbortController();
+    await preStep(15, developerSignal.signal, [aSub]);
+    const developerBoundary = await stream('sess_batch_sub_developer', developerSignal.signal, [aSub, toolRegistryMeta, realDeveloper]);
+    assert.deepEqual(developerBoundary.reads, []);
+    assert.ok(JSON.stringify(developerBoundary.injected).includes('真实开发者文本'));
+    const metaOnlySignal = new AbortController();
+    await preStep(14, metaOnlySignal.signal, [aSub]);
+    const metaOnly = await stream('sess_batch_sub_meta_only', metaOnlySignal.signal,
+      [aSub, { role: 'assistant', content: [{ type: 'text', text: 'answered' }] }, toolRegistryMeta]);
+    assert.deepEqual(metaOnly.reads, []);
+    assert.ok(JSON.stringify(metaOnly.injected).includes('[Image #1: sub.png]'));
+    const [noIdsSignal, answeredSignal] = [new AbortController(), new AbortController()];
+    await preStep(7, noIdsSignal.signal, [settled(noticeText)]);
+    const unadmitted = await stream('sess_batch_sub_unadmitted', noIdsSignal.signal, [aSub, settled(noticeText), time]);
+    const answeredMessages = [aSub, { role: 'assistant', content: [{ type: 'text', text: 'answered' }] }, settled(noticeText), time];
+    await preStep(8, answeredSignal.signal, answeredMessages);
+    const answered = await stream('sess_batch_sub_answered', answeredSignal.signal, answeredMessages);
+    for (const [name, out] of [
+      ['unadmitted', unadmitted],
+      ['answered', answered],
+    ]) {
+      assert.deepEqual([out.reads, out.text], [[], `${noticeText}\n\ntime`], name);
+      assert.equal(out.injected.some(item => item.type === 'message' && item.content.some(part => part.type === 'input_image')), false, name);
+      assert.ok(JSON.stringify(out.injected).includes('[Image #1: sub.png]'), name);
+    }
+
     await env.adapters[0].adapter.dispose?.();
     env.dispose();
   } finally {

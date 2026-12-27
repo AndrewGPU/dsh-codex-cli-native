@@ -682,6 +682,7 @@ export function buildHistoryReplay(messages, {
   measureKeptTokens = true,
   locateAttachment,
   protectFromMessage = null,
+  currentTurnText = '',
 } = {}) {
   const windowTokens = positiveInteger(contextWindowTokens) ?? 200_000;
   const units = buildHistoryUnits(messages, { locateAttachment });
@@ -731,13 +732,17 @@ export function buildHistoryReplay(messages, {
   }
   let allFit;
   if (explicitProtect && protectFrom < units.length) {
-    // The protected current round is already counted in keptTokens below. Deduct it once from the
-    // real-window room to bound only the *remaining* history with the same floor as an ordinary
-    // request (never exceeding the original budget), then turn that allowance back into a total
-    // cap so the retention loop and this fit check never count the same tokens twice.
+    // The protected current round is already counted in keptTokens below, and currentTurnText is
+    // sent separately by turn/start in the same request. Deduct both once from the real-window
+    // room to bound only the *remaining* history with the same floor as an ordinary request
+    // (never exceeding the original budget), then turn that allowance back into a total cap so
+    // the retention loop and this fit check never count the same tokens twice.
     let protectedTokens = 0;
     for (let i = protectFrom; i < units.length; i++) protectedTokens += unitTokens(units[i]);
-    budget = protectedTokens + boundedHistoryBudget(safeWindowTokens - protectedTokens, budget);
+    budget = protectedTokens + boundedHistoryBudget(
+      safeWindowTokens - protectedTokens - estimateTokens(currentTurnText),
+      budget,
+    );
     allFit = fitsReplayBudget(units, budget - protectedTokens, protectFrom);
   } else {
     allFit = fitsReplayBudget(units, budget);

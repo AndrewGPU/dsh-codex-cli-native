@@ -344,6 +344,44 @@ test('throwing toolCallHandler and non-tool server requests still fail closed', 
   await client3.close();
 });
 
+test('an unanswered server request id must not be reused by any server request', async () => {
+  const duplicates = [
+    { method: 'item/tool/call', id: -0 }, // -0 serializes to 0: the same wire id
+    { method: 'item/commandExecution/requestApproval', id: 0 },
+  ];
+  for (const duplicate of duplicates) {
+    const f = fixture(init);
+    const calls = [];
+    let firstReply;
+    const client = await connect(f);
+    const send = message => f.stdout.write(JSON.stringify(message) + '\n');
+    client.setToolCallHandler(({ id, reply }) => { calls.push(id); firstReply = reply; });
+    send({ method: 'item/tool/call', id: 0, params: {} });
+    send(duplicate);
+    assert.deepEqual(calls, [0]);
+    assert.equal((await client.closed).code, 'CODEX_PROTOCOL_MISMATCH');
+    assert.deepEqual(f.sent.filter(m => m.id === 0), []);
+    assert.equal(firstReply({ ok: true }), false);
+  }
+});
+
+test('server request ids are typed and reusable after a reply', async () => {
+  const f = fixture(init);
+  const calls = [], replies = [];
+  const client = await connect(f);
+  const send = id => f.stdout.write(JSON.stringify({ method: 'item/tool/call', id, params: {} }) + '\n');
+  client.setToolCallHandler(({ id, reply }) => { calls.push(id); replies.push(reply); });
+  send(7); send('7');
+  assert.deepEqual(calls, [7, '7']);
+  replies[0]({ ok: 1 }); replies[1]({ ok: 2 });
+  send(7);
+  assert.deepEqual(calls, [7, '7', 7]);
+  replies[2]({ ok: 3 });
+  assert.equal(replies[0]({ ok: 'stale' }), false);
+  assert.deepEqual(f.sent.filter(m => Object.hasOwn(m, 'result')).map(m => m.id), [7, '7', 7]);
+  await client.close();
+});
+
 test('reply() fails closed on undefined, non-serializable, and oversized results', async () => {
   const circular = {};
   circular.self = circular;

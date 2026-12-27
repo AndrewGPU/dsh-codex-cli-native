@@ -7075,28 +7075,69 @@ test('dynamicTools dedupe and sort by name regardless of input order', async () 
     return mock.client;
   };
   const adapter = createAdapter(FakeLlmAdapter, { open });
+  const assistantOk = { role: 'assistant', content: [{ type: 'text', text: 'ok' }] };
+  const next = text => ({ role: 'user', content: [{ type: 'text', text }] });
+  const readFile = required => ({ ...toolSchema('read_file'), parameters: {
+    type: 'object', properties: { path: { type: 'string' }, mode: { type: 'string' } }, required,
+  } });
   const step1 = await collect(adapter.stream(baseOptions({
     sessionId: 'sess_sort',
-    tools: [toolSchema('run_cmd', { deferLoading: true }), toolSchema('read_file'), toolSchema('run_cmd')],
+    tools: [toolSchema('run_cmd', { deferLoading: true }), readFile(['path', 'mode']), toolSchema('run_cmd')],
   })));
   assert.equal(step1.at(-1).reason.kind, 'stop');
   assert.deepEqual(
     mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools.map(t => t.name),
     ['read_file', 'run_cmd'],
   );
+  assert.deepEqual(mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools[0].inputSchema.required, ['path', 'mode']);
 
-  // Same tool set in a different input order must keep the same toolsDigest and thread.
+  // Reordered tools and required entries keep the same toolsDigest and only send the new delta.
   const step2 = await collect(adapter.stream(baseOptions({
     sessionId: 'sess_sort',
-    tools: [toolSchema('read_file'), toolSchema('run_cmd', { deferLoading: true })],
-    messages: [
-      ...baseOptions().messages,
-      { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
-      { role: 'user', content: [{ type: 'text', text: 'next' }] },
-    ],
+    tools: [readFile(['mode', 'path']), toolSchema('run_cmd', { deferLoading: true })],
+    messages: [...baseOptions().messages, assistantOk, next('next')],
   })));
   assert.equal(step2.at(-1).reason.kind, 'stop');
   assert.equal(mocks.length, 1, 'reordered tool set must reuse the parked thread');
+  assert.deepEqual(mocks[0].requests.filter(r => r.method === 'turn/start').at(-1).params.input, [{ type: 'text', text: 'next', text_elements: [] }]);
+  const step3 = await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_sort',
+    tools: [readFile(['path']), toolSchema('run_cmd', { deferLoading: true })],
+    messages: [...baseOptions().messages, assistantOk, next('next'), assistantOk, next('again')],
+  })));
+  assert.equal(step3.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 2, 'changed required set must rebuild the parked thread');
+  await adapter.dispose();
+});
+
+test('dynamic tool mapping changes rebuild colliding wire descriptors before dispatch', async () => {
+  const shared = name => ({ ...toolSchema('shared'), name });
+  const mocks = [];
+  let turn = 0;
+  const open = async () => {
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        if (turn++ === 0) return answerTurn()(mock);
+        return steerStart(m => m.emitToolCall({ id: 'req_2', params: {
+          threadId: 'thr_1', turnId: 'turn_1', callId: 'c2', tool: 'a_b__2', arguments: '{}',
+        } }))(mock);
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_tool_collision', tools: [shared('a.b'), shared('a_b')] })));
+  const second = await collect(adapter.stream(baseOptions({
+    sessionId: 'sess_tool_collision',
+    tools: [shared('a_b'), shared('a`b')],
+    messages: [...baseOptions().messages, { role: 'assistant', content: [{ type: 'text', text: 'Hello.' }] },
+      { role: 'user', content: [{ type: 'text', text: 'next' }] }],
+  })));
+  assert.equal(second.at(-1).reason.kind, 'tool-calls');
+  assert.deepEqual(second.filter(c => c.type === 'tool-call-delta').map(c => c.name), ['a`b']);
+  assert.equal(mocks.length, 2, 'changed original names must rebuild despite identical wire descriptors');
   await adapter.dispose();
 });
 

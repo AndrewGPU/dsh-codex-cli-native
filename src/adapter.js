@@ -654,9 +654,9 @@ function splitOversizedHistory(history, itemStrings) {
   };
 }
 
-async function serialize({ messages, system }, { attachments, imageDetail, hasTools, useMcpTools = false, plainSingleUser = false, plainMultiUser = false, signal, mapHostPath } = {}) {
+async function serialize({ messages, system }, { attachments, imageDetail, hasTools, useMcpTools = false, plainSingleUser = false, plainMultiUser = false, signal, mapHostPath, imageCount } = {}) {
   if (!Array.isArray(messages)) throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
-  const maxBytes = perImageMaxBytes(countNonOffloadedImages(messages));
+  const maxBytes = perImageMaxBytes(imageCount ?? countNonOffloadedImages(messages));
   const systemText = system ? [system] : [], history = [], imageInputs = [], imageNotices = [];
   for (const message of messages) {
     const { role, content, toolCallId, isError } = message ?? {};
@@ -787,6 +787,7 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
     input: turnInput,
     turnInputWireBytes,
     overflowed,
+    inlineImageBytes,
   };
 }
 
@@ -913,13 +914,13 @@ function countNonOffloadedImagesFrom(messages, fromIndex) {
  * image block, so the later inflation can replace that marker with a real image part (or, for a
  * local image, reuse it) instead of appending a second placeholder.
  */
-async function prepareTrailingToolImages(messages, fromIndex, { attachments, imageDetail, signal }) {
-  const total = countNonOffloadedImagesFrom(messages, fromIndex);
+async function prepareTrailingToolImages(messages, fromIndex, { attachments, imageDetail, signal, inlineBudgetUsed = 0, totalImages } = {}) {
+  const total = totalImages ?? countNonOffloadedImagesFrom(messages, fromIndex);
   if (!total) return null;
   const maxBytes = perImageMaxBytes(total);
   /** @type {Map<object, Array<{ part: object, marker: string, inline: boolean }>>} */
   const prepared = new Map();
-  let aggregateChars = 0;
+  let aggregateBytes = inlineBudgetUsed;
   for (let i = Math.max(0, fromIndex); i < messages.length; i++) {
     const message = messages[i];
     // Only the continuing round travels as real parts: the last user message (at `fromIndex`)
@@ -945,7 +946,7 @@ async function prepareTrailingToolImages(messages, fromIndex, { attachments, ima
       }
       const image = converted?.image;
       if (image?.type === 'image') {
-        aggregateChars += String(image.url ?? '').length;
+        aggregateBytes += Buffer.byteLength(String(image.url ?? ''));
         entries.push({
           inline: true,
           marker,
@@ -959,7 +960,7 @@ async function prepareTrailingToolImages(messages, fromIndex, { attachments, ima
       }
     }
     if (!entries.length) continue;
-    if (aggregateChars > MAX_INLINE_IMAGE_BYTES) {
+    if (aggregateBytes > MAX_INLINE_IMAGE_BYTES) {
       throw codedError('Current-turn tool-result images exceed the per-turn inline image budget; start a new conversation or shorten the tool output.', 'CONTEXT_WINDOW_EXCEEDED');
     }
     // Keyed by the message object, not by its index: the caller plans the replay over
@@ -975,6 +976,21 @@ async function prepareTrailingToolImages(messages, fromIndex, { attachments, ima
 const REMINDER_SOURCES = new Set(['agent-instructions', 'runtime-context', 'skill-catalog', 'skill-invocation', 'time-context']);
 const CONTEXT_FORMS = new Set(['instructions', 'catalog', 'snapshot', 'notice']);
 const EXCLUDED_CONTEXT_SOURCES = new Set(['agent-message', 'subagent-settled']);
+// Exact DSH subagent input identity. It remains real user input (never a system reminder, filtered
+// or reordered); only a host-confirmed batch may carry it with the admitted user request.
+export function isSubagentContextMessage(message) {
+  if (message?.role !== 'user') return false;
+  const source = message.source;
+  if (typeof source?.senderSessionId !== 'string' || !source.senderSessionId) return false;
+  return (source.kind === 'subagent-settled' && source.form === 'notice')
+    || (source.kind === 'agent-message' && source.form === 'relay');
+}
+// Runtime-only tool-registry bookkeeping (never model instructions or user text).
+function isToolRegistryMarker(message) {
+  return message?.role === 'developer' && message.source?.kind === 'tool-registry'
+    && Array.isArray(message.content) && message.content.length > 0
+    && message.content.every(block => block?.type === 'tool-addition' || block?.type === 'tool-removal');
+}
 function isStandaloneSystemReminder(message, batchConfirmed = false) {
   if (message?.role !== 'user' || !Array.isArray(message.content)
     || message.content.length !== 1 || message.content[0]?.type !== 'text'
@@ -1003,6 +1019,11 @@ function classifyFreshTail(messages, admittedUserIds = null) {
   const batchLastId = batchIds ? admittedUserIds[admittedUserIds.length - 1] : undefined;
   const hasToolCall = message => message?.role === 'assistant' && Array.isArray(message.content)
     && message.content.some(block => block?.type === 'tool-call');
+  // Only a batch confirmed by the host may carry DSH subagent input alongside the real user's
+  // tail or unfinished tool round; without it, subagent input keeps the existing boundary.
+  const isTailContext = (message, confirmed) => isStandaloneSystemReminder(message, confirmed)
+    || isToolRegistryMarker(message)
+    || (confirmed && isSubagentContextMessage(message) && batchIds?.has(message.id));
   let batchConfirmed = false;
   if (batchIds) {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -1011,8 +1032,7 @@ function classifyFreshTail(messages, admittedUserIds = null) {
         batchConfirmed = message.id === batchLastId;
         break;
       }
-      if (message?.role === 'tool' || hasToolCall(message)
-        || isStandaloneSystemReminder(message, true)) continue;
+      if (message?.role === 'tool' || hasToolCall(message) || isTailContext(message, true)) continue;
       break;
     }
   }
@@ -1021,47 +1041,62 @@ function classifyFreshTail(messages, admittedUserIds = null) {
   const batchTailStart = index => {
     if (!batchIds || messages[index]?.id !== batchLastId) return index;
     let start = index;
-    for (let i = index - 1; i >= 0 && messages[i]?.role === 'user'; i--) {
+    for (let i = index - 1; i >= 0; i--) {
       const message = messages[i];
+      if (isToolRegistryMarker(message)) continue;
+      if (message?.role !== 'user') break;
       if (batchIds.has(message.id)) start = i;
+      else if (isSubagentContextMessage(message)) break;
       else if (message.source == null || message.source.kind === 'user') break;
     }
     return start;
   };
   let reminderStart = messages.length;
-  while (reminderStart > 0 && isStandaloneSystemReminder(messages[reminderStart - 1], batchConfirmed)) reminderStart--;
+  while (reminderStart > 0 && isTailContext(messages[reminderStart - 1], batchConfirmed)) reminderStart--;
   const substantiveIndex = reminderStart - 1;
   const substantive = messages[substantiveIndex];
-  if (substantive?.role === 'user' && !isStandaloneSystemReminder(substantive, batchConfirmed)) {
+  // A confirmed unfinished round followed by new real subagent input keeps that input as the
+  // current tail; the round before it remains protected history.
+  let trailingRelayStart;
+  if (batchConfirmed) {
+    for (let i = reminderStart; i < messages.length; i++) {
+      if (isSubagentContextMessage(messages[i])) {
+        trailingRelayStart = i;
+        break;
+      }
+    }
+  }
+  if (substantive?.role === 'user' && !isTailContext(substantive, batchConfirmed)) {
     return { kind: 'user', tailStart: batchTailStart(substantiveIndex) };
   }
   if (substantive?.role === 'tool' || hasToolCall(substantive)) {
     let batchRoundStart;
+    const tail = trailingRelayStart === undefined ? {} : { tailStart: trailingRelayStart };
     for (let i = substantiveIndex; i >= 0; i--) {
       const message = messages[i];
       if (message?.role === 'user') {
         if (!isStandaloneSystemReminder(message, batchConfirmed)) {
-          if (batchConfirmed && message.source?.kind === 'user' && batchIds.has(message.id)) {
+          if (batchConfirmed && (message.source?.kind === 'user' || isSubagentContextMessage(message)) && batchIds.has(message.id)) {
             batchRoundStart = i;
             continue;
           }
           // Only a host-confirmed same-batch tool round may cross earlier tools/reminders and
           // its own user messages; any other user/unknown message still cuts the round off.
           if (batchRoundStart !== undefined) {
-            return { kind: 'tool-round', roundStart: batchRoundStart };
+            return { kind: 'tool-round', roundStart: batchRoundStart, ...tail };
           }
-          return { kind: 'tool-round', roundStart: batchTailStart(i) };
+          return { kind: 'tool-round', roundStart: batchTailStart(i), ...tail };
         }
         continue;
       }
-      if (message?.role === 'tool' || hasToolCall(message)) continue;
+      if (message?.role === 'tool' || hasToolCall(message) || isToolRegistryMarker(message)) continue;
       // A completed assistant reply (or any other boundary) ends the round search so an earlier
       // user request or its images can never be revived.
       break;
     }
-    if (batchRoundStart !== undefined) return { kind: 'tool-round', roundStart: batchRoundStart };
+    if (batchRoundStart !== undefined) return { kind: 'tool-round', roundStart: batchRoundStart, ...tail };
   }
-  if (reminderStart < messages.length) {
+  if (reminderStart < messages.length && messages.slice(reminderStart).some(message => !isToolRegistryMarker(message))) {
     return { kind: 'reminders', tailStart: reminderStart };
   }
   return { kind: 'history', tailStart: messages.length };
@@ -1075,7 +1110,9 @@ function classifyFreshTail(messages, admittedUserIds = null) {
  */
 async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, useMcpTools, signal, mapHostPath, admittedUserIds = null }) {
   const tailKind = classifyFreshTail(messages, admittedUserIds);
-  if (tailKind.kind === 'user' || tailKind.kind === 'reminders') {
+  const splitToolTail = tailKind.kind === 'tool-round' && tailKind.tailStart !== undefined;
+  const totalImages = splitToolTail ? countNonOffloadedImagesFrom(messages, tailKind.roundStart) : undefined;
+  if (tailKind.kind === 'user' || tailKind.kind === 'reminders' || splitToolTail) {
     const tailMessages = messages.slice(tailKind.tailStart);
     const tail = await serialize({ messages: tailMessages, system: '' }, {
       attachments,
@@ -1086,11 +1123,19 @@ async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, 
       plainMultiUser: tailMessages.length > 1,
       signal,
       mapHostPath,
+      ...(splitToolTail ? { imageCount: totalImages } : {}),
     });
     if (tail.overflowed) {
       throw codedError('Conversation input exceeds the 900,000 character per-turn limit; start a new conversation or shorten the message.', 'CONTEXT_WINDOW_EXCEEDED');
     }
-    return { tail, trailingImages: null };
+    return {
+      tail,
+      trailingImages: splitToolTail
+        ? await prepareTrailingToolImages(messages.slice(0, tailKind.tailStart), tailKind.roundStart, {
+            attachments, imageDetail, signal, inlineBudgetUsed: tail.inlineImageBytes ?? 0, totalImages,
+          })
+        : null,
+    };
   }
   if (tailKind.kind === 'tool-round') {
     // The current user message and the tool results that follow it are still in flight; keep
@@ -1128,11 +1173,11 @@ async function planFreshReplay({
   const developerInstructions = replayInstructions({ system, instructionText, hasTools, useMcpTools });
   const locateAttachment = block => attachmentReadonlyPath(block, attachments, mapHostPath);
   const tailKind = classifyFreshTail(rest, admittedUserIds);
-  if (tailKind.kind === 'tool-round' || tailKind.kind === 'history') {
+  const protectedRound = tailKind.kind === 'tool-round';
+  if (tailKind.kind === 'history' || (protectedRound && tailKind.tailStart === undefined)) {
     // The conversation ends in an unfinished tool round (possibly followed by host reminders) or
     // a plain assistant/context step. Everything is replayed as items and the turn is nudged to
     // continue without duplicating any user request or reminder; the current round is protected.
-    const protectedRound = tailKind.kind === 'tool-round';
     const replay = buildHistoryReplay(rest, {
       contextWindowTokens: contextWindow,
       preserveAll,
@@ -1156,6 +1201,7 @@ async function planFreshReplay({
   }
   const tailStart = tailKind.tailStart;
   const tailMessages = rest.slice(tailStart);
+  const historyMessages = rest.slice(0, tailStart);
   const tailSerialized = tail ?? await serialize({ messages: tailMessages, system: '' }, {
     attachments,
     imageDetail,
@@ -1165,6 +1211,7 @@ async function planFreshReplay({
     plainMultiUser: tailMessages.length > 1,
     signal,
     mapHostPath,
+    ...(protectedRound ? { imageCount: countNonOffloadedImagesFrom(rest, tailKind.roundStart) } : {}),
   });
   if (tailSerialized.overflowed) {
     // The current user message alone exceeds the per-turn input limit; that is the request itself,
@@ -1175,13 +1222,20 @@ async function planFreshReplay({
     .filter(part => (part?.type === 'text' || part?.type === 'input_text') && typeof part.text === 'string')
     .map(part => part.text)
     .join('');
-  const replay = buildHistoryReplay(rest.slice(0, tailStart), {
+  const replay = buildHistoryReplay(historyMessages, {
     contextWindowTokens: contextWindow,
-    ...(preserveAll ? {} : { budgetTokens: historyBudgetForCurrentTurn(contextWindow, turnText) }),
+    ...(preserveAll || protectedRound ? {} : { budgetTokens: historyBudgetForCurrentTurn(contextWindow, turnText) }),
     preserveAll,
     measureKeptTokens: false,
     locateAttachment,
+    ...(protectedRound ? { protectFromMessage: tailKind.roundStart, currentTurnText: turnText } : {}),
   });
+  if (protectedRound) {
+    await inflateTrailingToolImages(replay.items, historyMessages, {
+      bindings: replay.bindings,
+      prepared: trailingImages,
+    });
+  }
   return {
     developerInstructions,
     historyItems: replay.items,
@@ -1472,6 +1526,19 @@ function buildDynamicTools(tools) {
     });
   }
   return { tools: result, wireToDsh };
+}
+
+// Fingerprint projection only: JSON Schema `required` is an unordered string set at the top
+// level, so hash a sorted copy and include the original DSH name. The wire tools sent to Codex
+// (names, schemas, property/enum/example/default orders) stay untouched.
+function dynamicToolsFingerprint(tools, wireToDsh) {
+  return digestJson(tools.map(tool => {
+    const required = tool.inputSchema?.required;
+    const inputSchema = Array.isArray(required) && required.length > 1 && required.every(name => typeof name === 'string')
+      ? { ...tool.inputSchema, required: [...required].sort() }
+      : tool.inputSchema;
+    return { ...tool, inputSchema, dshName: wireToDsh?.get(tool.name) };
+  }));
 }
 
 // Codex reports deterministic, side-effect-free progress (plan updates and automatic
@@ -3101,7 +3168,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           useBiliRelay,
           biliOrigin,
           configSignature,
-          toolsDigest: useMcpBridge ? null : digestJson(dynamicTools),
+          toolsDigest: useMcpBridge ? null : dynamicToolsFingerprint(dynamicTools, wireToDsh),
           baseMessageCount: options.messages.length,
         };
       }

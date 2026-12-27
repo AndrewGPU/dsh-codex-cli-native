@@ -53,6 +53,9 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
   let resolveClosed;
   const closed = new Promise(resolve => { resolveClosed = resolve; });
   const pending = new Map();
+  // Server-originated tool requests awaiting a local reply write. While an id is open, no
+  // server request of any method may reuse it; released by a written reply or stop().
+  const pendingServerRequestIds = new Set();
   const listeners = new Set();
   const queued = [];
   let nextId = 1;
@@ -89,6 +92,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
       entry.reject(error);
     }
     pending.clear();
+    pendingServerRequestIds.clear();
     queued.length = 0;
     listeners.clear();
     signal?.removeEventListener('abort', onAbort);
@@ -146,7 +150,12 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
     if (typeof msg.method === 'string') {
       if (Object.hasOwn(msg, 'id')) {
         if (typeof msg.id !== 'string' && typeof msg.id !== 'number') { stop('Invalid Codex protocol', 'CODEX_PROTOCOL_MISMATCH'); return; }
+        if (pendingServerRequestIds.has(msg.id)) {
+          stop('Duplicate unanswered Codex request id', 'CODEX_PROTOCOL_MISMATCH');
+          return;
+        }
         if (msg.method === 'item/tool/call' && toolCallHandler) {
+          pendingServerRequestIds.add(msg.id);
           let replied = false;
           const reply = result => {
             if (replied || stopped) return false;
@@ -161,6 +170,7 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
               throw error;
             }
             replied = true;
+            pendingServerRequestIds.delete(msg.id);
             return true;
           };
           try {

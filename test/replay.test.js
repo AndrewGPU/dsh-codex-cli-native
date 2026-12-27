@@ -470,6 +470,22 @@ test('an explicitly protected current round is never trimmed and only history is
   assert.deepEqual(small.items.filter(item => item.type === 'function_call_output').map(item => item.output), ['short tool']);
 });
 
+test('an explicitly protected round also accounts for turn input sent separately', () => {
+  const currentTurnText = 't'.repeat(340_000), output = 'p'.repeat(238_000);
+  const history = Array.from({ length: 15 }, (_, i) =>
+    [user(`H${i}-` + 'h'.repeat(17_000)), assistantText('old reply')]).flat();
+  const messages = [...history, user('CURRENT-ROUND'), assistantCalls(call('c1')), toolResult('c1', output)];
+  const options = { contextWindowTokens: 200_000, protectFromMessage: history.length };
+  assert.equal(buildHistoryReplay(messages, options).droppedUnits, 0, 'without separate turn input all history fits');
+  const replay = buildHistoryReplay(messages, { ...options, currentTurnText });
+  const keptTexts = replay.items.filter(item => item.type === 'message').map(item => item.content[0].text);
+  assert.ok(replay.droppedUnits > 0 && keptTexts.includes('CURRENT-ROUND'));
+  assert.ok(keptTexts.some(text => text.startsWith('H14-')) && !keptTexts.some(text => text.startsWith('H0-')));
+  assert.deepEqual(replay.items.filter(item => item.type === 'function_call').map(item => item.call_id), ['c1']);
+  assert.equal(replay.items.find(item => item.type === 'function_call_output').output, output);
+  assert.ok(replay.keptTokens + estimateTokens(currentTurnText) <= 188_000);
+});
+
 test('elideText and degraded argument clips retreat one unit off a split surrogate', () => {
   const emoji = '😀';
   const sample = at => 'A'.repeat(at) + emoji + 'A'.repeat(498 - at);
