@@ -674,7 +674,7 @@ test('bridge deleteRoute interrupts an active relay stream on both sides', { tim
   }
 });
 
-test('bridge scopes schemas via step.toolSet, normalizes nested/oneOf/array schemas, resolves image attachments & additionalContexts, fires onToolStart/onToolEnd, and broadcasts notifyAllToolsChanged', async () => {
+test('bridge scopes schemas via step.toolSet, normalizes nested/oneOf/array schemas, resolves image attachments & additionalContexts, fires onToolStart/onToolEnd, and broadcasts notifyAllToolsChanged', { timeout: 5000 }, async () => {
   const scopedTools = [
     {
       name: 'create_note',
@@ -710,6 +710,7 @@ test('bridge scopes schemas via step.toolSet, normalizes nested/oneOf/array sche
   const stepToolSet = { id: 'ts_scoped' };
   let failImage = false;
   const events = [];
+  const imageReads = [];
 
   const toolsService = {
     schemas(agent, toolSet) {
@@ -734,6 +735,20 @@ test('bridge scopes schemas via step.toolSet, normalizes nested/oneOf/array sche
             'plain context string',
             { role: 'user', content: [{ type: 'image', url: 'https://example.test/skip.png' }] },
             { role: 'user', content: [{ type: 'text', text: 'user msg context' }, { type: 'image', url: 'https://example.test/skip2.png' }] },
+            { role: 'user', content: [
+              { type: 'text', text: 'native before' },
+              { type: 'image', attachment: { attachmentId: 'att_ctx_img', name: 'ctx.png', bytes: 3, width: 2, height: 2, mediaType: 'image/png' } },
+              { type: 'text', text: 'native after' },
+            ] },
+            { role: 'user', content: [
+              { type: 'image', attachment: { attachmentId: 'att_ctx_fail', name: 'ctx-fail.png' } },
+              { type: 'text', text: 'after failure' },
+            ] },
+            { role: 'user', content: [
+              { type: 'image', attachment: { attachmentId: 'att_ctx_hang', name: 'hang.png' } },
+              { type: 'image', attachment: { attachmentId: 'att_ctx_later', name: 'later.png' } },
+              { type: 'text', text: 'after timeout' },
+            ] },
           ],
         };
       }
@@ -741,6 +756,9 @@ test('bridge scopes schemas via step.toolSet, normalizes nested/oneOf/array sche
     },
   };
   const attachmentsService = {
+    imageHostPath(ref) {
+      return ref?.attachmentId === 'att_ctx_img' ? '/host/images/ctx.png' : undefined;
+    },
     async readImageRequest(ref, target) {
       assert.deepEqual(target, {
         width: 2048,
@@ -749,7 +767,10 @@ test('bridge scopes schemas via step.toolSet, normalizes nested/oneOf/array sche
         maxImageBytes: 1_048_576,
         imageTargetBytes: 1_048_576,
       });
+      imageReads.push(ref?.attachmentId);
+      if (ref?.attachmentId === 'att_ctx_fail') throw new Error('ctx read failed /host/private.png');
       if (failImage) throw new Error('storage down');
+      if (ref?.attachmentId === 'att_ctx_hang') return new Promise(() => {});
       return { mediaType: 'image/webp', data: new Uint8Array([99, 1, 2, 3, 88]).subarray(1, 4) };
     },
   };
@@ -757,12 +778,14 @@ test('bridge scopes schemas via step.toolSet, normalizes nested/oneOf/array sche
   const bridge = createBridge({
     getTools: () => toolsService,
     getAttachments: () => attachmentsService,
+    mapHostPath: hostPath => hostPath === '/host/images/ctx.png' ? '/exec/images/ctx.png' : undefined,
   });
   try {
     const activeRoute = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
     const idleRoute = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
     bridge.bindRoute(activeRoute.token, {
       sessionId: 'sess_scoped',
+      toolTimeoutMs: 300,
       schemas: [{ name: 'fallback_only', description: 'Fallback', parameters: { type: 'object', properties: {} } }],
       step: {
         agent: { id: 'agent_scoped' },
@@ -815,7 +838,14 @@ test('bridge scopes schemas via step.toolSet, normalizes nested/oneOf/array sche
       // Image context blocks are marked by name only (an image-only context never becomes a no-op).
       { type: 'text', text: '[Image "image"]' },
       { type: 'text', text: 'user msg context\n[Image "image"]' },
+      { type: 'text', text: 'native before\n[Image "ctx.png"; read-only at "/exec/images/ctx.png"]' },
+      { type: 'image', data: Buffer.from([1, 2, 3]).toString('base64'), mimeType: 'image/webp' },
+      { type: 'text', text: 'native after' },
+      { type: 'text', text: '[Image "ctx-fail.png"]\nafter failure' },
+      { type: 'text', text: '[Image "hang.png"]\n[Image "later.png"]\nafter timeout' },
     ]);
+    assert.deepEqual(imageReads, ['att_img_1', 'att_ctx_img', 'att_ctx_fail', 'att_ctx_hang']);
+    assert.ok(!['/host/images/ctx.png', '/host/private.png', 'ctx read failed', 'storage down'].some(text => callOk.raw.includes(text)));
     assert.deepEqual(events, ['start', 'end']);
 
     // onToolEnd still fires when tool throws, and failed attachment lookup falls back cleanly.

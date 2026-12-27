@@ -1629,6 +1629,53 @@ test('agent/pre-step admitted batch ids protect every current user message on a 
       '[子代理消息]\n同回合新中继一\n[Image #1: pic_same_turn_first.png]\n\n[子代理消息]\n同回合新中继二\n\ntmux pane context');
     const sameInjected = JSON.stringify(sameTurn.injected);
     assert.ok(sameInjected.includes('completed') && sameInjected.includes('[Image #1: sub.png]') && !sameInjected.includes('同回合新中继一'));
+    // Same-turn human follow-up after an unfinished admitted round keeps A/tool images protected.
+    const followSignal = new AbortController();
+    const followReminder = notice('m_follow_reminder');
+    await preStep(30, followSignal.signal, [aSub]);
+    await preStep(30, followSignal.signal, [leadHuman, followReminder]);
+    const follow = await stream('sess_batch_follow', followSignal.signal,
+      [oldRelay, aSub, toolCall, toolImage, leadHuman, followReminder]);
+    assert.deepEqual([...follow.reads].sort(), ['pic_human', 'pic_sub', 'pic_tool']);
+    assert.equal(follow.text, `同批真人正文\n[Image #1: pic_human.png]\n\n${reminder}`);
+    assert.deepEqual(turns.at(-1).input.map(part => part.type), ['text', 'image']);
+    const followInjected = JSON.stringify(follow.injected);
+    assert.equal((followInjected.match(/"type":"input_image"/g) ?? []).length, 2);
+    assert.ok(followInjected.includes('旧中继正文') && followInjected.includes('[Image #1: pic_old.png]')
+      && !followInjected.includes('同批真人正文'));
+    // A same-turn human supplement followed by more tools stays one protected round without resending B.
+    const continued = await stream('sess_batch_follow_continue', followSignal.signal,
+      [oldRelay, aSub, toolCall, toolImage, leadHuman, followReminder, chainToolCall, chainToolImage]);
+    assert.deepEqual([...continued.reads].sort(), ['pic_chain_tool', 'pic_human', 'pic_sub', 'pic_tool']);
+    assert.equal(continued.text, 'Continue the conversation from the replayed history above.');
+    const continuedInjected = JSON.stringify(continued.injected);
+    assert.equal((continuedInjected.match(/"type":"input_image"/g) ?? []).length, 4);
+    assert.equal(continuedInjected.split('同批真人正文').length - 1, 1);
+    // A completed answer stays a boundary: B alone is current and A's image is history only.
+    const doneFollow = await stream('sess_batch_follow_done', followSignal.signal,
+      [aSub, { role: 'assistant', content: [{ type: 'text', text: 'done' }] }, leadHuman, followReminder]);
+    assert.deepEqual(doneFollow.reads, ['pic_human']);
+    assert.equal((JSON.stringify(doneFollow.injected).match(/"type":"input_image"/g) ?? []).length, 0);
+    // An unadmitted plugin-context image between admitted humans stays history and is never read.
+    const pluginContext = { id: 'm_plugin_context', role: 'user', source: { kind: 'plugin-context' },
+      content: [{ type: 'text', text: '插件上下文' }, imageBlock('pic_plugin_context')] };
+    const pluginBlocked = await stream('sess_batch_plugin_context', followSignal.signal,
+      [aSub, pluginContext, leadHuman]);
+    assert.deepEqual(pluginBlocked.reads, ['pic_human']);
+    assert.equal((JSON.stringify(pluginBlocked.injected).match(/"type":"input_image"/g) ?? []).length, 0);
+    assert.ok(JSON.stringify(pluginBlocked.injected).includes('[Image #1: pic_plugin_context.png]'));
+    // A recognized reminder between admitted humans still joins the current tail.
+    const keptReminder = await stream('sess_batch_reminder_between', followSignal.signal,
+      [aSub, notice('m_between_reminder'), leadHuman]);
+    assert.deepEqual([...keptReminder.reads].sort(), ['pic_human', 'pic_sub']);
+    // A new signal cannot inherit A's admission; B alone stays current and A's image stays history.
+    await preStep(33, new AbortController().signal, [aSub]);
+    const signalSplit = new AbortController();
+    await preStep(33, signalSplit.signal, [leadHuman, followReminder]);
+    const split = await stream('sess_batch_follow_signal', signalSplit.signal,
+      [aSub, toolCall, toolImage, leadHuman, followReminder]);
+    assert.deepEqual(split.reads, ['pic_human']);
+    assert.equal((JSON.stringify(split.injected).match(/"type":"input_image"/g) ?? []).length, 0);
     await env.adapters[0].adapter.dispose?.();
     env.dispose();
   } finally {

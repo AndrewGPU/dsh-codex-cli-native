@@ -10,11 +10,13 @@ import https from 'node:https';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { raceAbort } from './abort.js';
 import { CODEX_CLIENT_NAME } from './rpc.js';
 import { imageResizeNotice } from './image-coord.js';
 
 const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_MCP_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_IMAGE_FORMAT_TIMEOUT_MS = 30_000;
 const MAX_RELAY_BODY_BYTES = 32 * 1024 * 1024;
 const MIN_SCATTER_RELAY_BYTES = 256 * 1024;
 const MAX_SCATTER_RELAY_CHUNKS = 1024;
@@ -825,10 +827,21 @@ function readonlyAttachmentText(kind, attachment, attachments, mapHostPath, fall
   return `[${label}${located}]`;
 }
 
-async function formatMcpContent(result, { attachments, signal, additionalContexts, imageDetail, mapHostPath } = {}) {
+// A native DSH user-message image is an attachment reference only: offloaded images stay
+// placeholders, and MCP-style data/url/blob blocks keep their conservative text fallback.
+function isNativeUserImageBlock(block) {
+  const attachment = block?.attachment;
+  if (block?.offloaded === true || !attachment || typeof attachment !== 'object') return false;
+  if (typeof attachment.attachmentId !== 'string' || !attachment.attachmentId.trim()) return false;
+  return [block, attachment].every(value =>
+    value.data === undefined && value.url === undefined && value.blob === undefined);
+}
+
+async function formatMcpContent(result, { attachments, signal, additionalContexts, imageDetail, mapHostPath, imageDeadlineAt } = {}) {
   const items = [];
   let imageBytes = 0;
   let omittedDataImage = false;
+  let imageReadSignal = null;
   const imageFallbackText = (block, fallback) => {
     signal?.throwIfAborted?.();
     if (!block.attachment) return fallback;
@@ -843,6 +856,43 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
     imageBytes += data.length;
     if (notice) items.push({ type: 'text', text: notice });
     items.push({ type: 'image', data, mimeType });
+  };
+  // One read path for main and additional-context images; callers keep their own fallback.
+  const readAttachmentImage = async (block, mimeType) => {
+    try {
+      signal?.throwIfAborted?.();
+      if (!imageReadSignal) {
+        const remainingMs = (imageDeadlineAt ?? Infinity) - performance.now();
+        const timeoutMs = Math.min(MAX_IMAGE_FORMAT_TIMEOUT_MS, Math.floor(remainingMs / 2));
+        if (!(timeoutMs > 0)) return null;
+        const timeoutSignal = AbortSignal.timeout(timeoutMs);
+        imageReadSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+      }
+      if (imageReadSignal.aborted) return null;
+      const req = await raceAbort(Promise.resolve(attachments.readImageRequest(
+        block.attachment,
+        imageDetail === 'low'
+          ? requestImageTarget(512, 512, 262_144)
+          : requestImageTarget(2048, 2048, 1_048_576),
+        imageReadSignal,
+      )), imageReadSignal);
+      signal?.throwIfAborted?.();
+      const bytes = req?.data;
+      const data = bytes
+        ? (bytes instanceof Uint8Array
+          ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+          : Buffer.from(bytes)).toString('base64')
+        : '';
+      if (!data) return null;
+      return {
+        data,
+        mimeType: text(req?.mediaType) ? req.mediaType : mimeType,
+        notice: imageResizeNotice(block.attachment, req?.width, req?.height),
+      };
+    } catch (err) {
+      if (signal?.aborted) throw signal.reason ?? err;
+      return null;
+    }
   };
 
   if (Array.isArray(result?.content)) {
@@ -895,32 +945,10 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
           } else if (imageBytes >= MAX_MCP_INLINE_IMAGE_BYTES) {
             items.push({ type: 'text', text: imageFallbackText(block, '[image omitted: inline size budget exceeded]') });
           } else {
-            try {
-              const req = await attachments.readImageRequest(
-                block.attachment,
-                imageDetail === 'low'
-                  ? requestImageTarget(512, 512, 262_144)
-                  : requestImageTarget(2048, 2048, 1_048_576),
-                signal,
-              );
-              signal?.throwIfAborted?.();
-              const bytes = req?.data;
-              const resolvedData = bytes
-                ? (bytes instanceof Uint8Array
-                  ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-                  : Buffer.from(bytes)).toString('base64')
-                : '';
-              const resolvedMime = text(req?.mediaType) ? req.mediaType : mimeType;
-              if (resolvedData) {
-                const notice = imageBytes + resolvedData.length <= MAX_MCP_INLINE_IMAGE_BYTES
-                  ? imageResizeNotice(block.attachment, req?.width, req?.height)
-                  : '';
-                pushImage(resolvedData, resolvedMime, block, notice);
-              } else {
-                items.push({ type: 'text', text: imageFallbackText(block, '[image unavailable]') });
-              }
-            } catch (err) {
-              if (signal?.aborted) throw signal.reason ?? err;
+            const resolved = await readAttachmentImage(block, mimeType);
+            if (resolved) {
+              pushImage(resolved.data, resolved.mimeType, block, resolved.notice);
+            } else {
               items.push({ type: 'text', text: imageFallbackText(block, '[image unavailable]') });
             }
           }
@@ -984,19 +1012,36 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
         || Reflect.ownKeys(structured).every(key => ['type', 'data', 'url', 'blob', 'resource', 'attachment', 'mimeType', 'mediaType'].includes(key))
       );
       let extraText = '';
+      let inlinedContextImage = false;
       if (typeof ctxBlock === 'string') {
         extraText = ctxBlock;
       } else if (Array.isArray(ctxBlock.content)) {
         const parts = [];
+        const flushParts = () => {
+          if (!parts.length) return;
+          const textValue = parts.join('\n');
+          parts.length = 0;
+          if (textValue.trim().length > 0) items.push({ type: 'text', text: textValue });
+        };
+        const isUserMessage = ctxBlock.role === 'user';
         for (const block of ctxBlock.content) {
           if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text);
           else if (block?.type === 'file') {
             parts.push(readonlyAttachmentText('file', block.attachment, attachments, mapHostPath));
           } else if (block?.type === 'image') {
-            // Mark the image's presence without ever inlining its data (base64 would flood context).
+            // Keep the existing marker (name/read-only path) before any inlined image.
             parts.push(readonlyAttachmentText('image', block.attachment, attachments, mapHostPath));
-          }
-          else if (block?.type === 'resource') {
+            if (isUserMessage && isNativeUserImageBlock(block)
+              && typeof attachments?.readImageRequest === 'function'
+              && imageBytes < MAX_MCP_INLINE_IMAGE_BYTES) {
+              const resolved = await readAttachmentImage(block, 'image/png');
+              if (resolved && imageBytes + resolved.data.length <= MAX_MCP_INLINE_IMAGE_BYTES) {
+                flushParts();
+                pushImage(resolved.data, resolved.mimeType, block, resolved.notice);
+                inlinedContextImage = true;
+              }
+            }
+          } else if (block?.type === 'resource') {
             // Blank text or a data URL stays absent so an outer text/output/structuredContent
             // fallback keeps its existing priority.
             const resourceText = readableResourceText(block);
@@ -1015,7 +1060,7 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
         extraText = extractResultText(ctxBlock);
       }
       let hasExtraText = typeof extraText === 'string' && extraText.trim().length > 0;
-      if (!hasExtraText && typeof ctxBlock === 'object') {
+      if (!hasExtraText && typeof ctxBlock === 'object' && !inlinedContextImage) {
         if (typeof ctxBlock.text === 'string' && ctxBlock.text.trim()) extraText = ctxBlock.text;
         else if (typeof ctxBlock.output === 'string' && ctxBlock.output.trim()) extraText = ctxBlock.output;
         else if (structuredMedia) {
@@ -1520,6 +1565,7 @@ export function createBridge({
   }
 
   async function handleMcpToolCall(route, params, reqAbortSignal, stepAtRequest) {
+    const toolStartedAt = performance.now();
     if (stepAtRequest == null || route.step !== stepAtRequest) {
       // Idle, or this POST's step was replaced before the body or an earlier batch item finished.
       // Refuse before hooks and before any tool refresh so the replacement turn is not touched.
@@ -1571,6 +1617,9 @@ export function createBridge({
       : {};
     const agent = step?.agent ?? (route.sessionId ? resolveAgent?.(route.sessionId) : undefined);
     const signal = step?.signal ? AbortSignal.any([reqAbortSignal, step.signal]) : reqAbortSignal;
+    const toolTimeoutMs = Number.isSafeInteger(route.toolTimeoutMs) && route.toolTimeoutMs > 0
+      ? route.toolTimeoutMs
+      : DEFAULT_TOOL_TIMEOUT_MS;
     stats.mcpCalls++;
     step?.onActivity?.();
     onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'start' });
@@ -1593,9 +1642,6 @@ export function createBridge({
         if (route.step !== step) throw new Error('MCP tool call was cancelled.');
         return toolsSvc.execute(execInput);
       };
-      const timeoutMs = Number.isSafeInteger(route.toolTimeoutMs) && route.toolTimeoutMs > 0
-        ? route.toolTimeoutMs
-        : DEFAULT_TOOL_TIMEOUT_MS;
       let timer = null;
       let onSignalAbort = null;
       try {
@@ -1610,7 +1656,7 @@ export function createBridge({
           timer = setTimeout(() => {
             callAbort.abort();
             reject(new Error('MCP tool call timed out.'));
-          }, timeoutMs);
+          }, toolTimeoutMs);
           timer.unref?.();
           if (signal) {
             onSignalAbort = () => {
@@ -1685,6 +1731,7 @@ export function createBridge({
         signal,
         additionalContexts: attempt.additionalContexts,
         imageDetail: route.imageDetail,
+        imageDeadlineAt: toolStartedAt + toolTimeoutMs,
       });
       if (isError && isCapabilityNotSelected(attempt.settled, extractResultText(attempt.settled))) {
         const hintText = CAPABILITY_NOT_SELECTED_HINT.trim();

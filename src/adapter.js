@@ -1,9 +1,10 @@
 // Stable Codex app-server v2 (plus opt-in experimentalApi for DSH dynamicTools).
 // The host owns launching and isolating the CLI.
 import crypto, { createHash } from 'node:crypto';
-import { types } from 'node:util';
+import { isDeepStrictEqual, types } from 'node:util';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { raceAbort } from './abort.js';
 // Optional host helpers differ across DSH 0.2.x / 0.3.x peers: import the namespace and probe
 // each export at call time instead of relying on a top-level named import that may not exist.
 import * as dshLlm from '@deepseek-ai/dsh-llm';
@@ -129,19 +130,6 @@ function fallbackModel(id, config) {
     ...(cw ? { context: { contextWindow: cw } } : {}),
     reasoning: { efforts: FALLBACK_REASONING_EFFORTS },
   };
-}
-
-function raceAbort(promise, signal) {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      value => { signal.removeEventListener('abort', onAbort); resolve(value); },
-      err => { signal.removeEventListener('abort', onAbort); reject(err); },
-    );
-  });
 }
 
 // Open a pooled client while still letting a cancelled turn abort startup; discard the client if it arrives late.
@@ -573,7 +561,9 @@ async function toCodexImageInput(block, { attachments, imageDetail, maxBytes, si
   if (block.attachment) {
     if (typeof attachments?.readImageRequest === 'function') {
       try {
-        const req = await attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal);
+        signal?.throwIfAborted?.();
+        const req = await raceAbort(Promise.resolve(attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal)), signal);
+        signal?.throwIfAborted?.();
         if (isValidImageResponse(req)) {
           const url = imageDataUrl(req);
           return {
@@ -658,6 +648,28 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
   if (!Array.isArray(messages)) throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
   const maxBytes = perImageMaxBytes(imageCount ?? countNonOffloadedImages(messages));
   const systemText = system ? [system] : [], history = [], imageInputs = [], imageNotices = [];
+  // Reuse only successful inline conversions of frozen, complete DSH image refs within this call.
+  let imageConversionCache;
+  const dataValue = (object, key) => {
+    const descriptor = Object.getOwnPropertyDescriptor(object, key);
+    return descriptor && Object.hasOwn(descriptor, 'value') && descriptor.enumerable ? descriptor.value : NO_DATA;
+  };
+  const reusableImageId = ref => {
+    if (!frozenRecord(ref)) return undefined;
+    const id = dataValue(ref, 'attachmentId');
+    if (typeof id !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(id)) return undefined;
+    for (const key of Reflect.ownKeys(ref)) {
+      const value = dataValue(ref, key);
+      if (value === NO_DATA) return undefined;
+      if (value === null || (typeof value !== 'object' && typeof value !== 'function')) continue;
+      if (!frozenRecord(value)) return undefined;
+      for (const nestedKey of Reflect.ownKeys(value)) {
+        const nested = dataValue(value, nestedKey);
+        if (nested === NO_DATA || (nested !== null && (typeof nested === 'object' || typeof nested === 'function'))) return undefined;
+      }
+    }
+    return id;
+  };
   for (const message of messages) {
     const { role, content, toolCallId, isError } = message ?? {};
     if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(role) || !Array.isArray(content)) {
@@ -679,7 +691,20 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
           if (block.offloaded === true) {
             parts.push(offloadedVisibleText(block.attachment, attachments, mapHostPath, false));
           } else {
-            const { image: codexImage, notice } = await toCodexImageInput(block, { attachments, imageDetail, maxBytes, signal });
+            const ref = role === 'user' && frozenRecord(block) ? ownData(block, 'attachment') : NO_DATA;
+            const reusableId = reusableImageId(ref);
+            const cached = imageConversionCache?.get(reusableId);
+            let converted;
+            if (cached && isDeepStrictEqual(cached.ref, ref)) {
+              if (signal?.aborted) throw signal.reason;
+              converted = cached.converted;
+            } else {
+              converted = await toCodexImageInput(block, { attachments, imageDetail, maxBytes, signal });
+              if (reusableId && converted.image.type === 'image') {
+                (imageConversionCache ??= new Map()).set(reusableId, { ref, converted });
+              }
+            }
+            const { image: codexImage, notice } = converted;
             const imageIndex = imageInputs.length + 1;
             imageInputs.push(codexImage);
             imageNotices.push(notice);
@@ -1046,16 +1071,15 @@ function classifyFreshTail(messages, admittedUserIds = null) {
       if (isTailContext(message, true)) continue;
       break;
     }
-    // Only an admitted subagent message enables this path; a mixed human tail without an
-    // admitted prefix before the tool round keeps the legacy extension instead.
-    if (sawSubagent && (!sawHuman || roundStart !== undefined)) {
-      if (roundStart !== undefined) {
-        return tailStart === undefined
-          ? { kind: 'tool-round', roundStart }
-          : { kind: 'tool-round', roundStart, tailStart };
-      }
-      if (tailStart !== undefined) return { kind: 'user', tailStart };
+    // An admitted subagent message enables this path; an admitted human prefix before the tool
+    // round may also split it from a later admitted human tail, while a lone human tail without
+    // an admitted prefix keeps the legacy extension instead.
+    if (roundStart !== undefined) {
+      return tailStart === undefined
+        ? { kind: 'tool-round', roundStart }
+        : { kind: 'tool-round', roundStart, tailStart };
     }
+    if (sawSubagent && !sawHuman && tailStart !== undefined) return { kind: 'user', tailStart };
   }
   let batchConfirmed = false;
   if (batchIds) {
@@ -1069,8 +1093,9 @@ function classifyFreshTail(messages, admittedUserIds = null) {
       break;
     }
   }
-  // Extend a current user message back only across the contiguous user-role run confirmed by
-  // the host for this step; an assistant/tool boundary always stops it.
+  // Extend a current user message back only across recognized reminders, tool markers and
+  // host-confirmed humans/relays; any other user message, unmarked source, or non-user
+  // boundary always stops it.
   const batchTailStart = index => {
     if (!batchIds || messages[index]?.id !== batchLastId) return index;
     let start = index;
@@ -1078,9 +1103,10 @@ function classifyFreshTail(messages, admittedUserIds = null) {
       const message = messages[i];
       if (isToolRegistryMarker(message)) continue;
       if (message?.role !== 'user') break;
-      if (batchIds.has(message.id)) start = i;
-      else if (isSubagentContextMessage(message)) break;
-      else if (message.source == null || message.source.kind === 'user') break;
+      if (batchIds.has(message.id)
+        && (message.source?.kind === 'user' || isSubagentContextMessage(message))) start = i;
+      else if (message.source == null || isSubagentContextMessage(message)
+        || !isStandaloneSystemReminder(message, batchConfirmed)) break;
     }
     return start;
   };
@@ -1498,6 +1524,7 @@ function normalizeToolSchema(schema, isRoot = true, seen = new Set(), depth = 0)
         && (v.type === 'object' || (v.properties && typeof v.properties === 'object' && !Array.isArray(v.properties))));
       if (objects.length) {
         const properties = {};
+        const firstBareAnyOf = new Map();
         let commonRequired;
         for (const variant of objects) {
           for (const [name, propertySchema] of Object.entries(variant.properties ?? {})) {
@@ -1509,11 +1536,14 @@ function normalizeToolSchema(schema, isRoot = true, seen = new Set(), depth = 0)
             // Same-named properties across union branches used to overwrite each other. Keep
             // every alternative instead: identical schemas collapse, conflicting ones merge
             // into a nested anyOf so no branch loses its accepted shape.
-            const alternatives = existing && typeof existing === 'object' && !Array.isArray(existing)
-              && Object.keys(existing).length === 1 && Array.isArray(existing.anyOf)
-              ? existing.anyOf
-              : [existing];
+            const bareAnyOf = existing && typeof existing === 'object' && !Array.isArray(existing)
+              && Object.keys(existing).length === 1 && Array.isArray(existing.anyOf);
+            const originalAnyOf = firstBareAnyOf.get(name);
+            if ((bareAnyOf && isDeepStrictEqual(existing, propertySchema))
+              || (originalAnyOf && isDeepStrictEqual(originalAnyOf, propertySchema))) continue;
+            const alternatives = bareAnyOf ? existing.anyOf : [existing];
             if (alternatives.some(alt => stableJson(alt) === stableJson(propertySchema))) continue;
+            if (bareAnyOf && !firstBareAnyOf.has(name)) firstBareAnyOf.set(name, existing);
             properties[name] = { anyOf: [...alternatives, propertySchema] };
           }
           const required = Array.isArray(variant.required) ? variant.required : [];
@@ -2767,7 +2797,8 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
           contentItems.push({ type: 'inputText', text: offloadedVisibleText(block.attachment, attachments, mapHostPath, true) });
         } else if (block.attachment && typeof attachments?.readImageRequest === 'function') {
           try {
-            const req = await attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal);
+            signal?.throwIfAborted?.();
+            const req = await raceAbort(Promise.resolve(attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal)), signal);
             signal?.throwIfAborted?.();
             if (!isValidImageResponse(req)) throw codedError('Invalid image attachment response.', 'CODEX_REQUEST_REJECTED');
             const imageUrl = imageDataUrl(req);
@@ -3584,8 +3615,6 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                   ...(effectiveEffort !== undefined ? { effort: effectiveEffort } : {}),
                   ...(prefs.reasoningSummary !== 'auto' ? { summary: prefs.reasoningSummary } : {}),
                 }));
-                // Abort may fire synchronously inside request(), before raceAbort can subscribe.
-                if (signal.aborted) resumed.catch(() => {});
                 turn = (await raceAbort(resumed, signal))?.turn;
               } catch (err) {
                 // Only an explicit pre-send rejection may open a fresh thread. STREAM_CLOSED and
@@ -3693,8 +3722,6 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                     expectedTurnId,
                     input: extraSerialized.input,
                   }));
-                  // Keep a sink: raceAbort does not subscribe once the signal is already aborted.
-                  sent.catch(() => {});
                   const receipt = await raceAbort(sent, signal);
                   if (receipt?.turnId !== expectedTurnId) throw badProtocol('turn/steer without a matching turn id');
                 } catch (error) {

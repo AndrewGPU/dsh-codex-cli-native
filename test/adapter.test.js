@@ -6959,14 +6959,17 @@ test('dynamicTools keeps every same-named root union property alternative and th
     },
   });
   const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client });
+  const anyOf = (...types) => ({ anyOf: types.map(type => ({ type })) });
+  const branch = (properties, required) => ({ type: 'object', properties, required });
   const tools = [{
     name: 'union_tool',
     description: 'Union',
     parameters: {
       oneOf: [
-        { type: 'object', properties: { target: { type: 'string' }, a: { type: 'number' } }, required: ['target', 'a'] },
-        { type: 'object', properties: { target: { type: 'number' }, b: { type: 'boolean' } }, required: ['target'] },
-        { type: 'object', properties: { target: { type: 'number' }, c: { type: 'string' } }, required: ['target'] },
+        branch({ target: { type: 'string' }, a: { type: 'number' }, mode: anyOf('string', 'number'), shape: anyOf('string', 'number') }, ['target', 'a']),
+        branch({ target: { type: 'number' }, b: { type: 'boolean' }, mode: anyOf('string', 'number'), shape: anyOf('string', 'boolean') }, ['target']),
+        branch({ target: { type: 'number' }, c: { type: 'string' }, mode: { type: 'boolean' } }, ['target']),
+        branch({ target: { type: 'number' }, d: { type: 'number' }, mode: anyOf('string', 'number') }, ['target']),
       ],
     },
   }];
@@ -6977,9 +6980,12 @@ test('dynamicTools keeps every same-named root union property alternative and th
     type: 'object',
     properties: {
       target: { anyOf: [{ type: 'string' }, { type: 'number' }] },
+      mode: { anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }] },
+      shape: { anyOf: [{ type: 'string' }, { type: 'number' }, { anyOf: [{ type: 'string' }, { type: 'boolean' }] }] },
       a: { type: 'number' },
       b: { type: 'boolean' },
       c: { type: 'string' },
+      d: { type: 'number' },
     },
     required: ['target'],
   });
@@ -9501,4 +9507,58 @@ test('usage.modelContextWindow only fills missing live capacity for the same pro
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('serialize reuses equal frozen user image refs within one call only', async () => {
+  const id = 'sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd';
+  const freeze = value => {
+    if (value && typeof value === 'object') for (const child of Object.values(value)) freeze(child);
+    return Object.freeze(value);
+  };
+  const base = freeze(imageRef({ attachmentId: id, name: 'dup.png', coordinateSpace: { width: 1440, height: 900 } }));
+  const copy = freeze({ ...base, coordinateSpace: { ...base.coordinateSpace } });
+  let reads = 0;
+  const mocks = [];
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open: async () => { const mock = answeringMockClient(); mocks.push(mock); return mock.client; },
+    getAttachments: () => ({ async readImageRequest() {
+      reads++;
+      return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]), width: 1610, height: 1006 };
+    } }),
+  });
+  const input = () => mocks.flatMap(mock => mock.requests).filter(request => request.method === 'turn/start').at(-1).params.input;
+  const messages = freeze([{ role: 'user', content: [imageBlock(base), imageBlock(copy)] }]);
+  await collect(adapter.stream(baseOptions({ messages })));
+  assert.equal(reads, 1);
+  assert.equal(input()[0].text, '[Image #1: dup.png]\n[Image #2: dup.png]');
+  assert.equal(input().filter(part => part.type === 'image').length, 2);
+  await collect(adapter.stream(baseOptions({ messages })));
+  assert.equal(reads, 2, 'a new serialize call starts with an empty cache');
+  const moved = freeze({ ...base, coordinateSpace: { width: 2000, height: 1200 } });
+  await collect(adapter.stream(baseOptions({ messages: freeze([{ role: 'user', content: [imageBlock(base), imageBlock(moved)] }]) })));
+  assert.equal(reads, 4, 'a different coordinate space is not reused');
+  await adapter.dispose();
+});
+
+test('pending user image read cancels promptly and consumes a late rejection', { timeout: 2000 }, async () => {
+  const ac = new AbortController(), read = Promise.withResolvers(), started = Promise.withResolvers();
+  const mock = answeringMockClient();
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open: async () => mock.client,
+    getAttachments: () => ({
+      readImageRequest() { started.resolve(); return read.promise; },
+    }),
+  });
+  try {
+    const run = collect(adapter.stream(baseOptions({
+      signal: ac.signal,
+      messages: [{ role: 'user', content: [imageBlock(imageRef({ attachmentId: 'pending', name: 'pending.png' }))] }],
+    })));
+    await started.promise;
+    ac.abort();
+    await assert.rejects(run, { code: 'CODEX_TURN_INTERRUPTED' });
+    assert.equal(mock.requests.some(request => request.method === 'turn/start'), false);
+    read.reject(new Error('late read failure'));
+    await new Promise(resolve => setImmediate(resolve));
+  } finally { await adapter.dispose(); }
 });

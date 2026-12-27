@@ -216,8 +216,11 @@ function createStepTracker(ctx) {
             const priorIds = continuation ? previousAdmission.ids : [];
             const priorHuman = Boolean(continuation && previousAdmission.human === true);
             if (realIds.length > 0) {
-              // Same-turn pure-context ids admitted earlier in this turn precede the human request.
-              const ids = [...(priorHuman ? [] : priorIds), ...contextIds, ...realIds];
+              // Keep ids admitted earlier in the same turn/signal so an unfinished round that
+              // already carried a human request stays protected when a later human request
+              // arrives. Re-admitted ids move to the end instead of accumulating duplicates.
+              const fresh = new Set([...contextIds, ...realIds]);
+              const ids = [...priorIds.filter(id => !fresh.has(id)), ...fresh];
               admissionSteps.set(agent, { signal, turn, ids, human: true });
             } else if (contextIds.length > 0) {
               // Keep pure subagent-input chains in host order, but once a human was admitted keep
