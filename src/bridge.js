@@ -1680,6 +1680,7 @@ export function createBridge({
       }
     };
 
+    let mcpSuccess = false;
     try {
       let attempt = await invokeOnce(dshName, args);
       let didDeferActivate = false;
@@ -1750,12 +1751,14 @@ export function createBridge({
         }
         if (!appended) content.push({ type: 'text', text: CAPABILITY_NOT_SELECTED_HINT.slice(1) });
       }
+      mcpSuccess = !isError;
       return { content, ...(isError ? { isError: true } : {}) };
     } catch (err) {
       onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'end' });
       const message = err instanceof Error ? err.message : String(err);
       return { content: [{ type: 'text', text: message || 'Tool execution failed.' }], isError: true };
     } finally {
+      try { step?.recordMcpResult?.(mcpSuccess); } catch { /* observational only */ }
       step?.onToolEnd?.();
     }
   }

@@ -24,7 +24,14 @@ export const PROVIDER = 'codex-cli-native';
 const loginMessage = 'Sign in or configure credentials in your local official Codex CLI (ChatGPT subscription, API key, or custom model_provider), then refresh models.';
 const plans = new Set('free go plus pro prolite promax team self_serve_business_prolite self_serve_business_usage_based business ent26 enterprise_cbp_automation enterprise_cbp_usage_based enterprise edu edu_plus edu_pro sci sci_plus unknown'.split(' '));
 const text = value => typeof value === 'string' && value.length > 0;
-const retryPolicy = Object.freeze({ mode: 'normal', maxRetries: 0, retryableCodes: Object.freeze(['TRANSPORT']), initialDelayMs: 500, maxDelayMs: 500, jitterRatio: 0 });
+const retryPolicy = Object.freeze({
+  mode: 'normal',
+  maxRetries: 3,
+  retryableCodes: Object.freeze(['CODEX_PLUGIN_INTERRUPTED_UNSENT']),
+  initialDelayMs: 2_000,
+  maxDelayMs: 8_000,
+  jitterRatio: 0,
+});
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 // Upper bound of the configured wait for a step's usage notification (see toolUsageWaitMs).
 const MAX_TOOL_USAGE_WAIT_MS = 1_500;
@@ -651,6 +658,50 @@ const toolReplyUnconfirmed = delivered => codedError(
     : 'Codex did not confirm delivery of a tool reply. The turn was not retried; check pending input and tool results before continuing.',
   'CODEX_TOOL_REPLY_UNCONFIRMED',
 );
+const pluginInterruptedUnsent = () => codedError(
+  '插件停止或重载，当前请求尚未投递，可安全重试。',
+  'CODEX_PLUGIN_INTERRUPTED_UNSENT',
+);
+
+// Validate only the current boundary. Historical assistant/tool rounds are allowed, but a
+// second adjacent user message is ambiguous without an admission record and stays closed.
+function isRetrySafeSystemContext(message) {
+  if (message?.role === 'system' && message.source?.kind === 'system-prompt') {
+    return Array.isArray(message.content)
+      && message.content.every(block => block?.type === 'text' && typeof block.text === 'string');
+  }
+  return isStandaloneSystemReminder(message);
+}
+
+function isRetrySafeCurrentInput(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return false;
+  let index = messages.length - 1;
+  while (index >= 0 && isRetrySafeSystemContext(messages[index])) index--;
+  const current = messages[index];
+  if (!current || current.role !== 'user' || (current.source?.kind && current.source.kind !== 'user')) return false;
+  if (!Array.isArray(current.content) || current.content.length === 0
+    || current.content.some(block => block?.type !== 'text' || typeof block.text !== 'string')) return false;
+  index--;
+  while (index >= 0 && isRetrySafeSystemContext(messages[index])) index--;
+  const previous = messages[index];
+  if (isToolRegistryMarker(previous) || previous?.role === 'user') return false;
+  if (previous && (previous.role !== 'assistant'
+    || (Array.isArray(previous.content) && previous.content.some(block => block?.type === 'tool-call')))) return false;
+  return true;
+}
+
+function retrySafeInput(optionsMessages, stepLease) {
+  if (!isRetrySafeCurrentInput(optionsMessages)) return false;
+  if (!stepLease) return true;
+  if (Array.isArray(stepLease.admittedUserIds) && stepLease.admittedUserIds.length > 1) return false;
+  const agent = stepLease.agent;
+  if (!agent) return false;
+  const session = agent.session;
+  if (!session || typeof session.deriveMessages !== 'function') return false;
+  let rawMessages;
+  try { rawMessages = session.deriveMessages(); } catch { return false; }
+  return isRetrySafeCurrentInput(rawMessages);
+}
 
 function splitOversizedHistory(history, itemStrings) {
   let recentChars = 2; // "[]"
@@ -2912,7 +2963,7 @@ function closeThroughBridge(opened, bridge, routeToken, relayUpstream) {
   };
 }
 
-export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null, enterStep = null, mapHostPath = null, onModelsUpdated = null, toolBatchSettleMs = 40, toolBatchMaxMs = 300, toolUsageWaitMs = 0 }) {
+export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAttachments, bridge = null, enterStep = null, mapHostPath = null, onModelsUpdated = null, toolBatchSettleMs = 40, toolBatchMaxMs = 300, toolUsageWaitMs = 0 }) {
   let cache, lastGood, shared, sharedKey; // Only successful metadata, never authority to generate.
   let catalogEpoch = 0;
   let disposed = false;
@@ -2951,6 +3002,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
   const WARM_MAX = 2;
   const WARM_TTL_MS = 90_000;
   const warmPool = new Map();
+  const parkedClosing = new Map();
   async function closeWarmClient(client) { if (client) await client.close().catch(() => {}); }
   function takeWarm(key) {
     const entry = warmPool.get(key);
@@ -3034,29 +3086,38 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
     return entry;
   }
 
+  async function closeParked(sessionId) {
+    const previous = parkedClosing.get(sessionId);
+    const entry = takeParked(sessionId);
+    if (!entry) return previous;
+    const current = closeEntry(entry);
+    const closing = previous ? Promise.allSettled([previous, current]).then(() => {}) : current;
+    parkedClosing.set(sessionId, closing);
+    try { await closing; } finally {
+      if (parkedClosing.get(sessionId) === closing) parkedClosing.delete(sessionId);
+    }
+  }
+
   async function parkSession(sessionId, entry) {
     if (disposed || entry.mail.isClosed() || entry.mail.hasFailure()) {
       await closeEntry(entry);
       return false;
     }
     const toClose = [];
-    if (parked.has(sessionId)) toClose.push(takeParked(sessionId));
+    if (parked.has(sessionId)) toClose.push(closeParked(sessionId));
     while (parked.size >= MAX_PARKED) {
       const oldestId = parked.keys().next().value;
-      toClose.push(takeParked(oldestId));
+      toClose.push(closeParked(oldestId));
     }
     const timer = setTimeout(() => {
       if (parked.get(sessionId) !== entry) return;
-      takeParked(sessionId);
-      void closeEntry(entry);
+      void closeParked(sessionId);
     }, PARK_TTL_MS);
     timer.unref?.();
     entry.timer = timer;
     entry.mail.setClosedCallback(() => {
       if (parked.get(sessionId) !== entry) return;
-      takeParked(sessionId);
-      entry.mail.dispose();
-      void entry.client.close().catch(() => {});
+      void closeParked(sessionId);
     });
     if (entry.fingerprint.parkedSnapshots) {
       entry.snapshotDeadline = performance.now() + SNAPSHOT_TTL_MS;
@@ -3064,7 +3125,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       entry.snapshotTimer.unref?.();
     }
     parked.set(sessionId, entry);
-    if (toClose.length) await Promise.allSettled(toClose.map(closeEntry));
+    if (toClose.length) await Promise.allSettled(toClose);
     return true;
   }
 
@@ -3147,14 +3208,14 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
     }
     dispose() {
       disposed = true;
-      const closing = [];
-      for (const sessionId of [...parked.keys()]) closing.push(closeEntry(takeParked(sessionId)));
+      const closing = [...parkedClosing.values()];
+      for (const sessionId of [...parked.keys()]) closing.push(closeParked(sessionId));
       closing.push(...drainWarmPool());
       return Promise.allSettled(closing).then(() => {});
     }
     async disposeSession(sessionId) {
       if (typeof sessionId !== 'string' || !sessionId) return;
-      await closeEntry(takeParked(sessionId));
+      await closeParked(sessionId);
     }
     providerInfo() { return { id: PROVIDER, name: 'Codex CLI Native' }; }
     providerRetryPolicy() { return retryPolicy; }
@@ -3415,11 +3476,37 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           stepLease.bindSteer(async (message, isCurrent) => {
             if (steerSealed || leaseReleased || signal.aborted || !message || message.role !== 'user' || !Array.isArray(message.content)) return false;
             if (ownerMail.isClosed() || ownerMail.hasFailure() || ownerMail.currentTurnId?.() !== expectedTurnId) return false;
+            // dsh-llm projects durable files before every ordinary dispatch.  Use that same
+            // optional helper for a live steer so the wire input and the parked prefix digest
+            // describe the same message.  Older hosts without the helper keep the old path.
+            let steerMessage = message;
+            if (typeof dshLlm.projectFilesToText === 'function'
+              && message.content.some(block => block?.type === 'file')) {
+              try {
+                const projected = dshLlm.projectFilesToText([message], ref => {
+                  const path = attachmentReadonlyPath({ type: 'file', attachment: ref }, attachments, mapHostPath);
+                  return path || undefined;
+                });
+                steerMessage = projected?.[0] ?? message;
+              } catch { /* retain the original host message on projection failure */ }
+            }
+            const inputModalities = streamModels?.get(model)?.inputModalities;
+            const textOnlyModel = Array.isArray(inputModalities) && !inputModalities.includes('image');
+            if (textOnlyModel && message.content.some(block => block?.type === 'image')) {
+              if (typeof dshLlm.projectImagesForTextModel !== 'function') return false;
+              try {
+                const projected = dshLlm.projectImagesForTextModel([steerMessage]);
+                const projectedMessage = projected?.[0];
+                if (!projectedMessage || !Array.isArray(projectedMessage.content)
+                  || projectedMessage.content.some(block => block?.type === 'image')) return false;
+                steerMessage = projectedMessage;
+              } catch { return false; }
+            }
             let serialized;
             steerPrepare ??= new AbortController();
             const prepareSignal = AbortSignal.any([signal, steerPrepare.signal]);
             try {
-              serialized = await raceAbort(serialize({ messages: [message], system: '' }, {
+              serialized = await raceAbort(serialize({ messages: [steerMessage], system: '' }, {
                 attachments,
                 imageDetail: prefs.imageDetail,
                 hasTools,
@@ -3446,7 +3533,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
                 failUnconfirmed();
                 return false;
               }
-              steered.push(message);
+              steered.push(steerMessage);
               return true;
             } catch (error) {
               // unsent and explicit RPC rejection cannot have applied input; keep the
@@ -3596,11 +3683,14 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
       let warmClientClosed = false;
       let recycled = false;
       let terminalFailure;
+      let freshPreDispatch = false;
       try {
         resetIdle();
         signal.throwIfAborted();
 
-        if (sessionId && !auxiliaryPurpose && parked.has(sessionId)) {
+        const parkedSession = sessionId && !auxiliaryPurpose ? parked.get(sessionId) : undefined;
+        freshPreDispatch = !auxiliaryPurpose && !parkedSession;
+        if (parkedSession) {
           const carry = { reuse: undefined };
           const candidate = takeParked(sessionId, carry);
           const candidateRelayActive = Boolean(useBiliRelay && candidate.client?.routeToken && candidate.client.relayUpstream === true);
@@ -3954,6 +4044,7 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
           client = acquired.client;
           if (!prepared.replayTail) ({ developerInstructions, input } = prepared.serialized);
           signal.throwIfAborted();
+          lifetimeSignal?.throwIfAborted?.();
           if (warmPath) {
             warmClient = client;
             warmClientKey = acquired.warmKey;
@@ -4060,6 +4151,10 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
             : (client.config?.serviceTier && client.config.serviceTier !== 'default'
               ? null
               : undefined);
+          // A thread/start write has side effects too: once attempted, a lifetime
+          // interruption is never eligible for a replayable unsent code.
+          lifetimeSignal?.throwIfAborted?.();
+          freshPreDispatch = false;
           let r = await requestThreadStart(client, {
             model,
             developerInstructions,
@@ -4374,6 +4469,22 @@ export function createAdapter(LlmAdapter, { open, getAttachments, bridge = null,
         if (typeof error?.message === 'string' && error.message.includes('unsupported interactive action')) throw badAction('unsupported interactive action request');
         if (error?.inputErrorCode === 'input_too_large') {
           throw codedError('Codex input exceeded CLI length limit. Compact or shorten the conversation before trying again.', 'CONTEXT_WINDOW_EXCEEDED');
+        }
+        // Only a fresh, text-only request that never reached thread/start or turn/start may be
+        // retried by the host's llm-retry plugin. A lifetime interruption that fails the gate
+        // remains the ordinary non-replayable code instead of leaking an AbortError as UNKNOWN.
+        const lifetimeInterrupted = lifetimeSignal?.aborted === true && error === lifetimeSignal.reason;
+        if (error?.code === 'CODEX_PLUGIN_INTERRUPTED' || lifetimeInterrupted) {
+          const retryGate = !options.signal?.aborted
+            && freshPreDispatch
+            && !auxiliaryPurpose
+            && !hasTools
+            && steered.length === 0
+            && retrySafeInput(options.messages, stepLease);
+          if (retryGate) throw pluginInterruptedUnsent();
+          if (lifetimeInterrupted) {
+            throw codedError('插件停止或重载导致连接中断；本轮已停止且未自动重试或重放，请核对已执行操作后继续。', 'CODEX_PLUGIN_INTERRUPTED');
+          }
         }
         throw error;
       }

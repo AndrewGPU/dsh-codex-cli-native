@@ -1,4 +1,5 @@
 import { LlmAdapter } from '@deepseek-ai/dsh-llm';
+import * as DshLlm from '@deepseek-ai/dsh-llm';
 import Schema from '@deepseek-ai/schemastery';
 import { createAdapter, isAccountReady, isAdmittedContextMessage, isSubagentContextMessage, PROVIDER, readAccount } from './src/adapter.js';
 import { createBridge } from './src/bridge.js';
@@ -88,7 +89,7 @@ async function status(open, signal, refreshModels, bridge) {
     if (bridge && bridgePrefs) {
       const st = bridge.status(bridgePrefs.billionContextOrigin);
       const mcpState = bridgePrefs.mcpBridge
-        ? (bridge.hasTools() ? (st.listening ? `已启用（127.0.0.1:${st.port}，已调用 ${st.stats.mcpCalls} 次）` : '已启用（按需启动）') : '已配置（等待 DSH tools 服务）')
+        ? (bridge.hasTools() ? (st.listening ? `已启用（127.0.0.1:${st.port}，插件全局累计受理 ${st.stats.mcpCalls} 次）` : '已启用（按需启动）') : '已配置（等待 DSH tools 服务）')
         : '已关闭（使用 dynamicTools）';
       lines.push(`反向 MCP 桥接：${mcpState}`);
       if (transport === 'websocket') {
@@ -128,6 +129,10 @@ const STEP_LABELS = {
 };
 
 const SETTLEMENT_OMISSION_TEXT = 'It sent you a message just before finishing, so its closing message is omitted.';
+const boundContextSummary = typeof DshLlm.boundContextSummary === 'function'
+  ? DshLlm.boundContextSummary
+  : undefined;
+const OFFICIAL_COMPLETED_SUMMARY = /^Background subagent ((?:[a-z][a-z0-9-]{0,31})(?:\/[a-z][a-z0-9-]{0,31})*|(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) finished and will do no further work unless you send it more\.$/u;
 const isHostSnapshotMessage = message => message?.source?.kind === 'runtime-context'
   || (message?.source?.kind === 'time-context' && message?.source?.form === 'snapshot');
 /** True only for the host's standard no-closing-body settlement notice. */
@@ -139,8 +144,15 @@ function isStandardOmittedSettlement(message) {
     || typeof source?.senderSessionId !== 'string' || !source.senderSessionId
     || typeof source?.summary !== 'string' || !source.summary) return false;
   const content = message.content;
+  const summary = content?.[0]?.text;
+  const exactSummary = summary === source.summary;
+  const boundedOfficialSummary = typeof summary === 'string'
+    && typeof boundContextSummary === 'function'
+    && OFFICIAL_COMPLETED_SUMMARY.test(summary)
+    && boundContextSummary(summary) === source.summary;
   return Array.isArray(content) && content.length === 2
-    && content[0]?.type === 'text' && content[0].text === source.summary
+    && content[0]?.type === 'text' && typeof summary === 'string'
+    && (exactSummary || boundedOfficialSummary)
     && content[1]?.type === 'text' && content[1].text === SETTLEMENT_OMISSION_TEXT;
 }
 /** A committed, successful non-empty assistant answer (not a tool-call step). */
@@ -295,7 +307,7 @@ function createStepTracker(ctx) {
             previous.signal = signal;
           } else {
             // A new turn starts a fresh measurement.
-            meters.set(agent, { turn, signal, startedAt: performance.now(), total: 0, output: 0, cacheRead: 0, latestAt: null, receiptAt: null, lastPrompt: null });
+            meters.set(agent, { turn, signal, startedAt: performance.now(), total: 0, output: 0, cacheRead: 0, latestAt: null, receiptAt: null, lastPrompt: null, mcpOk: 0, mcpErr: 0 });
           }
         }
         return result;
@@ -330,6 +342,7 @@ function createStepTracker(ctx) {
     const currentAdmission = admission && stepSignal && admission.signal === stepSignal && !options?.purpose ? admission : undefined;
     const admissionLease = currentAdmission ? {} : undefined;
     const retryAttempt = currentAdmission?.lease !== undefined;
+    const unadmittedAttempt = Boolean(agent && stepSignal && !currentAdmission && !options?.purpose);
     if (currentAdmission) currentAdmission.lease = admissionLease;
     const admitFollowUp = id => {
       if (!agent || !admissionLease || typeof id !== 'string' || !id || !stepSignal || stepSignal.aborted) return;
@@ -347,11 +360,11 @@ function createStepTracker(ctx) {
       try {
         followUps = watchFollowUps(ctx, { agent, signal, mode: followUpMode, onAdmitted: admitFollowUp });
         // A same-step retry (agent/request-finish retry) skips pre-step, so this
-        // admission record still carries the previous attempt's lease. Keep the
-        // retry watcher sealed before bind: input left in next-step (after the
-        // first block or a failed/unconfirmed steer) stays with the host. A real
-        // pre-step creates a fresh record, reopens steering, and starts a new lease.
-        if (retryAttempt) followUps.seal();
+        // admission record still carries the previous attempt's lease. A reload
+        // can lose that WeakMap record altogether; a real step signal without a
+        // current admission is equally untrusted. Keep either watcher sealed
+        // before bind: input stays with the host until a real pre-step reopens it.
+        if (retryAttempt || unadmittedAttempt) followUps.seal();
       } catch { /* follow-up watching is best-effort; the native route still streams */ }
     }
     const meter = agent && !options?.purpose ? meters.get(agent) : undefined;
@@ -406,6 +419,11 @@ function createStepTracker(ctx) {
               totalTokens: activeMeter.total,
             }, () => meters.get(agent) === activeMeter && activeMeter.latestAt === latestAt && !activeMeter.signal?.aborted).catch(() => {});
           }
+        },
+        recordMcpResult(success) {
+          if (!leaseActive || meters.get(agent) !== activeMeter || activeMeter.signal !== meterSignal) return;
+          if (success === true) activeMeter.mcpOk++;
+          else activeMeter.mcpErr++;
         },
       } : {}),
       close: toolsPending => {
@@ -506,10 +524,18 @@ function createStepTracker(ctx) {
     return `最近原生轮次实测：合计 ${meter.total} token · 输出 ${meter.output} token · 均速 ${(meter.output / elapsed).toFixed(1)} tok/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率）${at}${cache}${single}${recentStep}`;
   }
 
+  function mcpText(agent) {
+    const meter = agent && (typeof agent === 'object' || typeof agent === 'function') ? meters.get(agent) : undefined;
+    if (!meter || !Number.isSafeInteger(meter.mcpOk) || !Number.isSafeInteger(meter.mcpErr)
+      || meter.mcpOk + meter.mcpErr <= 0) return '';
+    return `最近原生轮次 MCP 已受理调用：正常返回 ${meter.mcpOk}、异常 ${meter.mcpErr}（仅本代理，不含准入拒绝，不代表交付）`;
+  }
+
   return {
     resolveAgentBySession,
     enterStep,
     meterText,
+    mcpText,
     dispose() {
       try { disposeAssembleListener?.(); } catch { /* ignore */ }
       try { disposePreStepListener?.(); } catch { /* ignore */ }
@@ -569,6 +595,7 @@ export function apply(ctx, config = {}) {
     });
     const adapter = createAdapter(LlmAdapter, {
       open,
+      lifetimeSignal: signal,
       getAttachments: () => ctx.get?.('attachments'),
       bridge,
       enterStep: stepTracker.enterStep,
@@ -579,17 +606,27 @@ export function apply(ctx, config = {}) {
     const disposeToolsChange = typeof ctx.on === 'function'
       ? ctx.on('tools/change', () => bridge.notifyAllToolsChanged?.())
       : null;
-    const disposeSession = sessionId => {
+    const disposeSessions = sessionIds => {
       // During unload, leave parked sessions for adapter.dispose(), which is awaited by the effect.
-      if (fiberSignal?.aborted) return;
-      const closing = () => adapter.disposeSession(sessionId).catch(() => {});
+      const ids = [...new Set((Array.isArray(sessionIds) ? sessionIds : [])
+        .filter(sessionId => typeof sessionId === 'string' && sessionId))];
+      if (!ids.length || fiberSignal?.aborted) return Promise.resolve();
+      const closing = async () => {
+        await Promise.allSettled(ids.map(async sessionId => adapter.disposeSession(sessionId)));
+      };
       if (typeof fiber?.task === 'function') {
         try {
-          void fiber.task(closing).catch(() => {});
-          return;
+          return Promise.resolve(fiber.task(closing)).catch(() => {});
         } catch { /* Inactive fiber: fall back to the ordinary listener path. */ }
       }
-      if (!fiberSignal?.aborted) void closing();
+      return fiberSignal?.aborted ? Promise.resolve() : closing();
+    };
+    const disposeSession = sessionId => disposeSessions([sessionId]);
+    const disposeSessionStop = request => {
+      const sessionIds = Array.isArray(request?.sessionIds)
+        ? request.sessionIds
+        : [request?.sessionId];
+      return disposeSessions(sessionIds);
     };
     const disposeSessionListener = typeof ctx.on === 'function'
       ? ctx.on('session/disposed', session => {
@@ -597,6 +634,9 @@ export function apply(ctx, config = {}) {
           if (typeof sessionId !== 'string' || !sessionId) return;
           disposeSession(sessionId);
         })
+      : null;
+    const disposeSessionStopListener = typeof ctx.on === 'function'
+      ? ctx.on('workspace/session-stop', disposeSessionStop)
       : null;
     const refreshModels = async (client, account) => {
       try { await adapter.refreshCatalog?.(client, account); } catch { /* 刷新失败不影响状态命令 */ }
@@ -609,8 +649,10 @@ export function apply(ctx, config = {}) {
       handler: async ({ agent, signal }) => {
         const result = await status(open, signal, refreshModels, bridge);
         const meter = stepTracker.meterText(agent);
+        const mcp = stepTracker.mcpText(agent);
         if (result?.kind === 'success') {
           if (meter) result.text += `\n${meter}`;
+          if (mcp) result.text += `\n${mcp}`;
           const projection = sessionProjectionText(agent, ctx);
           if (projection) result.text += `\n${projection}`;
           const receiver = await liveReceiverText();
@@ -623,6 +665,7 @@ export function apply(ctx, config = {}) {
       try { lifetime.abort(); } catch { /* ignore */ }
       try { disposeToolsChange?.(); } catch { /* ignore */ }
       try { disposeSessionListener?.(); } catch { /* ignore */ }
+      try { disposeSessionStopListener?.(); } catch { /* ignore */ }
       try { stepTracker.dispose(); } catch { /* ignore */ }
       void bridge.close().catch(() => {});
       // Rollback must not mask the registration error: contain a synchronous throw.
@@ -654,6 +697,7 @@ export function apply(ctx, config = {}) {
       try { disposingCommand = commandFiber?.dispose?.(); } catch { /* ignore */ }
       try { disposeToolsChange?.(); } catch { /* ignore */ }
       try { disposeSessionListener?.(); } catch { /* ignore */ }
+      try { disposeSessionStopListener?.(); } catch { /* ignore */ }
       try { stepTracker.dispose(); } catch { /* ignore */ }
       try { disposeCommand?.(); } catch { /* ignore */ }
       try { disposeAdapter(); } catch { /* ignore */ }

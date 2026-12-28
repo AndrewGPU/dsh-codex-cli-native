@@ -671,7 +671,8 @@ test('apply gates MCP tools/call by the assembled toolSet and runs the initiator
   let env;
   let making;
   try {
-    const agent = { id: 'agent_mcp' };
+    const agent = { id: 'agent_mcp', session: { id: 'sess_mcp' } };
+    const otherAgent = { id: 'agent_mcp_other', session: { id: 'sess_mcp_other' } };
     const allowedDecl = { name: 'allowed_tool', description: 'Allowed', parameters: { type: 'object', properties: {} } };
     const hiddenDecl = { name: 'not_in_toolset', description: 'Hidden', parameters: { type: 'object', properties: {} } };
     const executed = [];
@@ -687,7 +688,7 @@ test('apply gates MCP tools/call by the assembled toolSet and runs the initiator
       },
     };
     const agents = {
-      get: sid => (sid === 'sess_mcp' ? agent : undefined),
+      get: sid => (sid === 'sess_mcp' ? agent : sid === 'sess_mcp_other' ? otherAgent : undefined),
       withInitiator(target, fn) {
         initiatorCalls.push(target);
         return fn();
@@ -714,6 +715,10 @@ test('apply gates MCP tools/call by the assembled toolSet and runs the initiator
     });
     env = mockCtx(sub, { tools, agents });
     apply(env.ctx, { executable: '/bin/codex', codexHome: home, mcpBridge: true });
+    const stepSignal = ac.signal;
+    await env.listeners.get('agent/pre-step')({
+      agent, modelSelection: { provider: 'codex-cli-native' }, turn: 1, signal: stepSignal,
+    }, () => ({ kind: 'enter', messages: [{ id: 'mcp-user', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'use tools' }] }] }));
     await env.listeners.get('system-prompt/assemble')(
       {},
       { agent, signal: ac.signal, toolStep: { declarations: [allowedDecl] } },
@@ -773,10 +778,30 @@ test('apply gates MCP tools/call by the assembled toolSet and runs the initiator
     stdoutRef.write(JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId: 'thr_mcp', turnId: 'turn_mcp', itemId: 'm_mcp', delta: 'ok' } }) + '\n');
     stdoutRef.write(JSON.stringify({ method: 'turn/completed', params: { threadId: 'thr_mcp', turn: { id: 'turn_mcp', status: 'completed', items: [] } } }) + '\n');
     await making;
+    const statusOf = async (target, signal) => {
+      const beforeSpawns = sub.spawns;
+      const beforeTerminates = sub.terminates;
+      const result = await env.commands[0].handler({ agent: target, signal });
+      assert.equal(sub.spawns, beforeSpawns + 1, 'status opens one probe process');
+      assert.equal(sub.terminates, beforeTerminates + 1, 'status closes its probe process');
+      return result;
+    };
+    const status = await statusOf(agent, stepSignal);
+    assert.match(status.text, /插件全局累计受理 1 次/);
+    assert.match(status.text, /最近原生轮次 MCP 已受理调用：正常返回 1、异常 0（仅本代理，不含准入拒绝，不代表交付）/);
+    const otherStatus = await statusOf(otherAgent, stepSignal);
+    assert.doesNotMatch(otherStatus.text, /最近原生轮次 MCP 已受理调用/);
+    const nextSignal = new AbortController().signal;
+    await env.listeners.get('agent/pre-step')({
+      agent, modelSelection: { provider: 'codex-cli-native' }, turn: 2, signal: nextSignal,
+    }, () => ({ kind: 'enter', messages: [{ id: 'mcp-user-2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'next' }] }] }));
+    const resetStatus = await statusOf(agent, nextSignal);
+    assert.doesNotMatch(resetStatus.text, /最近原生轮次 MCP 已受理调用/);
+    const appServerTerminates = sub.terminates;
     const teardown = env.adapters[0].adapter.dispose();
     env.dispose();
     await teardown;
-    assert.equal(sub.terminates, 1, 'only the app-server needs termination; the probe exits itself');
+    assert.equal(sub.terminates, appServerTerminates + 1, 'teardown closes the app-server exactly once');
   } finally {
     ac.abort();
     const teardown = env?.adapters[0]?.adapter.dispose();
@@ -1106,12 +1131,22 @@ test('apply subscribes to system-prompt/assemble without leaking gated tools and
   assert.ok(listeners.has('agent/pre-step'));
   assert.ok(listeners.has('tools/change'));
   assert.ok(listeners.has('session/disposed'));
+  assert.ok(listeners.has('workspace/session-stop'));
   const dispatched = [];
-  capturedAdapter.disposeSession = async id => { dispatched.push(id); };
+  const parked = new Set(['sess_ok', 'sess_a', 'sess_b', 'sess_legacy']);
+  capturedAdapter.disposeSession = async id => {
+    if (parked.delete(id)) dispatched.push(id);
+  };
   listeners.get('session/disposed')({ id: 'sess_ok' });
   listeners.get('session/disposed')({ id: '' });
   await Promise.resolve();
   assert.deepEqual(dispatched, ['sess_ok']);
+  await listeners.get('workspace/session-stop')({ sessionIds: ['sess_a', 'sess_b', 'sess_a', ''] });
+  assert.deepEqual(dispatched, ['sess_ok', 'sess_a', 'sess_b']);
+  await listeners.get('workspace/session-stop')({ sessionId: 'sess_legacy' });
+  await listeners.get('workspace/session-stop')({ sessionIds: ['sess_legacy'] });
+  await listeners.get('workspace/session-stop')({ sessionIds: ['sess_active', ''] });
+  assert.deepEqual(dispatched, ['sess_ok', 'sess_a', 'sess_b', 'sess_legacy']);
 
   let nextCalled = 0;
   await listeners.get('system-prompt/assemble')(
@@ -1142,6 +1177,7 @@ test('apply subscribes to system-prompt/assemble without leaking gated tools and
   while (cleanups.length) await cleanups.pop()();
   assert.ok(disposedEvents.includes('tools/change'));
   assert.ok(disposedEvents.includes('session/disposed'));
+  assert.ok(disposedEvents.includes('workspace/session-stop'));
   assert.ok(disposedEvents.includes('system-prompt/assemble'));
   assert.ok(disposedEvents.includes('agent/pre-step'));
 
@@ -1151,6 +1187,7 @@ test('apply subscribes to system-prompt/assemble without leaking gated tools and
   assert.throws(() => apply(ctx, { executable: '/bin/codex', codexHome: '/tmp' }), /cmd fail/);
   assert.ok(disposedEvents.includes('tools/change'));
   assert.ok(disposedEvents.includes('session/disposed'));
+  assert.ok(disposedEvents.includes('workspace/session-stop'));
   assert.ok(disposedEvents.includes('system-prompt/assemble'));
   assert.ok(disposedEvents.includes('agent/pre-step'));
 
@@ -1182,12 +1219,18 @@ test('apply subscribes to system-prompt/assemble without leaking gated tools and
   assert.equal(taskCalls, 1);
   assert.equal(tracked.length, 1);
   assert.deepEqual(routed, ['sess_tracked']);
+  const stopPromise = fiberListeners.get('workspace/session-stop')({ sessionIds: ['sess_multi_a', 'sess_multi_b', 'sess_multi_a'] });
+  await Promise.resolve();
+  assert.equal(taskCalls, 2);
+  assert.deepEqual(routed, ['sess_tracked', 'sess_multi_a', 'sess_multi_b']);
   abort.abort();
   onFiberSessionDisposed({ id: 'sess_unloading' });
-  assert.equal(taskCalls, 1);
-  assert.deepEqual(routed, ['sess_tracked']);
+  await fiberListeners.get('workspace/session-stop')({ sessionIds: ['sess_unloading', 'sess_multi_c'] });
+  assert.equal(taskCalls, 2);
+  assert.deepEqual(routed, ['sess_tracked', 'sess_multi_a', 'sess_multi_b']);
   finishClose();
   await tracked[0];
+  await stopPromise;
   await fiberCleanups.pop()();
 
   // An inactive fiber.task() may throw synchronously; the listener must not throw and
@@ -1270,6 +1313,22 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
   const omittedA = omitted('child_a', 'm_notice_omitted');
   const omittedB = omitted('child_b', 'm_notice_omitted_b');
   const omittedBad = omitted('child_a', 'm_notice_bad', [{ type: 'text', text: 'diagnostic' }]);
+  const longAddress = 'parent-with-a-long-name/worker-with-a-long-name';
+  const longSummary = `Background subagent ${longAddress} finished and will do no further work unless you send it more.`;
+  const longBoundSummary = `${longSummary.slice(0, 119)}…`;
+  const omittedLong = {
+    id: 'm_notice_long_omitted', role: 'user',
+    content: [{ type: 'text', text: longSummary }, { type: 'text', text: omittedText }],
+    source: { kind: 'subagent-settled', form: 'notice', summary: longBoundSummary, stopReason: 'completed', senderSessionId: 'child_a' },
+  };
+  const omittedLongMismatch = {
+    ...omittedLong, id: 'm_notice_long_mismatch',
+    source: { ...omittedLong.source, summary: `${longBoundSummary.slice(0, -1)}x` },
+  };
+  const omittedLongExtra = {
+    ...omittedLong, id: 'm_notice_long_extra',
+    content: [{ type: 'text', text: `${longSummary} diagnostic` }, omittedLong.content[1]],
+  };
   const earlierHuman = { ...human('earlier human request'), id: 'earlier_human' };
   const settlementCase = (label, expected, { messages, descendants, omittedMessage = omittedA, childStatus = 'idle', ...extra } = {}) => [
     label,
@@ -1327,6 +1386,9 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
         omittedMessage: omittedB, descendants: [inactive('child_a'), inactive('child_b')],
       }),
       settlementCase('nonstandard omitted settlement with diagnostic', 'EMPTY_RESPONSE', { omittedMessage: omittedBad }),
+      settlementCase('long-address standard omitted settlement uses official bound summary', 'stop', { omittedMessage: omittedLong }),
+      settlementCase('long-address summary mismatch remains a real input', 'EMPTY_RESPONSE', { omittedMessage: omittedLongMismatch }),
+      settlementCase('long-address omitted settlement with extra body remains a real input', 'EMPTY_RESPONSE', { omittedMessage: omittedLongExtra }),
       settlementCase('same-turn human blocks omitted settlement', 'EMPTY_RESPONSE', {
         messages: [earlierHuman, relayA, answerA, omittedA], priorHuman: true,
       }),
@@ -1471,7 +1533,10 @@ test('a same-step retry keeps live steering closed until a real pre-step', { tim
     );
     const options = { provider: 'codex-cli-native', model: 'gpt-5-codex', sessionId: 'sess_retry', signal: ac.signal, messages: [user] };
     const rpc = id => ({ id, role: 'user', source: { kind: 'user', rpcId: `rpc-${id}` }, content: [{ type: 'text', text: id }] });
-    const run = async () => { for await (const chunk of env.adapters[0].adapter.stream(options)) void chunk; };
+    const run = async () => {
+      const adapter = env.adapters.at(-1).adapter;
+      for await (const chunk of adapter.stream(options)) void chunk;
+    };
 
     await preStep([user]);
     const first = env.adapters[0].adapter.stream(options)[Symbol.asyncIterator]();
@@ -1483,6 +1548,11 @@ test('a same-step retry keeps live steering closed until a real pre-step', { tim
     assert.deepEqual(q['next-step'].map(message => message.id), ['ui_steer']);
 
     await run(); // same-step retry (no new pre-step) must not reopen live steering
+    assert.equal(steers.length, 0);
+    assert.deepEqual(q['next-step'].map(message => message.id), ['ui_steer']);
+
+    apply(env.ctx, { executable: '/bin/codex', codexHome: home, transport: 'auto' }); // simulate tracker reload
+    await run(); // no pre-step in the new tracker must not reopen live steering
     assert.equal(steers.length, 0);
     assert.deepEqual(q['next-step'].map(message => message.id), ['ui_steer']);
 

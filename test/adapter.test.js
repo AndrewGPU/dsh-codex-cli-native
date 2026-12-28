@@ -18,6 +18,7 @@ function mockClient({
   turn,
   onRequest,
   onToolReply,
+  closeGate,
 } = {}) {
   const listeners = new Set();
   const requests = [];
@@ -123,6 +124,7 @@ function mockClient({
       },
       async close() {
         closeCalls++;
+        if (closeGate) await closeGate;
         closeWith(new Error('Codex transport closed'));
       },
     },
@@ -201,7 +203,14 @@ test('listModels paginates, preserves image modality, strips reasoning/fastTier/
   });
 
   assert.deepEqual(adapter.providerInfo(), { id: PROVIDER, name: 'Codex CLI Native' });
-  assert.equal(adapter.providerRetryPolicy().maxRetries, 0);
+  assert.deepEqual(adapter.providerRetryPolicy(), {
+    mode: 'normal',
+    maxRetries: 3,
+    retryableCodes: ['CODEX_PLUGIN_INTERRUPTED_UNSENT'],
+    initialDelayMs: 2000,
+    maxDelayMs: 8000,
+    jitterRatio: 0,
+  });
 
   const [a, b] = await Promise.all([adapter.listModels(), adapter.listModels()]);
   assert.equal(openCalls, 1);
@@ -1123,6 +1132,25 @@ test('disposeSession leaves an active turn alone and closes only its own parked 
   const messages = [...baseOptions().messages, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }, { role: 'user', content: [{ type: 'text', text: 'next' }] }];
   await collect(adapter.stream(baseOptions({ sessionId: 'sess_parked', messages })));
   assert.equal(mocks.length, 2);
+  await adapter.dispose();
+});
+
+test('disposeSession co-waits for an in-flight parked close', async () => {
+  const closeGate = Promise.withResolvers();
+  const mock = answeringMockClient({ closeGate: closeGate.promise });
+  const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client });
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_race' })));
+  const first = adapter.disposeSession('sess_race');
+  await Promise.resolve();
+  const second = adapter.disposeSession('sess_race');
+  let secondSettled = false;
+  void second.then(() => { secondSettled = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mock.closeCalls, 1);
+  assert.equal(secondSettled, false);
+  closeGate.resolve();
+  await Promise.all([first, second]);
+  assert.equal(mock.closeCalls, 1);
   await adapter.dispose();
 });
 
@@ -3696,6 +3724,114 @@ test('stream close and empty completion carry STREAM_CLOSED and EMPTY_RESPONSE c
   });
 });
 
+test('plugin lifetime interruption retries only safe fresh input', async () => {
+  const user = text => ({ role: 'user', content: [{ type: 'text', text }] });
+  const systemPrompt = text => ({ role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text }] });
+  const file = { type: 'file', attachment: { attachmentId: 'file-1', name: 'notes.txt', bytes: 4 } };
+  const interruptedOpen = async () => { throw Object.assign(new Error('plugin interrupted'), { code: 'CODEX_PLUGIN_INTERRUPTED' }); };
+  const reject = (adapter, options, code) => assert.rejects(collect(adapter.stream(baseOptions(options))), { code });
+  const interruptedAdapter = createAdapter(FakeLlmAdapter, { open: interruptedOpen });
+  for (const [sessionId, messages, code] of [
+    ['fresh-real-session', [user('hello')], 'CODEX_PLUGIN_INTERRUPTED_UNSENT'],
+    ['fresh-real-session-with-reminder', [
+      { ...user('hello'), source: { kind: 'user' } },
+      { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: '<system-reminder>snapshot</system-reminder>' }] },
+    ], 'CODEX_PLUGIN_INTERRUPTED_UNSENT'],
+    ['fresh-real-session-with-system-prompt', [systemPrompt('system'), user('hello')], 'CODEX_PLUGIN_INTERRUPTED_UNSENT'],
+    ['fresh-real-session-with-system-snapshot-and-reminder', [
+      systemPrompt('system'),
+      { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'snapshot' }] },
+      user('hello'),
+    ], 'CODEX_PLUGIN_INTERRUPTED_UNSENT'],
+    ['fresh-real-session-with-attachment', [{ ...user('hello'), content: [{ type: 'text', text: 'hello' }, file] }], 'CODEX_PLUGIN_INTERRUPTED'],
+    ['fresh-real-session-with-batch', [user('first'), user('second')], 'CODEX_PLUGIN_INTERRUPTED'],
+    ['fresh-real-session-crosses-developer', [systemPrompt('system'), { role: 'developer', content: [{ type: 'text', text: 'do not cross' }] }, user('hello')], 'CODEX_PLUGIN_INTERRUPTED'],
+    ['fresh-real-session-after-tool', [
+      user('first'),
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call-1', name: 'read_file', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'call-1', content: [{ type: 'text', text: 'done' }] },
+      user('second'),
+    ], 'CODEX_PLUGIN_INTERRUPTED'],
+  ]) await reject(interruptedAdapter, { sessionId, messages }, code);
+
+  const lifetime = new AbortController();
+  const lifetimeReason = new DOMException('plugin stopped during startup', 'AbortError');
+  lifetime.abort(lifetimeReason);
+  const rawTextStep = () => ({ agent: { session: { deriveMessages: () => [user('hello')] } } });
+  const lifetimeAdapter = createAdapter(FakeLlmAdapter, {
+    open: async () => { throw lifetime.signal.reason; }, lifetimeSignal: lifetime.signal, enterStep: rawTextStep,
+  });
+  await reject(lifetimeAdapter, { sessionId: 'real-lifetime-session', messages: [user('hello')] }, 'CODEX_PLUGIN_INTERRUPTED_UNSENT');
+
+  const startupClient = mockClient();
+  const startupLifetime = new AbortController();
+  const startupReason = new DOMException('plugin stopped after open', 'AbortError');
+  const startupAdapter = createAdapter(FakeLlmAdapter, {
+    open: async () => { startupLifetime.abort(startupReason); return startupClient.client; },
+    lifetimeSignal: startupLifetime.signal,
+  });
+  await reject(startupAdapter, { sessionId: 'open-returned-lifetime-session', messages: [user('hello')] }, 'CODEX_PLUGIN_INTERRUPTED_UNSENT');
+  assert.equal(startupClient.requests.some(request => request.method === 'account/read'), false);
+
+  const ordinaryAbortAdapter = createAdapter(FakeLlmAdapter, {
+    open: async () => { throw new DOMException('ordinary startup abort', 'AbortError'); },
+  });
+  await assert.rejects(collect(ordinaryAbortAdapter.stream(baseOptions({ sessionId: 'ordinary-abort-session' }))), { name: 'AbortError' });
+
+  const projectedFileAdapter = createAdapter(FakeLlmAdapter, {
+    open: interruptedOpen,
+    enterStep: () => ({ agent: { session: { deriveMessages: () => [{ role: 'user', content: [file] }] } } }),
+  });
+  await reject(projectedFileAdapter, {
+    sessionId: 'projected-file-session', messages: [user('[File "notes.txt" (4 bytes)]')],
+  }, 'CODEX_PLUGIN_INTERRUPTED');
+
+  const projectedSystemFileAdapter = createAdapter(FakeLlmAdapter, {
+    open: interruptedOpen,
+    enterStep: () => ({ agent: { session: { deriveMessages: () => [{ ...systemPrompt('system'), content: [file] }, user('hello')] } } }),
+  });
+  await reject(projectedSystemFileAdapter, {
+    sessionId: 'projected-system-file-session', messages: [systemPrompt('system'), user('hello')],
+  }, 'CODEX_PLUGIN_INTERRUPTED');
+
+  const asyncLifetime = new AbortController();
+  const asyncReason = new DOMException('plugin stopped after catalog await', 'AbortError');
+  let modelListCalls = 0;
+  const asyncMock = mockClient({ onRequest: async method => {
+    if (method === 'model/list') {
+      modelListCalls++;
+      await Promise.resolve();
+      asyncLifetime.abort(asyncReason);
+      return { data: [{ model: 'gpt-5-codex', inputModalities: ['text', 'image'] }], nextCursor: null };
+    }
+  } });
+  const asyncAdapter = createAdapter(FakeLlmAdapter, {
+    open: async () => asyncMock.client,
+    lifetimeSignal: asyncLifetime.signal,
+  });
+  await reject(asyncAdapter, { sessionId: 'async-lifetime-session', messages: [user('hello')] }, 'CODEX_PLUGIN_INTERRUPTED_UNSENT');
+  assert.equal(modelListCalls, 1);
+  assert.equal(asyncMock.requests.some(request => request.method === 'model/list'), true);
+  assert.equal(asyncMock.requests.some(request => request.method === 'thread/start'), false);
+
+  const attemptedMock = mockClient({
+    async onRequest(method) {
+      if (method === 'thread/start') throw Object.assign(new Error('plugin interrupted'), { code: 'CODEX_PLUGIN_INTERRUPTED' });
+    },
+  });
+  const attemptedAdapter = createAdapter(FakeLlmAdapter, { async open() { return attemptedMock.client; } });
+  await reject(attemptedAdapter, { sessionId: 'attempted-real-session', messages: [user('hello')] }, 'CODEX_PLUGIN_INTERRUPTED');
+  assert.equal(attemptedMock.requests.some(request => request.method === 'thread/start'), true);
+
+  const toolLifetime = new AbortController();
+  const toolReason = new DOMException('plugin stopped with tools', 'AbortError');
+  toolLifetime.abort(toolReason);
+  const toolAdapter = createAdapter(FakeLlmAdapter, {
+    open: async () => { throw toolReason; }, lifetimeSignal: toolLifetime.signal,
+  });
+  await reject(toolAdapter, { sessionId: 'tool-real-session', messages: [user('hello')], tools: [toolSchema()] }, 'CODEX_PLUGIN_INTERRUPTED');
+});
+
 test('closed error with a non-STREAM_CLOSED code keeps its code and message', async () => {
   const timeoutMock = mockClient({
     async onRequest(method) {
@@ -4795,6 +4931,68 @@ test('a step without a per-step breakdown falls back to the cumulative total del
   await adapter.dispose();
   assert.equal(mock.closeCalls, 1);
   assert.equal(mock.requests.some(r => r.method === 'thread/delete'), false);
+});
+
+test('live steer projects mixed files for wire and parked prefix, rebuilds on path change', async t => {
+  const dshLlm = await import('@deepseek-ai/dsh-llm');
+  if (typeof dshLlm.projectFilesToText !== 'function' || typeof dshLlm.projectImagesForTextModel !== 'function') {
+    return t.skip('dsh-llm file/image projection helper unavailable');
+  }
+  const rawSteer = {
+    id: 'steer-file', role: 'user', source: { kind: 'user', rpcId: 'rpc-steer-file' },
+    content: [
+      { type: 'text', text: 'before' },
+      { type: 'file', attachment: { attachmentId: `sha256:${'a'.repeat(64)}`, name: 'steer.txt', bytes: 42 } },
+      { type: 'image', attachment: { attachmentId: 'img-steer', name: 'steer.png', mediaType: 'image/png', bytes: 3 } },
+      { type: 'text', text: 'after' },
+    ],
+  };
+  const hostPath = '/host/steer.txt';
+  for (const [modalities, textOnly] of [[['text', 'image'], false], [['text'], true]]) {
+    let turnCount = 0, steerOnce = true, pendingSteer, execPath = '/exec/steer-a.txt';
+    const imageReads = [];
+    const emitDone = id => {
+      const delta = answerDelta('Done.'); delta.params.turnId = id; mock.emit(delta);
+      const completed = answerCompleted('Done.'); completed.params.turn.id = id; mock.emit(completed);
+    };
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method === 'model/list') return { data: [{ model: 'gpt-5-codex', inputModalities: modalities }], nextCursor: null };
+        if (method === 'turn/steer') { queueMicrotask(() => { mock.emit(answerDelta('Done.')); mock.emit(answerCompleted('Done.')); }); return { turnId: 'turn_1' }; }
+        if (method === 'turn/start') {
+          const id = `turn_${++turnCount}`;
+          if (id !== 'turn_1') queueMicrotask(() => emitDone(id));
+          return { turn: { id, status: 'inProgress', items: [] } };
+        }
+      },
+    });
+    const project = path => dshLlm.projectFilesToText([rawSteer], () => path)[0];
+    const projectedA = textOnly ? dshLlm.projectImagesForTextModel([project('/exec/steer-a.txt')])[0] : project('/exec/steer-a.txt');
+    const projectedB = textOnly ? dshLlm.projectImagesForTextModel([project('/exec/steer-b.txt')])[0] : project('/exec/steer-b.txt');
+    const adapter = createAdapter(FakeLlmAdapter, {
+      open: async () => mock.client,
+      getAttachments: () => ({ fileHostPath: () => hostPath, async readImageRequest(ref) { imageReads.push(ref.attachmentId); return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) }; } }),
+      mapHostPath: path => path === hostPath ? execPath : undefined,
+      enterStep: () => ({ bindSteer(fn) { if (steerOnce) { steerOnce = false; pendingSteer = fn(rawSteer); } }, async close() { await pendingSteer; } }),
+    });
+    const base = baseOptions({ sessionId: `sess_live_file_projection_${modalities.join('-')}` });
+    try {
+      const first = await collect(adapter.stream(base));
+      const steerRequest = mock.requests.find(request => request.method === 'turn/steer');
+      let imageIndex = 0;
+      const projectedText = projectedA.content.map(block => block.type === 'text' ? block.text : `[Image #${++imageIndex}: ${block.attachment.name}]`).join('\n');
+      assert.equal(first.at(-1).reason.kind, 'stop');
+      assert.equal(steerRequest.params.input[0].text, projectedText);
+      assert.equal(steerRequest.params.input.filter(block => block.type === 'image').length, textOnly ? 0 : 1);
+      assert.deepEqual(imageReads, textOnly ? [] : ['img-steer']);
+      assert.equal(rawSteer.content[1].type, 'file');
+      await collect(adapter.stream(baseOptions({ sessionId: base.sessionId, messages: [...base.messages, projectedA, { role: 'user', content: [{ type: 'text', text: 'continue' }] }] })));
+      assert.equal(mock.requests.filter(request => request.method === 'thread/start').length, 1);
+      execPath = '/exec/steer-b.txt';
+      await collect(adapter.stream(baseOptions({ sessionId: base.sessionId, messages: [...base.messages, projectedB, { role: 'user', content: [{ type: 'text', text: 'changed path' }] }] })));
+      assert.equal(mock.requests.filter(request => request.method === 'thread/start').length, 2);
+    } finally { await adapter.dispose(); }
+  }
 });
 
 test('cross-turn idle reuse: parks session thread and resumes with incremental turn/start', async () => {
@@ -7688,9 +7886,10 @@ function imageBlock(ref, extra = {}) {
   return { type: 'image', attachment: ref, ...extra };
 }
 
-function answeringMockClient({ uniqueTurnIds = false, unsupportedInject = false } = {}) {
+function answeringMockClient({ uniqueTurnIds = false, unsupportedInject = false, closeGate } = {}) {
   let turns = 0;
   const mock = mockClient({
+    closeGate,
     async onRequest(method) {
       if (unsupportedInject && method === 'thread/inject_items') throw Object.assign(new Error('unsupported'), { rpcCode: -32601 });
       if (method === 'turn/start') {

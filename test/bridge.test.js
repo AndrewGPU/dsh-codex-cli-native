@@ -144,6 +144,7 @@ test('bridge Streamable HTTP MCP executes DSH tools, handles deferred retry, and
     { name: 'read_doc', description: 'Read doc', parameters: { type: 'object', properties: { id: { type: 'string' } } } },
   ];
   const executed = [];
+  const mcpResults = [];
   let deferredActivated = false;
   let initiatorWrapped = 0;
 
@@ -157,6 +158,9 @@ test('bridge Streamable HTTP MCP executes DSH tools, handles deferred retry, and
       }
       if (input.name === 'read_doc' && !deferredActivated) {
         return { results: [{ callId: input.callId, result: { isError: true, code: 'TOOL_DEFERRED', content: [{ type: 'text', text: 'tool is deferred and not yet loaded' }] } }] };
+      }
+      if (input.name === 'read_doc' && input.arguments.id === 'bad') {
+        return { results: [{ callId: input.callId, result: { isError: true, content: [{ type: 'text', text: 'bad document' }] } }] };
       }
       if (input.name === 'defer_execute_tool') {
         deferredActivated = true;
@@ -179,6 +183,7 @@ test('bridge Streamable HTTP MCP executes DSH tools, handles deferred retry, and
         agent: { id: 'agent_1' },
         signal: new AbortController().signal,
         runInInitiator: fn => { initiatorWrapped++; return fn(); },
+        recordMcpResult: success => mcpResults.push(success),
       },
     });
 
@@ -215,6 +220,9 @@ test('bridge Streamable HTTP MCP executes DSH tools, handles deferred retry, and
     assert.equal(doc.json.result.isError, undefined);
     assert.equal(doc.json.result.content[0].text, 'doc:42');
     assert.ok(initiatorWrapped >= 4);
+    const badDoc = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'read_doc', arguments: { id: 'bad' } } });
+    assert.equal(badDoc.json.result.isError, true);
+    assert.deepEqual(mcpResults, [true, true, false], 'deferred activation/retry counts once and final errors are classified as abnormal');
 
     // Unknown route fails closed.
     const bad = await httpPostJson(route.mcpUrl.replace(route.token, 'deadbeef'), { jsonrpc: '2.0', id: 6, method: 'ping' });
