@@ -6,11 +6,11 @@
 
 ## 公开发布信息
 
-- **维护者**：andrew <freegpu1@gmail.com>；包名 `dsh-codex-cli-native`，当前版本 `0.2.53`；`v0.2.6` 保留为首个正式 GitHub Release。
+- **维护者**：andrew <freegpu1@gmail.com>；包名 `dsh-codex-cli-native`，当前版本 `0.2.54`；`v0.2.6` 保留为首个正式 GitHub Release。
 - **分发方式**：npm registry + GitHub 源码 / Release 归档 + awesome-dsh-plugin 社区收录。公开包名为 `dsh-codex-cli-native`，npm 是否已可用以 registry 的实际版本为准；npm / GitHub 发布不会自动通过社区审核。
 - **许可证**：本插件自有代码采用 [MIT](LICENSE)，允许使用、修改及分发，须保留版权和许可声明。参考来源、宿主依赖与外部程序的边界见 [第三方声明](THIRD_PARTY_NOTICES.md) 和 [依赖许可审计](docs/licensing.md)；根许可证不重新授权 DSH、React、Codex、ChatGPT.app 或其他外部软件，也不授予账号、服务或商标使用权。
 - **仓库信息**：[AndrewGPU/dsh-codex-cli-native](https://github.com/AndrewGPU/dsh-codex-cli-native)、[Issues](https://github.com/AndrewGPU/dsh-codex-cli-native/issues)；正式版本、固定源码及归档摘要见 [GitHub Releases](https://github.com/AndrewGPU/dsh-codex-cli-native/releases)。
-- **作者发布材料**：[发布与收录指南](docs/releasing.md)、[社区投稿 YAML 模板](docs/market-entry.yml.example)、[0.2.53 发布说明](docs/release-notes-0.2.53.md)、[0.2.52 发布说明](docs/release-notes-0.2.52.md)、[0.2.51 发布说明](docs/release-notes-0.2.51.md)、[0.2.50 发布说明](docs/release-notes-0.2.50.md)、[0.2.49 发布说明](docs/release-notes-0.2.49.md)、[0.2.48 发布说明](docs/release-notes-0.2.48.md)、[0.2.47 发布说明](docs/release-notes-0.2.47.md)、[0.2.46 发布说明](docs/release-notes-0.2.46.md)、[0.2.45 发布说明](docs/release-notes-0.2.45.md)、[0.2.44 发布说明](docs/release-notes-0.2.44.md)、[0.2.43 发布说明](docs/release-notes-0.2.43.md)、[0.2.42 发布说明](docs/release-notes-0.2.42.md)、[0.2.41 发布说明](docs/release-notes-0.2.41.md)、[0.2.40 发布说明](docs/release-notes-0.2.40.md)、[0.2.39 发布说明](docs/release-notes-0.2.39.md)、[0.2.38 发布说明](docs/release-notes-0.2.38.md)、[0.2.37 发布说明](docs/release-notes-0.2.37.md)、[0.2.36 发布说明](docs/release-notes-0.2.36.md)、[0.2.35 发布说明](docs/release-notes-0.2.35.md)、[0.2.34 发布说明](docs/release-notes-0.2.34.md)、[0.2.33 发布说明](docs/release-notes-0.2.33.md)、[0.2.32 发布说明](docs/release-notes-0.2.32.md)、[0.2.31 发布说明](docs/release-notes-0.2.31.md)、[0.2.30 发布说明](docs/release-notes-0.2.30.md)、[0.2.29 发布说明](docs/release-notes-0.2.29.md)、[0.2.28 发布说明](docs/release-notes-0.2.28.md)、[0.2.27 发布说明](docs/release-notes-0.2.27.md)、[0.2.26 发布说明](docs/release-notes-0.2.26.md)、[0.2.25 发布说明](docs/release-notes-0.2.25.md)、[0.2.24 发布说明](docs/release-notes-0.2.24.md)、[0.2.23 发布说明](docs/release-notes-0.2.23.md)、[0.2.22 发布说明](docs/release-notes-0.2.22.md)、[0.2.21 发布说明](docs/release-notes-0.2.21.md)、[0.2.20 发布说明](docs/release-notes-0.2.20.md)、[0.2.19 发布说明](docs/release-notes-0.2.19.md)、[0.2.18 发布说明](docs/release-notes-0.2.18.md)、[0.2.17 发布说明](docs/release-notes-0.2.17.md)、[0.2.16 发布说明](docs/release-notes-0.2.16.md)、[0.2.15 发布说明](docs/release-notes-0.2.15.md)、[0.2.14 发布说明](docs/release-notes-0.2.14.md)、[0.2.13 发布说明](docs/release-notes-0.2.13.md)、[0.2.12 发布说明](docs/release-notes-0.2.12.md)、[0.2.11 发布说明](docs/release-notes-0.2.11.md)、[0.2.9 发布说明](docs/release-notes-0.2.9.md)、[0.2.8 发布说明](docs/release-notes-0.2.8.md)、[0.2.7 发布说明](docs/release-notes-0.2.7.md)、[0.2.6 首发说明](docs/release-notes-0.2.6.md)。插件自有代码为 MIT；第三方声明随归档保留。Release 与社区收录相互独立，审核和市场同步状态须另行核对。
+- **作者发布材料**：[发布与收录指南](docs/releasing.md)、[社区投稿 YAML 模板](docs/market-entry.yml.example)、[0.2.54 发布说明](docs/release-notes-0.2.54.md)、[0.2.53 发布说明](docs/release-notes-0.2.53.md)、[0.2.52 发布说明](docs/release-notes-0.2.52.md)、[0.2.51 发布说明](docs/release-notes-0.2.51.md)、[0.2.50 发布说明](docs/release-notes-0.2.50.md)、[0.2.49 发布说明](docs/release-notes-0.2.49.md)、[0.2.48 发布说明](docs/release-notes-0.2.48.md)、[0.2.47 发布说明](docs/release-notes-0.2.47.md)、[0.2.46 发布说明](docs/release-notes-0.2.46.md)、[0.2.45 发布说明](docs/release-notes-0.2.45.md)、[0.2.44 发布说明](docs/release-notes-0.2.44.md)、[0.2.43 发布说明](docs/release-notes-0.2.43.md)、[0.2.42 发布说明](docs/release-notes-0.2.42.md)、[0.2.41 发布说明](docs/release-notes-0.2.41.md)、[0.2.40 发布说明](docs/release-notes-0.2.40.md)、[0.2.39 发布说明](docs/release-notes-0.2.39.md)、[0.2.38 发布说明](docs/release-notes-0.2.38.md)、[0.2.37 发布说明](docs/release-notes-0.2.37.md)、[0.2.36 发布说明](docs/release-notes-0.2.36.md)、[0.2.35 发布说明](docs/release-notes-0.2.35.md)、[0.2.34 发布说明](docs/release-notes-0.2.34.md)、[0.2.33 发布说明](docs/release-notes-0.2.33.md)、[0.2.32 发布说明](docs/release-notes-0.2.32.md)、[0.2.31 发布说明](docs/release-notes-0.2.31.md)、[0.2.30 发布说明](docs/release-notes-0.2.30.md)、[0.2.29 发布说明](docs/release-notes-0.2.29.md)、[0.2.28 发布说明](docs/release-notes-0.2.28.md)、[0.2.27 发布说明](docs/release-notes-0.2.27.md)、[0.2.26 发布说明](docs/release-notes-0.2.26.md)、[0.2.25 发布说明](docs/release-notes-0.2.25.md)、[0.2.24 发布说明](docs/release-notes-0.2.24.md)、[0.2.23 发布说明](docs/release-notes-0.2.23.md)、[0.2.22 发布说明](docs/release-notes-0.2.22.md)、[0.2.21 发布说明](docs/release-notes-0.2.21.md)、[0.2.20 发布说明](docs/release-notes-0.2.20.md)、[0.2.19 发布说明](docs/release-notes-0.2.19.md)、[0.2.18 发布说明](docs/release-notes-0.2.18.md)、[0.2.17 发布说明](docs/release-notes-0.2.17.md)、[0.2.16 发布说明](docs/release-notes-0.2.16.md)、[0.2.15 发布说明](docs/release-notes-0.2.15.md)、[0.2.14 发布说明](docs/release-notes-0.2.14.md)、[0.2.13 发布说明](docs/release-notes-0.2.13.md)、[0.2.12 发布说明](docs/release-notes-0.2.12.md)、[0.2.11 发布说明](docs/release-notes-0.2.11.md)、[0.2.9 发布说明](docs/release-notes-0.2.9.md)、[0.2.8 发布说明](docs/release-notes-0.2.8.md)、[0.2.7 发布说明](docs/release-notes-0.2.7.md)、[0.2.6 首发说明](docs/release-notes-0.2.6.md)。插件自有代码为 MIT；第三方声明随归档保留。Release 与社区收录相互独立，审核和市场同步状态须另行核对。
 
 ## 可选集成出处
 
@@ -52,7 +52,7 @@
 npm registry 出现该版本后，可用公开包名安装（不是 GitHub 仓库地址）：
 
 ```bash
-npm install dsh-codex-cli-native@0.2.53
+npm install dsh-codex-cli-native@0.2.54
 ```
 
 包页面：[dsh-codex-cli-native](https://www.npmjs.com/package/dsh-codex-cli-native)。也可用 `npm view dsh-codex-cli-native version` 查询 registry 当前版本。包中只有插件代码、声明和资源，不安装 CLI、宿主或用户配置。
@@ -132,7 +132,7 @@ DSH 界面里的失败提示会带上稳定的 `code`，便于区分「Codex 越
 | `SERVER` | Codex 服务端过载或内部错误 | 否 |
 | `TRANSPORT` | 与 app-server 的连接中断或本地传输异常（含请求/通知上限） | 是 |
 | `STREAM_CLOSED` | Codex 进程在完成前退出 | 否 |
-| `EMPTY_RESPONSE` | 本步没有最终答复。仅处理直属子任务消息时，若另有子任务运行中，或本轮无用户输入且下一步已排入直属子任务消息，可正常结束本步；额度/限流另报 `RATE_LIMIT` | 否 |
+| `EMPTY_RESPONSE` | 本步没有最终答复。处理直属子任务消息时可按在途/排队状态结束；真人请求仅在本步新启动直属子任务、已有进度且该任务运行中或结果已排入时可结束。额度/限流另报 `RATE_LIMIT` | 否 |
 | `CODEX_TURN_FAILED` | Codex 返回未识别的回合失败原因 | 否 |
 | `CODEX_MODEL_NOT_FOUND` | 选择的模型或推理档位在本机 Codex CLI 上不可用 | 否，刷新模型列表后重选 |
 | `CODEX_TURN_INTERRUPTED` | 本轮被取消或中断 | 否 |
@@ -173,5 +173,7 @@ ELECTRON_RUN_AS_NODE=1 "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSe
 发布准备验收：2026-12-11 首次默认基线为 252 项、251 通过、0 失败、1 跳过（隔离真实 CLI 初始化测试默认需 `DSH_TEST_CODEX_EXECUTABLE` 显式开启）；2026-12-12 补齐公开材料后显式开启为 252/252 通过。随后补齐许可证及 3 项许可保护测试，再使用 macOS App Electron 运行时、真实宿主 peers 与旧版 `codex-cli 0.177.0-alpha.2.1` 复验，全套 **255 通过、0 失败、0 跳过**（约 6.8 秒）。正式发版前增加发布材料一致性测试，同样条件下全套 **256 通过、0 失败、0 跳过**（约 6.8 秒）；`0.2.7` 增加 2 项 npm 分发保护测试后为 **258 通过、0 失败、0 跳过**（约 6.8 秒）；`0.2.8` 在 DSH `0.3.0-rc.1` 上保持 **258 通过、0 失败、0 跳过**。`0.2.9` 增加可选 commands 注入、`prepareCall`、图片计费与辅助调用隔离测试后：普通 Node 为 **266 项、265 通过、0 失败、1 跳过**（约 6.72 秒）；DSH `0.3.0-rc.2` Electron 运行时 + `codex-cli 0.177.4` 显式开启为 **266 项、266 通过、0 失败、0 跳过**（测试报告约 6.78 秒，进程墙钟约 6.89 秒）。真实 CLI 部分仅验证临时账户目录下初始化并返回未登录，不代表真实账户聊天或全部模型可用；不扩大真实账号与 Windows 验收范围。
 
 0.2.52 双宿主复验：DSH `0.4.0-alpha.3` 与 `0.4.0-rc.1` 的 Electron Node 真实 peers 环境各为 **396/396 通过、0 失败、0 跳过**；隔离 CLI 仅完成临时空账号目录初始化 / 无登录，未读取现有账号或发送模型请求，不代表实际账户聊天或所有模型可用。
+
+0.2.54 本次验证：当前 Electron Node 真实 peers 环境 **401/401 通过、0 失败、0 跳过**；隔离 CLI 仅验证临时空账号目录初始化 / 无登录，未发送模型请求。未进行双宿主或真实账户聊天验收。
 
 0.2.53 本次验证：当前 Electron Node 真实 peers 环境 **398/398 通过、0 失败、0 跳过**；隔离 CLI 仅验证临时空账号目录初始化 / 无登录，未发送模型请求。此结果不代表双宿主或真实账户聊天验收。

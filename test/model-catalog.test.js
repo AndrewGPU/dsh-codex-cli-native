@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -137,6 +137,32 @@ test('ensureDirectToolCatalog reuses the successful catalog by stat and invalida
     const third = await ensureDirectToolCatalog({ codexHome: home });
     const written = JSON.parse(await readFile(third.path, 'utf8'));
     assert.deepEqual(written.models.map(model => model.slug), ['b']);
+    // Atomic replacements can preserve both size and mtime.
+    const fixed = new Date('2024-01-01T00:00:00.000Z');
+    async function replaceWithSameTime(path, text) {
+      const before = await stat(path);
+      assert.equal(Buffer.byteLength(text), before.size);
+      await utimes(path, fixed, fixed);
+      await writeFile(`${path}.tmp`, text);
+      await utimes(`${path}.tmp`, fixed, fixed);
+      await rename(`${path}.tmp`, path);
+      const after = await stat(path);
+      assert.equal(after.mtimeMs, fixed.getTime());
+      assert.notEqual(after.ino, before.ino);
+    }
+    // Refresh the remembered stat after setting the fixed timestamp.
+    await utimes(cachePath, fixed, fixed);
+    await ensureDirectToolCatalog({ codexHome: home });
+    const generated = await readFile(third.path, 'utf8');
+    await utimes(third.path, fixed, fixed);
+    await ensureDirectToolCatalog({ codexHome: home });
+    await replaceWithSameTime(third.path, generated.replace('"slug":"b"', '"slug":"d"'));
+    const fourth = await ensureDirectToolCatalog({ codexHome: home });
+    assert.equal(JSON.parse(await readFile(fourth.path, 'utf8')).models[0].slug, 'b');
+    const source = await readFile(cachePath, 'utf8');
+    await replaceWithSameTime(cachePath, source.replace('"slug":"b"', '"slug":"c"'));
+    const fifth = await ensureDirectToolCatalog({ codexHome: home });
+    assert.equal(JSON.parse(await readFile(fifth.path, 'utf8')).models[0].slug, 'c');
   } finally {
     await rm(home, { recursive: true, force: true });
   }

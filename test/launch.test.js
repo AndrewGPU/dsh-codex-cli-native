@@ -71,7 +71,12 @@ function mockSubprocess(configResult, options = {}) {
             const bundled = spec.argv.includes('--bundled');
             const source = bundled ? options.bundledModelsOutput : options.debugModelsOutput;
             const out = typeof source === 'function' ? source(spec) : source;
-            if (out !== undefined) stdout.write(typeof out === 'string' ? out : JSON.stringify(out));
+            if (out !== undefined) {
+              const data = typeof out === 'string' ? out : JSON.stringify(out);
+              if (options.splitDebugBytes) {
+                for (const byte of Buffer.from(data)) stdout.write(Buffer.from([byte]));
+              } else stdout.write(data);
+            }
             finish({ exitCode: 0, signal: null });
           });
         }
@@ -807,6 +812,68 @@ test('parseCodexTomlSummary reads top-level service_tier only', () => {
   assert.equal(parseCodexTomlSummary('[profiles.dev]\nservice_tier = "priority"\n').serviceTier, null);
 });
 
+test('concurrent version reads share work without sharing cancellation', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-version-isolation-'));
+  const executable = join(root, 'codex');
+  const probes = [];
+  const joined = new Map();
+  const callers = new WeakMap();
+  const any = AbortSignal.any.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'any', signals => {
+    const signal = any(signals);
+    const requestGate = joined.get(signals[0]);
+    if (requestGate) callers.set(signal, requestGate);
+    const gate = callers.get(signals[0]);
+    if (gate) {
+      const add = signal.addEventListener.bind(signal);
+      signal.addEventListener = (...args) => { if (args[0] === 'abort') gate.resolve(); return add(...args); };
+    }
+    return signal;
+  });
+  const request = () => {
+    const controller = new AbortController();
+    const gate = Promise.withResolvers();
+    joined.set(controller.signal, gate);
+    return { controller, joined: gate.promise };
+  };
+  try {
+    await writeFile(executable, 'first');
+    const sub = mockSubprocess({ config: { web_search: 'disabled' } });
+    const spawnMock = sub.spawn.bind(sub);
+    sub.spawn = spec => {
+      if (spec.argv[1] !== '--version') return spawnMock(spec);
+      sub.versionSpecs.push(spec);
+      const stdout = new PassThrough();
+      const done = Promise.withResolvers();
+      const probe = { signal: spec.signal, finish() {
+        stdout.write('codex-cli 1.0.0\n');
+        done.resolve({ exitCode: 0, signal: null });
+      } };
+      spec.signal.addEventListener('abort', () => done.resolve({ exitCode: null, signal: 'SIGTERM' }), { once: true });
+      probes.push(probe);
+      return { stdout, done: done.promise, terminate() {} };
+    };
+    const open = createOpen(sub, { executable, codexHome: root }, new AbortController().signal);
+    const a = request(), b = request();
+    const pa = open(a.controller.signal);
+    await a.joined;
+    const pb = open(b.controller.signal);
+    await b.joined;
+    a.controller.abort();
+    await assert.rejects(pa, { name: 'AbortError' });
+    assert.equal(probes[0].signal.aborted, false);
+    const c = request();
+    const pc = open(c.controller.signal);
+    await c.joined;
+    assert.equal(probes.length, 1);
+    probes[0].finish();
+    const clients = await Promise.all([pb, pc]);
+    assert.notEqual(clients[0], clients[1]);
+    assert.equal(sub.specs.filter(spec => spec.argv[1] === 'app-server').length, 2);
+    await Promise.all(clients.map(client => client.close()));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test('readCodexVersion caches a real executable by file signature and re-probes after changes', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-codex-version-cache-'));
   try {
@@ -969,10 +1036,11 @@ test('stale cache probes models and uses the probe output when the cache is not 
     const sub = mockSubprocess({ config: { model_provider: 'openai', model: 'gpt-6.1-sol', web_search: 'disabled' } }, {
       debugModelsOutput: {
         models: [
-          { slug: 'probed-model', tool_mode: 'code_mode_only' },
+          { slug: 'probed-model', tool_mode: 'code_mode_only', description: '中文😀' },
           { slug: 'direct-model', tool_mode: 'direct' },
         ],
       },
+      splitDebugBytes: true,
     });
     const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
     const client = await open(undefined, { mcpBridgeUrl: 'http://127.0.0.1:50000/mcp/tok' });
@@ -983,6 +1051,7 @@ test('stale cache probes models and uses the probe output when the cache is not 
     assert.ok(arg, 'the probe-derived catalog is passed');
     const written = JSON.parse(await readFile(JSON.parse(arg.slice('model_catalog_json='.length)), 'utf8'));
     assert.deepEqual(written.models.map(model => model.slug), ['probed-model', 'direct-model']);
+    assert.equal(written.models[0].description, '中文😀');
     assert.equal(written.models[0].tool_mode, 'direct');
     assert.equal(written.models[0].apply_patch_tool_type, null);
     await client.close();
@@ -1026,6 +1095,29 @@ test('missing cache reuses one successful probe until CLI version or config chan
   }
 });
 
+test('replacing the CLI with the same version invalidates the catalog probe', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-cli-replace-'));
+  try {
+    const executable = join(root, 'codex');
+    await writeFile(executable, 'old');
+    const sub = mockSubprocess({ config: { model_provider: 'openai', web_search: 'disabled' } }, {
+      debugModelsOutput: { models: [{ slug: 'probed-model', tool_mode: 'code_mode_only' }] },
+    });
+    const open = createOpen(sub, { executable, codexHome: root }, new AbortController().signal);
+    const launch = async () => (await open(undefined, { mcpBridgeUrl: 'http://localhost/mcp' })).close();
+    const count = () => sub.specs.filter(spec => spec.argv[1] === 'debug').length;
+    await launch();
+    await launch();
+    assert.equal(count(), 1);
+    await writeFile(`${executable}.new`, 'new');
+    await rename(`${executable}.new`, executable);
+    await launch();
+    assert.equal(count(), 2, 'same version at a replaced path must be probed again');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('overlapping catalog probes share work but not cancellation', async t => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-codex-probe-share-'));
   const sub = mockSubprocess({ config: { model_provider: 'openai', web_search: 'disabled' } });
@@ -1033,7 +1125,7 @@ test('overlapping catalog probes share work but not cancellation', async t => {
   const probes = [];
   const budgets = [];
   const started = Array.from({ length: 5 }, () => Promise.withResolvers());
-  const joined = Array.from({ length: 7 }, () => Promise.withResolvers());
+  const joined = Array.from({ length: 8 }, () => Promise.withResolvers());
   const timeout = AbortSignal.timeout.bind(AbortSignal);
   const any = AbortSignal.any.bind(AbortSignal);
   t.mock.method(AbortSignal, 'timeout', ms => {
@@ -1111,10 +1203,15 @@ test('overlapping catalog probes share work but not cancellation', async t => {
     await joined[5].promise;
     budget.abort();
     assert.equal(probes[3].signal.aborted, true);
+    await (await e).close(); // E has exhausted its own budget.
+    await started[4].promise; // F retries within its still-active budget.
     const g = open(undefined, options);
-    await started[4].promise;
+    await joined[7].promise; // G joins F's replacement probe.
     probes[4].complete('new');
-    await Promise.all([e, f, g].map(async pending => (await pending).close()));
+    await Promise.all([f, g].map(async pending => (await pending).close()));
+    const launches = sub.specs.filter(spec => spec.argv[1] === 'app-server').slice(-3);
+    const overrides = launches.map(spec => spec.argv.some(arg => arg.startsWith('model_catalog_json=')));
+    assert.deepEqual(overrides, [false, true, true], 'only E lacks the catalog override');
     probes[3].complete('late');
     await (await open(undefined, options)).close();
     assert.equal(probes.length, 5);

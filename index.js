@@ -151,6 +151,9 @@ function isCommittedNonEmptyAnswer(message) {
     && typeof block.text === 'string' && block.text.trim().length > 0);
 }
 
+const isRelay = message => message.role === 'user'
+  && message.source.kind === 'agent-message' && message.source.form === 'relay';
+
 function createStepTracker(ctx) {
   const assemblies = new WeakMap();
   // Per-agent native metering for the current turn: the timer starts at the
@@ -165,27 +168,61 @@ function createStepTracker(ctx) {
   // keyed by Agent. Only ids are kept, never bodies.
   // `human` records whether the accumulated batch includes a real user id.
   const admissionSteps = new WeakMap();
+  const childSteps = new WeakMap();
+  function trackChildStep(agent, signal) {
+    // Assembly can precede pre-step or catalog publication for the same child.
+    try {
+      if (agent?.session?.header?.origin !== 'subagent' || !signal) return;
+      childSteps.set(agent, signal);
+      const parent = resolveAgentBySession(agent.session.header.parentSession);
+      const child = parent && admissionSteps.get(parent)?.lease?.delegation?.get(agent.session.id);
+      if (child?.agent === agent && !child.signal) child.signal = signal;
+    } catch { /* no trusted delegation */ }
+  }
+  // A start can also resume an old child; only a new local catalog entry qualifies.
+  const disposeCatalogListener = typeof ctx.on === 'function'
+    ? ctx.on('session/event', (session, event) => {
+        const id = event?.data?.childId, parentId = session?.id;
+        if (event?.type !== 'subagent/catalog' || event.data?.mode !== 'continuable'
+          || typeof id !== 'string' || !id || typeof parentId !== 'string' || !parentId) return;
+        let agent;
+        try { agent = resolveAgentBySession(parentId); } catch { return; }
+        const admission = agent && admissionSteps.get(agent);
+        const children = admission?.lease?.delegation;
+        if (!children || children.has(id) || agent.session?.id !== parentId || admission.signal.aborted) return;
+        let child;
+        try { child = ctx.get?.('agents')?.get?.(id); } catch { return; }
+        if (child?.session?.id !== id || child.session.header?.origin !== 'subagent'
+          || child.session.header?.parentSession !== parentId) return;
+        const stale = [agent.inbox?.nextStep, agent.inbox?.nextTurn].some(lane => Array.isArray(lane)
+          && lane.some(message => isSubagentContextMessage(message) && message.source.senderSessionId === id));
+        children.set(id, stale ? null : { agent: child, signal: childSteps.get(child) });
+      })
+    : null;
 
   const noticeStep = (messages, signal, modelSelection, turn) => {
     // Only runtime-context and time-context snapshots are not input. Settled notices
     // and relays contribute sender ids and scalar message ids only; never bodies.
     if (!signal || signal.aborted || modelSelection?.provider !== PROVIDER || !Array.isArray(messages)) return null;
     const senders = new Set();
-    let only;
-    let count = 0;
+    const inputs = [];
     for (const message of messages) {
       const source = message?.source;
       if (isHostSnapshotMessage(message)) continue;
       if (!isSubagentContextMessage(message)) return null;
       senders.add(source.senderSessionId);
-      only = count === 0 ? message : undefined;
-      count++;
+      inputs.push(message);
     }
     if (senders.size === 0) return null;
-    const id = typeof only?.id === 'string' && only.id ? only.id : undefined;
     const record = { signal, turn, senders };
-    if (count === 1 && id && only.source?.kind === 'agent-message' && only.source?.form === 'relay') record.relayId = id;
-    if (count === 1 && id && isStandardOmittedSettlement(only)) record.omissionId = id;
+    // Keep only ids and senders, and only for complete homogeneous batches.
+    if (senders.size === inputs.length && inputs.every(message => typeof message.id === 'string' && message.id.trim()
+      && typeof message.source.senderSessionId === 'string' && message.source.senderSessionId.trim())
+      && new Set(inputs.map(message => message.id)).size === inputs.length) {
+      const pairs = inputs.map(message => ({ id: message.id, sender: message.source.senderSessionId }));
+      if (inputs.every(isRelay)) record.relays = pairs;
+      if (inputs.every(isStandardOmittedSettlement)) record.omissions = pairs;
+    }
     return record;
   };
 
@@ -206,6 +243,7 @@ function createStepTracker(ctx) {
   const disposeAssembleListener = typeof ctx.on === 'function'
     ? ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
         const agent = context?.agent ?? context?.toolStep?.agent;
+        if (context?.toolStep) trackChildStep(agent, context.signal);
         if (agent) {
           const toolCtx = extractToolContext({ ...context, agent });
           if (toolCtx) {
@@ -226,6 +264,7 @@ function createStepTracker(ctx) {
   const disposePreStepListener = typeof ctx.on === 'function'
     ? ctx.on('agent/pre-step', async ({ agent, signal, modelSelection, turn, step }, next) => {
         const tracked = agent && (typeof agent === 'object' || typeof agent === 'function');
+        trackChildStep(agent, signal);
         const previousNotice = tracked ? noticeSteps.get(agent) : undefined;
         const previousAdmission = tracked ? admissionSteps.get(agent) : undefined;
         // Clear before awaiting so a step still in flight never reuses an older notice.
@@ -238,16 +277,21 @@ function createStepTracker(ctx) {
         if (tracked && result?.kind === 'enter' && Array.isArray(result.messages)) {
           const record = noticeStep(result.messages, signal, modelSelection, turn);
           if (record) {
-            const relayId = previousNotice?.relayId;
-            const previousAnsweredRelay = typeof relayId === 'string' && relayId
-              && previousAdmission?.human === false
-              && Array.isArray(previousAdmission.ids) && previousAdmission.ids.includes(relayId);
+            const relays = previousNotice?.relays;
             const adjacent = turn !== undefined && previousNotice && (
               (previousNotice.turn === turn && previousNotice.signal === signal)
               || (step === 1 && Number.isFinite(previousNotice.turn) && turn === previousNotice.turn + 1
                 && previousNotice.signal !== signal && previousNotice.signal?.aborted !== true)
             );
-            if (record.omissionId && previousAnsweredRelay && adjacent) record.previousRelayId = relayId;
+            if (record.omissions && relays?.length > 0 && adjacent
+              && record.omissions.length === relays.length && previousAdmission?.human === false
+              && Array.isArray(previousAdmission.ids)) {
+              const admittedIds = new Set(previousAdmission.ids);
+              if (relays.every(pair => admittedIds.has(pair.id))
+                && record.omissions.every(pair => previousNotice.senders.has(pair.sender) && !admittedIds.has(pair.id))) {
+                record.previousRelays = relays;
+              }
+            }
             noticeSteps.set(agent, record);
           }
           if (modelSelection?.provider === PROVIDER && !signal?.aborted) {
@@ -266,7 +310,11 @@ function createStepTracker(ctx) {
               // arrives. Re-admitted ids move to the end instead of accumulating duplicates.
               const fresh = new Set([...contextIds, ...realIds]);
               const ids = [...priorIds.filter(id => !fresh.has(id)), ...fresh];
-              admissionSteps.set(agent, { signal, turn, ids, human: true });
+              const input = result.messages.filter(message => !isHostSnapshotMessage(message));
+              const delegationUserId = input.length === 1 && input[0]?.role === 'user'
+                && input[0].source?.kind === 'user' && typeof input[0].id === 'string' && input[0].id.trim()
+                ? input[0].id : undefined;
+              admissionSteps.set(agent, { signal, turn, ids, human: true, delegationUserId });
             } else if (contextIds.length > 0) {
               // Keep pure admitted-context chains (subagent relays and PTC deferred images) in host
               // order, but once a human was admitted keep that human id last so a fresh replay never
@@ -331,6 +379,13 @@ function createStepTracker(ctx) {
     const retryAttempt = currentAdmission?.lease !== undefined;
     const unadmittedAttempt = Boolean(agent && stepSignal && !currentAdmission && !options?.purpose);
     if (currentAdmission) currentAdmission.lease = admissionLease;
+    const requestTail = Array.isArray(options?.messages)
+      ? options.messages.findLast(message => !isHostSnapshotMessage(message)) : undefined;
+    const delegation = !retryAttempt && currentAdmission?.delegationUserId && !stepSignal.aborted
+      && requestTail?.role === 'user' && requestTail.source?.kind === 'user'
+      && requestTail.id === currentAdmission.delegationUserId
+      ? new Map() : undefined;
+    if (delegation) admissionLease.delegation = delegation;
     const admitFollowUp = id => {
       if (!agent || !admissionLease || typeof id !== 'string' || !id || !stepSignal || stepSignal.aborted) return;
       const current = admissionSteps.get(agent);
@@ -401,15 +456,24 @@ function createStepTracker(ctx) {
       } : {}),
       close: toolsPending => {
         leaseActive = false;
+        if (delegation) delete admissionLease.delegation;
+        if (toolsPending) delegation?.clear();
         return followUps?.close(toolsPending);
       },
-      async mayEndSilently() {
-        if (options?.purpose || !agent || !currentNotice || noticeSteps.get(agent) !== currentNotice) return false;
+      async mayEndSilently(hasCommentary) {
+        const waiting = hasCommentary === true && delegation?.size > 0;
+        const validDelegation = () => {
+          try {
+            return resolveAgentBySession(sessionId) === agent && admissionSteps.get(agent) === currentAdmission
+              && currentAdmission.lease === admissionLease;
+          } catch { return false; }
+        };
+        if (options?.purpose || !agent || (waiting ? !validDelegation() : !currentNotice || noticeSteps.get(agent) !== currentNotice)) return false;
         // Adapter calls this only after the current step had no valid answer. Its relay must not
         // back a later step's answered check, even when another child or queued notice allows
         // this step to end silently.
-        currentNotice.relayId = undefined;
-        if (!stepSignal || currentNotice.signal !== stepSignal || stepSignal.aborted || signal?.aborted) return false;
+        if (currentNotice) currentNotice.relays = undefined;
+        if (!stepSignal || (currentNotice && currentNotice.signal !== stepSignal) || stepSignal.aborted || signal?.aborted) return false;
         const rootId = agent.session?.id;
         if (typeof rootId !== 'string' || !rootId) return false;
         let subagents;
@@ -423,24 +487,45 @@ function createStepTracker(ctx) {
         }
         if (stepSignal.aborted || signal?.aborted) return false;
         // The listing awaited: a newer step, a cleared record or cancellation now forbids silence.
-        if (noticeSteps.get(agent) !== currentNotice) return false;
+        if (waiting ? !validDelegation() || agent.session?.id !== rootId : noticeSteps.get(agent) !== currentNotice) return false;
         if (!Array.isArray(descendants)) return false;
         const children = descendants.filter(entry => entry?.kind === 'child'
           && entry.parentId === rootId
           && typeof entry.id === 'string');
+        if (waiting) {
+          const started = children.filter(child => delegation.get(child.id));
+          const nextStep = agent.inbox?.nextStep, nextTurn = agent.inbox?.nextTurn;
+          // Do not turn new human or unrelated input into permission to stop.
+          if (Array.isArray(nextTurn) && nextTurn.length) return false;
+          if (Array.isArray(nextStep) && nextStep.some(message => !isSubagentContextMessage(message)
+            || typeof message.id !== 'string' || !message.id
+            || (message.source.kind === 'subagent-settled' && message.source.stopReason !== 'completed')
+            || !started.some(child => child.id === message.source.senderSessionId))) return false;
+          return started.some(child => {
+            try {
+              const live = agents?.get?.(child.id), { agent: original, signal: childSignal } = delegation.get(child.id);
+              if (live && live !== original) return false;
+              if (Array.isArray(nextStep) && nextStep.some(message => message.source.senderSessionId === child.id)) {
+                return !childSignal?.aborted || nextStep.some(message => message.source.senderSessionId === child.id
+                  && message.source.kind === 'subagent-settled' && message.source.stopReason === 'completed');
+              }
+              return live === original && child.activity === 'running' && live.status === 'running'
+                && childSignal && !childSignal.aborted;
+            }
+            catch { return false; }
+          });
+        }
         // Every sender must be a listed direct child; completed children stay listed.
         if (![...currentNotice.senders].every(id => children.some(entry => entry.id === id))) return false;
         // A child that delivered its closing answer as a relay can finish with a standard
         // omitted-closing notice and nothing new to say. Only the immediately previous step's
         // relay (or the adjacent next-turn first step's inherited relay) of the same direct
-        // child, followed by a committed non-empty answer and this step's single admitted
-        // omission notice at the request tail (snapshots ignored), is silent.
+        // children, followed by a committed non-empty answer and this step's matching admitted
+        // omission notices at the request tail (snapshots ignored), is silent.
         const allowsOmittedSettlement = () => {
           if (!currentAdmission || currentAdmission.human === true) return false;
-          const { previousRelayId, omissionId } = currentNotice;
-          if (typeof previousRelayId !== 'string' || !previousRelayId
-            || typeof omissionId !== 'string' || !omissionId || currentNotice.senders.size !== 1) return false;
-          const sender = [...currentNotice.senders][0];
+          const { previousRelays, omissions } = currentNotice;
+          if (!previousRelays || !omissions) return false;
           const request = Array.isArray(options?.messages) ? options.messages : null;
           if (!request) return false;
           let index = request.length;
@@ -448,14 +533,18 @@ function createStepTracker(ctx) {
             while (--index >= 0 && isHostSnapshotMessage(request[index]));
             return request[index];
           };
-          const noticeMessage = previous();
-          if (!noticeMessage || noticeMessage.id !== omissionId || !isStandardOmittedSettlement(noticeMessage)
-            || noticeMessage.source?.senderSessionId !== sender) return false;
-          if (!isCommittedNonEmptyAnswer(previous())) return false;
-          const relayMessage = previous();
-          return relayMessage?.id === previousRelayId && relayMessage.role === 'user'
-            && relayMessage.source?.kind === 'agent-message' && relayMessage.source?.form === 'relay'
-            && relayMessage.source?.senderSessionId === sender;
+          const matchesBatch = (pairs, matches) => {
+            for (let i = pairs.length - 1; i >= 0; i--) {
+              const message = previous(), pair = pairs[i];
+              if (message?.id !== pair.id || message.source?.senderSessionId !== pair.sender || !matches(message)) return false;
+            }
+            return true;
+          };
+          if (!matchesBatch(omissions, isStandardOmittedSettlement)
+            || !isCommittedNonEmptyAnswer(previous()) || !matchesBatch(previousRelays, isRelay)) return false;
+          const preceding = previous();
+          return !preceding || (!previousRelays.some(pair => pair.id === preceding.id)
+            && !omissions.some(pair => pair.id === preceding.id));
         };
         if (allowsOmittedSettlement()) return true;
         // The host consumes next-step only after this normal stop. A queued notice or relay
@@ -512,6 +601,7 @@ function createStepTracker(ctx) {
     dispose() {
       try { disposeAssembleListener?.(); } catch { /* ignore */ }
       try { disposePreStepListener?.(); } catch { /* ignore */ }
+      try { disposeCatalogListener?.(); } catch { /* ignore */ }
     },
   };
 }

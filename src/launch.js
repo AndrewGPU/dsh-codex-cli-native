@@ -61,26 +61,14 @@ async function resolveCodex(subprocess, executable, signal) {
   }
 }
 
-// Cache only the latest successful probe per path, keyed by the full file signature. A
-// changed or unstattable file (e.g. a virtual test command) always re-probes.
-const versionProbeCache = new Map(); // path -> { signature, version }
 // stderr warnings are drained and ignored; stdout must be the complete official line.
-async function readCodexVersion(subprocess, path, codexHome, signal) {
+function versionUnavailable() {
+  return codedError('无法读取所选 Codex CLI 的版本。请确认该可执行文件能正常运行 --version 后再试。', 'CODEX_CLI_VERSION_UNAVAILABLE');
+}
+
+async function probeCodexVersion(subprocess, path, codexHome, signal, budget = AbortSignal.timeout(VERSION_PROBE_TIMEOUT_MS)) {
   signal.throwIfAborted();
-  const fileStat = await stat(path).catch(() => null);
-  signal.throwIfAborted();
-  const signature = fileStat ? inspectFileSignature(fileStat) : null;
-  const cached = signature ? versionProbeCache.get(path) : null;
-  if (cached && cached.signature === signature) {
-    versionProbeCache.delete(path);
-    versionProbeCache.set(path, cached);
-    return cached.version;
-  }
-  const unavailable = () => codedError(
-    '无法读取所选 Codex CLI 的版本。请确认该可执行文件能正常运行 --version 后再试。',
-    'CODEX_CLI_VERSION_UNAVAILABLE',
-  );
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(VERSION_PROBE_TIMEOUT_MS)]);
+  const deadline = AbortSignal.any([signal, budget]);
   let handle;
   try {
     handle = subprocess.spawn({
@@ -93,11 +81,11 @@ async function readCodexVersion(subprocess, path, codexHome, signal) {
     });
   } catch {
     signal.throwIfAborted();
-    throw unavailable();
+    throw versionUnavailable();
   }
   if (!handle?.stdout || !handle?.done || typeof handle.stdout.on !== 'function') {
     try { handle?.terminate?.(); } catch { /* already exited */ }
-    throw unavailable();
+    throw versionUnavailable();
   }
   let output = '';
   let failed = false;
@@ -115,18 +103,74 @@ async function readCodexVersion(subprocess, path, codexHome, signal) {
   handle.stdout.on('error', failStream);
   handle.stderr?.on?.('data', () => {});
   handle.stderr?.on?.('error', failStream);
-  const result = await Promise.resolve(handle.done).catch(() => null);
+  const result = await raceAbort(Promise.resolve(handle.done), deadline).catch(() => null);
   signal.throwIfAborted();
-  if (deadline.aborted) throw unavailable();
+  if (deadline.aborted) throw versionUnavailable();
   const match = failed || result?.exitCode !== 0 || result?.signal != null
     ? null : CODEX_VERSION_RE.exec(output.trim());
-  if (!match) throw unavailable();
-  if (fileStat) {
-    versionProbeCache.delete(path);
-    versionProbeCache.set(path, { signature, version: match[1] });
-    while (versionProbeCache.size > VERSION_CACHE_MAX) versionProbeCache.delete(versionProbeCache.keys().next().value);
-  }
+  if (!match) throw versionUnavailable();
   return match[1];
+}
+
+// Share only version reads for the same home and stat signature, never clients or auth checks.
+function createVersionReader(subprocess) {
+  const cache = new Map();
+  const probes = new Map();
+  return async (path, codexHome, signal) => {
+    signal.throwIfAborted();
+    const fileStat = await stat(path).catch(() => null);
+    signal.throwIfAborted();
+    if (!fileStat) return { version: await probeCodexVersion(subprocess, path, codexHome, signal), signature: null };
+    const signature = inspectFileSignature(fileStat);
+    const key = JSON.stringify([path, codexHome]);
+    const cached = cache.get(key);
+    if (cached?.signature === signature) {
+      cache.delete(key);
+      cache.set(key, cached);
+      return cached;
+    }
+    if (cached) cache.delete(key);
+    const budget = AbortSignal.timeout(VERSION_PROBE_TIMEOUT_MS);
+    const caller = AbortSignal.any([signal, budget]);
+    for (let attempt = 0; ; attempt++) {
+      signal.throwIfAborted();
+      if (budget.aborted) throw versionUnavailable();
+      let entry = probes.get(key);
+      if (!entry || entry.signature !== signature || entry.budget.aborted) {
+        const controller = new AbortController();
+        const sharedBudget = AbortSignal.timeout(VERSION_PROBE_TIMEOUT_MS);
+        entry = { signature, controller, budget: sharedBudget, waiters: 0, settled: false, promise: null };
+        probes.set(key, entry);
+        entry.promise = probeCodexVersion(subprocess, path, codexHome, controller.signal, sharedBudget).then(version => {
+          const result = { version, signature };
+          // A superseded or abandoned probe must not replace a newer result.
+          if (probes.get(key) === entry && !controller.signal.aborted) {
+            cache.delete(key);
+            cache.set(key, result);
+            while (cache.size > VERSION_CACHE_MAX) cache.delete(cache.keys().next().value);
+          }
+          return result;
+        }).finally(() => {
+          entry.settled = true;
+          if (probes.get(key) === entry) probes.delete(key);
+        });
+      }
+      entry.waiters++;
+      try {
+        return await raceAbort(entry.promise, caller);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (budget.aborted) throw versionUnavailable();
+        // A late joiner may retry once within its own original budget.
+        if (attempt > 0 || !entry.budget.aborted) throw error;
+      } finally {
+        if (--entry.waiters === 0 && !entry.settled) {
+          if (probes.get(key) === entry) probes.delete(key);
+          entry.controller.abort();
+        }
+      }
+    }
+  };
 }
 
 // The desktop app's bundle version, unlike the bundled CLI's --version, is its handshake version.
@@ -639,6 +683,7 @@ function checkNativeConfig(result, options = {}) {
 }
 
 export function createOpen(subprocess, config, lifetime) {
+  const readCodexVersion = createVersionReader(subprocess);
   const resolveSettings = () => {
     const executable = readSetting(config?.executable);
     const codexHome = readSetting(config?.codexHome) || join(homedir(), '.codex');
@@ -685,7 +730,7 @@ export function createOpen(subprocess, config, lifetime) {
     };
     try {
       const pathPromise = resolveCodex(subprocess, executable, signal);
-      const versionPromise = pathPromise.then(resolved => readCodexVersion(subprocess, resolved, codexHome, signal));
+      const versionPromise = pathPromise.then(resolved => readCodexVersion(resolved, codexHome, signal));
       const desktopVersionPromise = pathPromise.then(resolved => readDesktopVersion(resolved, signal));
       const inspectionPromise = wantsInspection ? inspectCodexHome(codexHome) : Promise.resolve(null);
       const runDebugModels = (resolvedPath, probeSignal, extraArgs) => new Promise((resolve, reject) => {
@@ -701,6 +746,7 @@ export function createOpen(subprocess, config, lifetime) {
             stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
           });
           let output = '';
+          handle.stdout?.setEncoding?.('utf8');
           handle.stdout?.on?.('data', chunk => {
             if (output.length >= PROBE_OUTPUT_LIMIT) return;
             output += String(chunk);
@@ -724,7 +770,7 @@ export function createOpen(subprocess, config, lifetime) {
         if (wantsInspection) await inspectionPromise;
         else await inspectCodexHome(codexHome);
         const signature = inspectCache.get(codexHome)?.signature;
-        const cacheKey = signature == null ? null : [codexHome, resolvedPath, resolvedVersion, signature].join('\0');
+        const cacheKey = signature == null ? null : [codexHome, resolvedPath, resolvedVersion.version, resolvedVersion.signature, signature].join('\0');
         if (cacheKey && catalogProbeCache?.key === cacheKey && catalogProbeCache.until > Date.now()) {
           return catalogProbeCache.catalog;
         }
@@ -745,23 +791,31 @@ export function createOpen(subprocess, config, lifetime) {
         };
         probeSignal?.throwIfAborted?.();
         if (!cacheKey) return run(probeSignal);
-        let entry = catalogProbes.get(cacheKey);
-        if (!entry || entry.budget?.aborted) {
-          const controller = new AbortController();
-          entry = { controller, budget, waiters: 0, promise: null };
-          catalogProbes.set(cacheKey, entry);
-          const sharedSignal = budget ? AbortSignal.any([controller.signal, budget]) : controller.signal;
-          entry.promise = raceAbort(run(sharedSignal), sharedSignal).finally(() => {
-            if (catalogProbes.get(cacheKey) === entry) catalogProbes.delete(cacheKey);
-          });
-        }
-        entry.waiters++;
-        try {
-          return await raceAbort(entry.promise, probeSignal);
-        } finally {
-          if (--entry.waiters === 0 && catalogProbes.get(cacheKey) === entry) {
-            catalogProbes.delete(cacheKey);
-            entry.controller.abort();
+        for (let attempt = 0; ; attempt++) {
+          probeSignal?.throwIfAborted?.();
+          let entry = catalogProbes.get(cacheKey);
+          if (!entry || entry.budget?.aborted) {
+            const controller = new AbortController();
+            entry = { controller, budget, waiters: 0, promise: null };
+            catalogProbes.set(cacheKey, entry);
+            const sharedSignal = budget ? AbortSignal.any([controller.signal, budget]) : controller.signal;
+            entry.promise = raceAbort(run(sharedSignal), sharedSignal).finally(() => {
+              if (catalogProbes.get(cacheKey) === entry) catalogProbes.delete(cacheKey);
+            });
+          }
+          entry.waiters++;
+          try {
+            return await raceAbort(entry.promise, probeSignal);
+          } catch (error) {
+            // A late waiter may reuse its remaining budget once, but never retry its own
+            // cancellation/timeout or an ordinary probe failure.
+            if (attempt > 0 || probeSignal?.aborted || entry.budget === budget
+              || !entry.budget?.aborted || error !== entry.budget.reason) throw error;
+          } finally {
+            if (--entry.waiters === 0 && catalogProbes.get(cacheKey) === entry) {
+              catalogProbes.delete(cacheKey);
+              entry.controller.abort();
+            }
           }
         }
       };
@@ -794,7 +848,7 @@ export function createOpen(subprocess, config, lifetime) {
       if (!home?.isDirectory()) {
         throw codedError('Codex 登录/配置目录不存在或不可用。请检查 codexHome 路径后再试。', 'CODEX_CONFIG_INVALID');
       }
-      const handshakeVersion = desktopVersion ?? codexVersion;
+      const handshakeVersion = desktopVersion ?? codexVersion.version;
       const { outputVerbosity, idleTimeoutMs } = readPreferences();
       // MCP tool calls must be able to run as long as the turn heartbeat allows, otherwise a
       // legitimately long tool is killed at 600 s even when idleTimeoutSec is larger. The

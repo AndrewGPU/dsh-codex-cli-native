@@ -2474,11 +2474,11 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs
     }
     for (const it of Array.isArray(p.turn.items) ? p.turn.items : []) yield* item(it);
     if (![...blocks.values()].some(b => b.kind === 'text' && b.phase !== 'commentary' && b.value.trim())) {
-      // Only a normal completion, with no human steer and the host's explicit
-      // notice-only consent, may end without any answer. A real error keeps its
-      // original path above.
+      // Only a normal completion with no human steer and the host's explicit
+      // consent may end without an answer. A real error keeps its original path above.
       let silent = false;
-      try { silent = typeof mayEndSilently === 'function' && await mayEndSilently() === true; } catch { silent = false; }
+      const hasCommentary = [...blocks.values()].some(b => b.kind === 'text' && b.phase === 'commentary' && b.value.trim());
+      try { silent = typeof mayEndSilently === 'function' && await mayEndSilently(hasCommentary) === true; } catch { silent = false; }
       if (!silent) throw codedError('Codex completed without an answer.', 'EMPTY_RESPONSE');
     }
     for (const { index, kind, value } of blocks.values()) yield { type: 'block-end', index, block: { type: kind, text: value } };
@@ -2826,20 +2826,28 @@ function canResume(entry, fingerprint, messages, snapshots, reuse) {
     assistantCalls.delete(tc.callId);
   }
   if (assistantCalls.size !== 0) return null;
-  const trailing = messages.slice(baseCount + 1);
-  if (trailing.length < entry.pendingCalls.length) return null;
-  const toolSlice = trailing.slice(0, entry.pendingCalls.length);
+  const toolStart = baseCount + 1;
+  const toolEnd = toolStart + entry.pendingCalls.length;
+  if (messages.length < toolEnd) return null;
   const toolByCallId = new Map();
-  for (const msg of toolSlice) {
+  for (let i = toolStart; i < toolEnd; i++) {
+    const msg = messages[i];
     if (msg?.role !== 'tool' || !text(msg.toolCallId) || !Array.isArray(msg.content) || toolByCallId.has(msg.toolCallId)) {
       return null;
     }
     toolByCallId.set(msg.toolCallId, msg);
   }
   if (!entry.pendingCalls.every(tc => toolByCallId.has(tc.callId))) return null;
-  const extraMessages = trailing.slice(entry.pendingCalls.length).filter(msg => !isToolRegistryMarker(msg));
-  if (extraMessages.length > 0 && !extraMessages.every(msg => msg?.role === 'user')) return null;
-  return { toolByCallId, extraMessages };
+  const tail = messages.slice(toolEnd);
+  if (tail.length && tail.every(isToolRegistryMarker)) {
+    // Fresh replay preserves image detail and its per-turn budget.
+    for (const msg of toolByCallId.values()) {
+      if (msg.content.some(block => block?.type === 'image')) return null;
+    }
+    return { toolByCallId, extraMessages: [] };
+  }
+  if (!tail.every(msg => msg?.role === 'user')) return null;
+  return { toolByCallId, extraMessages: tail };
 }
 
 // A parked idle thread already holds the previous turn's answer, so only messages added
@@ -2872,7 +2880,9 @@ function canContinue(entry, fingerprint, messages, snapshots, reuse) {
 async function buildToolResponses(pendingCalls, toolByCallId, { attachments, signal, mapHostPath }) {
   let imageCount = 0;
   for (const tc of pendingCalls) {
-    for (const block of toolByCallId.get(tc.callId).content) {
+    const msg = toolByCallId.get(tc.callId);
+    validateReplayMessage(msg);
+    for (const block of msg.content) {
       if (block?.type === 'image' && block.offloaded !== true) imageCount++;
     }
   }
@@ -4061,12 +4071,16 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
           if (acquired.warmHit) bindClientRoute(client, null);
           // Verify the exact model and optional effort on the authenticated generation client.
           const key = currentKey();
+          const catalog = cache;
           let models;
-          if (cache && cache.key === key && cache.until > Date.now() && cache.models.has(model)
-            && sameCatalogConfig(client.config, cache.config)) {
+          if (catalog && catalog.key === key && catalog.until > Date.now() && catalog.models.has(model)
+            && sameCatalogConfig(client.config, catalog.config)) {
             const account = await readAccount(client);
-            if (!isAccountReady(account, client.config)) { cache = undefined; throw codedError(loginMessage, 'AUTH'); }
-            models = cache.models;
+            if (!isAccountReady(account, client.config)) {
+              if (cache === catalog) cache = undefined;
+              throw codedError(loginMessage, 'AUTH');
+            }
+            models = catalog.models;
           } else {
             const priorModels = lastGood && lastGood.key === key ? lastGood.models : undefined;
             const priorConfig = lastGood && lastGood.key === key ? lastGood.config : null;
@@ -4078,7 +4092,10 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
             const modelsPromise = readModels(client, client.config, priorModels, open.codexHome?.() ?? '', priorConfig);
             modelsPromise.catch(() => {});
             const account = await accountPromise;
-            if (!isAccountReady(account, client.config)) { cache = undefined; throw codedError(loginMessage, 'AUTH'); }
+            if (!isAccountReady(account, client.config)) {
+              if (cache === catalog) cache = undefined;
+              throw codedError(loginMessage, 'AUTH');
+            }
             const result = await modelsPromise;
             ({ models } = result);
             // Backfill the catalog from this cold-start read so the next stream()/resolveModel()
@@ -4267,9 +4284,9 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
           // billion-context markers only exist when this turn actually runs through the relay.
           hideBiliMarkers: Boolean(useBiliRelay && client?.routeToken && client.relayUpstream === true),
           // A human steer, even one completed after the turn finished, forbids a silent stop.
-          mayEndSilently: async () => {
+          mayEndSilently: async hasCommentary => {
             await releaseStepLease(false);
-            return steered.length === 0 && await stepLease?.mayEndSilently?.() === true;
+            return steered.length === 0 && await stepLease?.mayEndSilently?.(hasCommentary) === true;
           },
         });
         let outcome;

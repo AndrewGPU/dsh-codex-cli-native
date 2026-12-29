@@ -1245,7 +1245,7 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
   const notice = sender => ({
     role: 'user',
     content: [{ type: 'text', text: body }],
-    source: { kind: 'subagent-settled', form: 'notice', summary: 'x', senderSessionId: sender },
+    source: { kind: 'subagent-settled', form: 'notice', summary: 'x', stopReason: 'completed', senderSessionId: sender },
   });
   const relay = sender => ({
     role: 'user',
@@ -1268,10 +1268,16 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
     id, role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text }],
   });
   const relayA = { ...relay('child_a'), id: 'm_notice_relay' };
+  const relayB = { ...relay('child_b'), id: 'm_notice_relay_b' };
   const answerA = answer();
   const omittedA = omitted('child_a', 'm_notice_omitted');
   const omittedB = omitted('child_b', 'm_notice_omitted_b');
   const omittedBad = omitted('child_a', 'm_notice_bad', [{ type: 'text', text: 'diagnostic' }]);
+  const paired = ({ relays = [relayA, relayB], omissions = [omittedB, omittedA], ...extra } = {}) => ({
+    messages: [...relays, answerA, ...omissions],
+    priorSteps: [{ admitted: relays }], finalAdmitted: omissions,
+    descendants: [inactive('child_a'), inactive('child_b')], ...extra,
+  });
   const longAddress = 'parent-with-a-long-name/worker-with-a-long-name';
   const longSummary = `Background subagent ${longAddress} finished and will do no further work unless you send it more.`;
   const longBoundSummary = `${longSummary.slice(0, 119)}…`;
@@ -1305,6 +1311,11 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
   const endedABC = () => [inactive('child_a'), inactive('child_b'), inactive('child_c')];
   const queued = (...messages) => messages.map((message, index) => ({ ...message, id: `pending_${index}` }));
   const pendingC = () => queued(relay('child_c'), notice('child_c'));
+  const request = { ...human('delegate and wait'), id: 'human_delegate' };
+  const start = (id = 'child_a', parentSessionId = 'sess_parent', local = true) => ({ id, parentSessionId, local, runId: `run_${id}` });
+  const delegated = (starts = [start()], commentary = 'Working on it', extra = {}) => ({
+    starts, turnCommentary: [commentary], ...extra,
+  });
   try {
     for (const [label, messages, descendants, childStatus, listError, expected, continuation = {}] of [
       ['relay, notice and snapshot from the same sender', [relay('child_a'), notice('child_a'), snapshot()], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'stop'],
@@ -1323,6 +1334,51 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
       ['ended C notice queued only on parent next-turn', noticesAB(), endedABC(), 'idle', undefined, 'EMPTY_RESPONSE', { nextTurn: queued(notice('child_c')) }],
       ['same-turn prior human input blocks queued-child continuation', noticesAB(), endedABC(), 'idle', undefined, 'EMPTY_RESPONSE', { nextStep: pendingC(), priorHuman: true }],
       ['non-notice input', [human('hello')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
+      ['12/1 new direct child and older running child after two progress messages', [request], [running('child_a', 'sess_parent'), running('old_child', 'sess_parent')], 'running', undefined, 'stop', delegated([start()], '', {
+        turn: 12, step: 1, progress: ['已委派子任务。', '正在等待结果。'], preStepBeforeCatalog: true,
+      })],
+      ['new direct child settled and relay queued after start', [request], [inactive('child_a')], 'idle', undefined, 'stop', delegated([start()], 'Working', { queueAfterStart: queued(relay('child_a')) })],
+      ['new direct child settled and notice queued after start', [request], [inactive('child_a')], 'idle', undefined, 'stop', delegated([start()], 'Working', { queueAfterStart: queued(notice('child_a')) })],
+      ['new result queued after child disposal', [request], [inactive('child_a')], 'idle', undefined, 'stop', delegated([start()], 'Working', { queueAfterStart: queued(relay('child_a')), removeOnList: 'child_a' })],
+      ['same id replaced while listing descendants', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated([start()], 'Working', { replaceOnList: 'child_a' })],
+      ['queued result with replaced child instance', [request], [inactive('child_a')], 'idle', undefined, 'EMPTY_RESPONSE', delegated([start()], 'Working', { queueAfterStart: queued(relay('child_a')), replaceOnList: 'child_a' })],
+      ['old relay already queued before same child start', [request], [inactive('child_a')], 'idle', undefined, 'EMPTY_RESPONSE', delegated([start()], 'Working', { nextStep: queued(relay('child_a')) })],
+      ['old notice already queued before same child start', [request], [inactive('child_a')], 'idle', undefined, 'EMPTY_RESPONSE', delegated([start()], 'Working', { nextStep: queued(notice('child_a')) })],
+      ['old next-turn result moved to next-step after start', [request], [inactive('child_a')], 'idle', undefined, 'EMPTY_RESPONSE', delegated([start()], 'Working', { nextTurn: queued(relay('child_a')), moveAfterStart: true })],
+      ['existing running child without new start', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated([])],
+      ['cold resume start without new catalog', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated([start()], 'Working', { coldResume: true })],
+      ['child canceled while still running', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated([start()], 'Working', { abortChildOnList: 'child_a' })],
+      ['assembly before child pre-step', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'stop', delegated([start()], '', { assemblyOnly: true, progress: ['First', 'Second'] })],
+      ['tool-step assembly before child pre-step', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'stop', delegated([start()], 'Working', { assemblyOnly: true, assemblyToolStep: true })],
+      ['assembly child canceled while still running', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated([start()], 'Working', { assemblyOnly: true, abortChildOnList: 'child_a' })],
+      ['assembly without signal', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated([start()], 'Working', { assemblyOnly: true, noAssemblySignal: true })],
+      ['preview assembly is not execution evidence', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated([start()], 'Working', { assemblyOnly: true, previewAssembly: true })],
+      ['canceled child relay alone is not success', [request], [inactive('child_a')], 'idle', undefined, 'EMPTY_RESPONSE', delegated([start()], 'Working', { abortChildOnList: 'child_a', queueAfterStart: queued(relay('child_a')) })],
+      ...['aborted', 'error', 'refusal', 'max-tokens', undefined].map(stopReason => [
+        `queued ${stopReason} settlement cannot authorize silence`, [request], [inactive('child_a')], 'idle', undefined, 'EMPTY_RESPONSE',
+        delegated([start()], 'Working', { queueAfterStart: queued(relay('child_a'), {
+          ...notice('child_a'), source: { ...notice('child_a').source, stopReason },
+        }) }),
+      ]),
+      ['no progress after new start', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated([start()], '')],
+      ['reasoning alone after new start', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated([start()], '', { turnReasoning: ['thinking'] })],
+      ['whitespace progress after new start', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated([start()], '   ')],
+      ['explicit final needs no child evidence', [request], [], 'idle', undefined, 'answer', { turnFinal: ['done'] }],
+      ['new child idle without a queued result', [request], [inactive('child_a')], 'idle', undefined, 'EMPTY_RESPONSE', delegated()],
+      ['catalog running but live agent idle', [request], [running('child_a', 'sess_parent')], 'idle', undefined, 'EMPTY_RESPONSE', delegated()],
+      ['other running child is not the started child', [request], [running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated()],
+      ['grandchild start is not direct', [request], [running('child_a', 'other_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated([start('child_a', 'other_parent')])],
+      ['listed child has a different parent', [request], [running('child_a', 'other_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated()],
+      ['nonlocal start is not evidence', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated([start('child_a', 'sess_parent', false)])],
+      ['unrelated queued child is not evidence', [request], [inactive('child_a'), inactive('child_b')], 'idle', undefined, 'EMPTY_RESPONSE', delegated([start()], 'Working', { nextStep: queued(relay('child_b')) })],
+      ['queued human blocks a matching running child', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated([start()], 'Working', { nextStep: queued(relay('child_a'), human('interrupt')) })],
+      ['human interrupts after child starts', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated([start()], 'Working', { queueAfterStart: queued(human('interrupt')) })],
+      ['next-turn human blocks a matching running child', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated([start()], 'Working', { nextTurn: queued(human('interrupt')) })],
+      ['start from previous step is not reused', [request], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', {
+        priorSteps: [{ admitted: [request] }], startsByTurn: [[start()], []], turnTexts: ['prior answer'], turnCommentary: ['', 'Working'],
+      }],
+      ['mixed human and notice remains an error', [request, notice('child_a')], [running('child_a', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE', delegated()],
+      ['listing failure after start remains an error', [request], [running('child_a', 'sess_parent')], 'running', new Error('listing failed'), 'EMPTY_RESPONSE', delegated()],
       ['mixed human and notice', [notice('child_a'), human('hello')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
       ['mixed human with relay and notice from the same sender', [notice('child_a'), relay('child_a'), human('hello')], [running('child_a', 'sess_parent'), running('child_b', 'sess_parent')], 'running', undefined, 'EMPTY_RESPONSE'],
       ['query failure', [notice('child_a')], [], 'running', new Error('listing failed'), 'EMPTY_RESPONSE'],
@@ -1330,6 +1386,48 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
         messages: [relayA, answerA, omittedA, snapshot()],
         finalAdmitted: [omittedA, snapshot()],
       }),
+      settlementCase('two relays and reverse-order standard settlements', 'stop', {
+        messages: [{ ...relayA, id: 'older_relay' }, relayA, snapshot(), relayB, answerA, omittedB, snapshot(), omittedA, snapshot()],
+        priorSteps: [{ admitted: [relayA, snapshot(), relayB] }],
+        finalAdmitted: [omittedB, snapshot(), omittedA],
+        descendants: [inactive('child_a'), inactive('child_b')],
+      }),
+      settlementCase('two relays across adjacent turns', 'stop', paired({
+        turn: 6, step: 1, finalSignal: new AbortController().signal,
+      })),
+      settlementCase('missing settlement from paired batch', 'EMPTY_RESPONSE', paired({
+        omissions: [omittedA],
+      })),
+      settlementCase('duplicate relay sender', 'EMPTY_RESPONSE', paired({
+        relays: [relayA, { ...relayB, source: relayA.source }],
+      })),
+      settlementCase('duplicate relay id', 'EMPTY_RESPONSE', paired({
+        relays: [relayA, { ...relayB, id: relayA.id }],
+      })),
+      settlementCase('settlement reuses prior relay id', 'EMPTY_RESPONSE', paired({
+        omissions: [omittedB, { ...omittedA, id: relayA.id }],
+      })),
+      settlementCase('missing relay id', 'EMPTY_RESPONSE', paired({
+        relays: [relayA, { ...relayB, id: '' }],
+      })),
+      settlementCase('duplicate settlement sender', 'EMPTY_RESPONSE', paired({
+        omissions: [{ ...omittedB, source: omittedA.source, content: omittedA.content }, omittedA],
+      })),
+      settlementCase('diagnostic in paired settlement', 'EMPTY_RESPONSE', paired({
+        omissions: [omittedB, omittedBad],
+      })),
+      settlementCase('request relay sender differs from admission', 'EMPTY_RESPONSE', paired({
+        messages: [relayA, { ...relayB, source: relayA.source }, answerA, omittedB, omittedA],
+      })),
+      settlementCase('request has extra relay before answer', 'EMPTY_RESPONSE', paired({
+        messages: [relayA, relayB, { ...relayA, id: 'extra_relay' }, answerA, omittedB, omittedA],
+      })),
+      settlementCase('request repeats adjacent paired relay id', 'EMPTY_RESPONSE', paired({
+        messages: [relayA, relayA, relayB, answerA, omittedB, omittedA],
+      })),
+      settlementCase('request has intervening input after answer', 'EMPTY_RESPONSE', paired({
+        messages: [relayA, relayB, answerA, human('intervening'), omittedB, omittedA],
+      })),
       settlementCase('adjacent next-turn first step with new signal', 'stop', {
         turn: 6, step: 1, finalSignal: new AbortController().signal,
       }),
@@ -1385,8 +1483,41 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
           const text = turnTexts[index];
           const commentary = turnCommentary[index];
           queueMicrotask(() => {
+            const item = (value) => stdout.write(JSON.stringify({ method: 'item/completed', params: { threadId: 'thr_notice', turnId: 'turn_notice', item: value } }) + '\n');
+            for (const [i, progress] of (continuation.progress ?? []).entries()) {
+              item({ type: 'agentMessage', id: `progress_${i}`, phase: 'commentary', text: progress });
+            }
+            for (const info of continuation.startsByTurn?.[index] ?? continuation.starts ?? []) {
+              env.listeners.get('subagent/start')?.(info);
+              const child = childAgents.get(info.id);
+              const childStep = () => child && env.listeners.get('agent/pre-step')?.({ agent: child, signal: childSignals.get(info.id).signal }, async () => ({ kind: 'enter', messages: [] }));
+              if (continuation.assemblyOnly && child) {
+                const owner = continuation.assemblyToolStep ? { toolStep: { agent: child, declarations: [] } }
+                  : { agent: child, ...(continuation.previewAssembly ? {} : { toolStep: { agent: child, declarations: [] } }) };
+                const signal = continuation.noAssemblySignal ? undefined : childSignals.get(info.id).signal;
+                // Assembly is entered but remains suspended before the child's pre-step.
+                env.listeners.get('system-prompt/assemble')({}, { ...owner, signal }, () => new Promise(() => {}));
+              }
+              if (continuation.preStepBeforeCatalog) childStep();
+              if (!continuation.coldResume && info.local) env.listeners.get('session/event')?.(
+                { id: info.parentSessionId }, { type: 'subagent/catalog', data: { childId: info.id, mode: 'continuable' } },
+              );
+              if (!continuation.preStepBeforeCatalog && !continuation.assemblyOnly) childStep();
+            }
+            if (continuation.queueAfterStart) {
+              inbox.nextStep = continuation.queueAfterStart;
+              before.nextStep = structuredClone(inbox.nextStep);
+            }
+            if (continuation.moveAfterStart) {
+              inbox.nextStep = inbox.nextTurn;
+              inbox.nextTurn = [];
+              before.nextStep = structuredClone(inbox.nextStep);
+              before.nextTurn = [];
+            }
+            if (continuation.turnReasoning?.[index]) item({ type: 'reasoning', id: `r_${index}`, summary: [continuation.turnReasoning[index]] });
+            if (continuation.turnFinal?.[index]) item({ type: 'agentMessage', id: `f_${index}`, phase: 'final_answer', text: continuation.turnFinal[index] });
             if (text) stdout.write(JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId: 'thr_notice', turnId: 'turn_notice', itemId: `m_notice_${index + 1}`, delta: text } }) + '\n');
-            if (commentary) stdout.write(JSON.stringify({ method: 'item/completed', params: { item: { type: 'agentMessage', id: `m_commentary_${index + 1}`, phase: 'commentary', text: commentary } } }) + '\n');
+            if (commentary) item({ type: 'agentMessage', id: `m_commentary_${index + 1}`, phase: 'commentary', text: commentary });
             stdout.write(JSON.stringify({ method: 'turn/completed', params: { threadId: 'thr_notice', turn: { id: 'turn_notice', status: 'completed', items: [] } } }) + '\n');
           });
         }
@@ -1394,12 +1525,30 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
       const inbox = { nextStep: continuation.nextStep ?? [], nextTurn: continuation.nextTurn ?? [] };
       const before = structuredClone(inbox);
       const agent = { id: 'agent_notice', session: { id: 'sess_parent' }, inbox };
+      const childSignals = new Map(descendants.map(entry => [entry.id, new AbortController()]));
+      const childAgents = new Map(descendants.map(entry => [entry.id, {
+        status: childStatus, inbox: { hasPending: childStatus === 'idle' },
+        session: { id: entry.id, header: { origin: 'subagent', parentSession: entry.parentId } },
+      }]));
       const calls = [];
       let listCall = 0;
       const stepDescendants = continuation.priorDescendants ?? [];
       const env = mockCtx(sub, {
-        agents: { get: sid => (sid === 'sess_parent' ? agent : (descendants.some(entry => entry.id === sid) ? { status: childStatus, inbox: { hasPending: childStatus === 'idle' } } : undefined)) },
-        subagents: { async listDescendants(rootId, signal) { calls.push([rootId, signal]); if (listError) throw listError; return stepDescendants[listCall++] ?? descendants; } },
+        agents: { get: sid => sid === 'sess_parent' ? agent : childAgents.get(sid) },
+        subagents: { async listDescendants(rootId, signal) {
+          calls.push([rootId, signal]);
+          if (listError) throw listError;
+          if (continuation.abortChildOnList) childSignals.get(continuation.abortChildOnList)?.abort();
+          if (continuation.replaceOnList) {
+            await Promise.resolve();
+            childAgents.set(continuation.replaceOnList, { status: childStatus });
+          }
+          if (continuation.removeOnList) {
+            await Promise.resolve();
+            childAgents.delete(continuation.removeOnList);
+          }
+          return stepDescendants[listCall++] ?? descendants;
+        } },
       });
       apply(env.ctx, { executable: '/bin/codex', codexHome: home, transport: 'auto' });
       const ac = new AbortController();
@@ -1429,14 +1578,23 @@ test('agent/pre-step notice leases gate silent endings by sender and active chil
       const result = await preStep(finalAdmitted, continuation.turn ?? 5, finalSignal, continuation.step);
       assert.deepEqual(result, { kind: 'enter', messages: finalAdmitted }, label);
       assert.equal(nextCalls, (continuation.priorHuman ? 1 : 0) + (continuation.priorSteps?.length ?? 0) + 1, label);
-      if (expected === 'stop') {
-        await stream(messages, finalSignal);
+      if (expected === 'answer') {
+        await assert.doesNotReject(() => stream(messages, finalSignal), label);
+        assert.equal(chunks.at(-1)?.reason.kind, 'stop', label);
+        assert.equal(calls.length, 0, label);
+      } else if (expected === 'stop') {
+        await assert.doesNotReject(() => stream(messages, finalSignal), label);
         assert.equal(chunks.at(-1)?.type, 'finish', label);
         assert.equal(chunks.at(-1)?.reason.kind, 'stop', label);
         assert.equal(calls.length, 1, label);
         assert.equal(calls[0][0], 'sess_parent', label);
+        if (continuation.progress) {
+          assert.equal(turnIndex, 1, label);
+          assert.deepEqual(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), continuation.progress, label);
+        }
       } else {
         await assert.rejects(() => stream(messages, finalSignal), err => err?.code === 'EMPTY_RESPONSE', label);
+        if (listError) assert.equal(calls.length, 1, label);
       }
       assert.deepEqual(agent.inbox, before, label);
       await env.adapters[0].adapter.dispose?.();

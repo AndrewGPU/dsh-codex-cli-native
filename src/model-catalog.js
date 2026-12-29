@@ -15,13 +15,14 @@ export const MODEL_CATALOG_FILENAME = 'dsh-model-catalog.json';
 export const DEFAULT_CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
 
 // Remember only successful on-disk catalogs, keyed by codexHome and validated by the
-// (mtimeMs, size) of both files. The catalog's own fetched_at drives the TTL so an explicit
+// (dev, ino, mtimeMs, size) of both files. The catalog's own fetched_at drives the TTL so an explicit
 // `now` or a different `ttlMs` cannot be bypassed by the memory cache.
 const CATALOG_CACHE_MAX = 4;
-const catalogCache = new Map(); // codexHome -> { cacheMtimeMs, cacheSize, targetMtimeMs, targetSize, fetchedAtMs, result }
+const catalogCache = new Map(); // codexHome -> { cacheStat, targetStat, fetchedAtMs, result }
 
-function sameFileState(info, mtimeMs, size) {
-  return info && info.mtimeMs === mtimeMs && info.size === size;
+function sameFileState(info, previous) {
+  return info && previous && info.dev === previous.dev && info.ino === previous.ino
+    && info.mtimeMs === previous.mtimeMs && info.size === previous.size;
 }
 
 function rememberCatalog(codexHome, entry) {
@@ -145,8 +146,8 @@ export async function ensureDirectToolCatalog({
         stat(targetPath).catch(() => null),
       ]);
       signal?.throwIfAborted?.();
-      if (sameFileState(cacheStat, cached.cacheMtimeMs, cached.cacheSize)
-        && sameFileState(targetStat, cached.targetMtimeMs, cached.targetSize)) {
+      if (sameFileState(cacheStat, cached.cacheStat)
+        && sameFileState(targetStat, cached.targetStat)) {
         rememberCatalog(codexHome, cached);
         return { ...cached.result };
       }
@@ -175,10 +176,8 @@ export async function ensureDirectToolCatalog({
   ]);
   if (cacheStat && targetStat) {
     rememberCatalog(codexHome, {
-      cacheMtimeMs: cacheStat.mtimeMs,
-      cacheSize: cacheStat.size,
-      targetMtimeMs: targetStat.mtimeMs,
-      targetSize: targetStat.size,
+      cacheStat,
+      targetStat,
       fetchedAtMs: Date.parse(patched?.fetched_at ?? ''),
       result: { ...result },
     });

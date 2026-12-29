@@ -2309,6 +2309,37 @@ test('Fast stream re-reads the catalog when a cached key is reused by a differen
   }
 });
 
+test('stream preserves a refreshed catalog across the account check', async () => {
+  for (const [warm, ready] of [[true, true], [true, false], [false, false]]) {
+    const refreshed = mockClient({ onRequest: method => method === 'model/list'
+      ? { data: [{ model: 'other' }], nextCursor: null } : undefined });
+    let replacement;
+    const mock = mockClient({
+      account: ready ? undefined : null,
+      async onRequest(method) {
+        if (method === 'account/read') replacement = await adapter.refreshCatalog(refreshed.client);
+        if (method === 'turn/start') queueMicrotask(() => {
+          mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+      },
+    });
+    const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client });
+    if (warm) await adapter.refreshCatalog(mockClient().client);
+    const result = collect(adapter.stream(baseOptions({ model: 'gpt-5-codex', reasoningEffort: 'high' })));
+    if (ready) assert.equal((await result).find(chunk => chunk.type === 'text-delta')?.text, 'ok');
+    else {
+      await assert.rejects(result, error => error.code === 'AUTH');
+      assert.equal(mock.requests.some(r => r.method === 'thread/start'), false);
+      assert.equal(mock.requests.some(r => r.method === 'turn/start'), false);
+    }
+    assert.equal((await adapter.catalog()).models, replacement.models);
+    assert.equal(mock.requests.filter(r => r.method === 'account/read').length, 1);
+    assert.equal(mock.requests.filter(r => r.method === 'model/list').length, warm ? 0 : 1);
+    await adapter.dispose();
+  }
+});
+
 test('partial paginated rows are discarded when a later page fails, preserving the healthy fallback entry', async () => {
   let call = 0;
   let mock;
@@ -6450,12 +6481,15 @@ test('tool registry tail markers do not steer or rebuild, but mixed tails remain
     { type: 'image', url: 'data:image/png;base64,AQID' }, { type: 'file', attachment: { name: 'notes.txt' } }] };
   const cases = [
     { tail: [marker], steer: false },
-    { tail: [marker, notice, marker, user, marker], steer: true },
+    { tail: [marker], reject: true, toolBlock: { type: 'unknown-block' } },
+    { tail: [marker], rebuild: true, toolBlock: user.content[1] },
+    { tail: [marker, notice, marker, user, marker], rebuild: true },
+    { tail: [user], steer: true },
     { tail: [{ ...marker, content: [...marker.content, { type: 'text', text: 'instruction' }] }], rebuild: true },
     { tail: [{ ...marker, content: [...marker.content, { type: 'file', attachment: { name: 'extra' } }] }], reject: true },
     { tail: [{ ...marker, source: { kind: 'other' } }], rebuild: true },
   ];
-  for (const { tail, steer, rebuild, reject } of cases) {
+  for (const { tail, steer, rebuild, reject, toolBlock } of cases) {
     const mocks = [];
     const finish = () => queueMicrotask(() => {
       mocks[0].emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'done', delta: 'ok' } });
@@ -6482,6 +6516,7 @@ test('tool registry tail markers do not steer or rebuild, but mixed tails remain
       mocks.push(mock);
       return mock.client;
     };
+    open.preferences = () => ({ imageDetail: 'high' });
     const adapter = createAdapter(FakeLlmAdapter, { open, toolBatchSettleMs: 0, toolBatchMaxMs: 0 });
     const opts = { sessionId: 'registry-tail', tools: [toolSchema()] };
     try {
@@ -6489,7 +6524,7 @@ test('tool registry tail markers do not steer or rebuild, but mixed tails remain
       assert.equal(first.at(-1).reason.kind, 'tool-calls');
       const messages = [...baseOptions().messages,
         { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'read_file', arguments: '{"path":"a.txt"}' }] },
-        { role: 'tool', toolCallId: 'call_1', toolName: 'read_file', content: [{ type: 'text', text: 'file body' }] }, ...tail];
+        { role: 'tool', toolCallId: 'call_1', toolName: 'read_file', content: [{ type: 'text', text: 'file body' }, ...(toolBlock ? [toolBlock] : [])] }, ...tail];
       const original = structuredClone(messages);
       if (reject) {
         await assert.rejects(collect(adapter.stream(baseOptions({ ...opts, messages }))), err => err.code === 'CODEX_REQUEST_REJECTED');
@@ -6505,11 +6540,23 @@ test('tool registry tail markers do not steer or rebuild, but mixed tails remain
       assert.equal(mocks[0].toolReplies.length, rebuild ? 0 : 1);
       const steers = mocks[0].requests.filter(r => r.method === 'turn/steer');
       assert.equal(steers.length, steer ? 1 : 0);
+      if (toolBlock?.type === 'image') {
+        const output = mocks[1].requests.filter(r => r.method === 'thread/inject_items').flatMap(r => r.params.items)
+          .find(item => item.type === 'function_call_output')?.output;
+        const image = output?.find(item => item.type === 'input_image');
+        assert.equal(image?.detail, 'high');
+        assert.equal(image?.image_url, toolBlock.url);
+        assert.equal(mocks[0].toolReplies.length, 0);
+      }
+      if (rebuild && tail.includes(notice) && tail.includes(user)) {
+        const input = JSON.stringify(mocks[1].requests);
+        assert.ok(input.indexOf('subagent done') >= 0 && input.indexOf('follow up') > input.indexOf('subagent done'));
+        assert.ok(input.includes('AQID') && input.includes('notes.txt'));
+      }
       if (steer) {
         const input = JSON.stringify(steers[0].params.input);
-        const noticeIndex = input.indexOf('subagent done');
         const userIndex = input.indexOf('follow up');
-        assert.ok(noticeIndex >= 0 && userIndex > noticeIndex);
+        assert.ok(userIndex >= 0);
         assert.ok(input.includes('AQID') && input.includes('notes.txt'));
         assert.ok(!input.includes('tool-addition'));
       }
