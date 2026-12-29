@@ -6440,6 +6440,124 @@ test('canResume turn/steer resumes trailing user text and rejects a lost receipt
   }
 });
 
+test('tool registry tail markers do not steer or rebuild, but mixed tails remain conservative', async () => {
+  const marker = { role: 'developer', source: { kind: 'tool-registry' }, content: [
+    { type: 'tool-addition', toolName: 'read_file' }, { type: 'tool-removal', toolName: 'old' },
+  ] };
+  const notice = { role: 'user', source: { kind: 'subagent-settled', form: 'notice', senderSessionId: 'sub' },
+    content: [{ type: 'text', text: 'subagent done' }] };
+  const user = { role: 'user', content: [{ type: 'text', text: 'follow up' },
+    { type: 'image', url: 'data:image/png;base64,AQID' }, { type: 'file', attachment: { name: 'notes.txt' } }] };
+  const cases = [
+    { tail: [marker], steer: false },
+    { tail: [marker, notice, marker, user, marker], steer: true },
+    { tail: [{ ...marker, content: [...marker.content, { type: 'text', text: 'instruction' }] }], rebuild: true },
+    { tail: [{ ...marker, content: [...marker.content, { type: 'file', attachment: { name: 'extra' } }] }], reject: true },
+    { tail: [{ ...marker, source: { kind: 'other' } }], rebuild: true },
+  ];
+  for (const { tail, steer, rebuild, reject } of cases) {
+    const mocks = [];
+    const finish = () => queueMicrotask(() => {
+      mocks[0].emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'done', delta: 'ok' } });
+      mocks[0].emit({ method: 'turn/completed',
+        params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+    });
+    const open = async () => {
+      if (mocks.length) {
+        const fresh = answeringMockClient();
+        mocks.push(fresh);
+        return fresh.client;
+      }
+      const mock = mockClient({
+        onToolReply() { if (!steer) finish(); },
+        onRequest(method) {
+          if (method === 'turn/start') {
+            queueMicrotask(() => mock.emitToolCall({ id: 'req', params: {
+              threadId: 'thr_1', turnId: 'turn_1', callId: 'call_1', tool: 'read_file', arguments: { path: 'a.txt' },
+            } }));
+          }
+          if (method === 'turn/steer') { finish(); return { turnId: 'turn_1' }; }
+        },
+      });
+      mocks.push(mock);
+      return mock.client;
+    };
+    const adapter = createAdapter(FakeLlmAdapter, { open, toolBatchSettleMs: 0, toolBatchMaxMs: 0 });
+    const opts = { sessionId: 'registry-tail', tools: [toolSchema()] };
+    try {
+      const first = await collect(adapter.stream(baseOptions(opts)));
+      assert.equal(first.at(-1).reason.kind, 'tool-calls');
+      const messages = [...baseOptions().messages,
+        { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'read_file', arguments: '{"path":"a.txt"}' }] },
+        { role: 'tool', toolCallId: 'call_1', toolName: 'read_file', content: [{ type: 'text', text: 'file body' }] }, ...tail];
+      const original = structuredClone(messages);
+      if (reject) {
+        await assert.rejects(collect(adapter.stream(baseOptions({ ...opts, messages }))), err => err.code === 'CODEX_REQUEST_REJECTED');
+        assert.deepEqual(messages, original);
+        assert.equal(mocks[0].toolReplies.length, 0);
+        assert.equal(mocks[0].requests.some(r => r.method === 'turn/steer'), false);
+        continue;
+      }
+      const second = await collect(adapter.stream(baseOptions({ ...opts, messages })));
+      assert.equal(second.at(-1).reason.kind, 'stop');
+      assert.deepEqual(messages, original);
+      assert.equal(mocks.length, rebuild ? 2 : 1);
+      assert.equal(mocks[0].toolReplies.length, rebuild ? 0 : 1);
+      const steers = mocks[0].requests.filter(r => r.method === 'turn/steer');
+      assert.equal(steers.length, steer ? 1 : 0);
+      if (steer) {
+        const input = JSON.stringify(steers[0].params.input);
+        const noticeIndex = input.indexOf('subagent done');
+        const userIndex = input.indexOf('follow up');
+        assert.ok(noticeIndex >= 0 && userIndex > noticeIndex);
+        assert.ok(input.includes('AQID') && input.includes('notes.txt'));
+        assert.ok(!input.includes('tool-addition'));
+      }
+      if (!rebuild) assert.equal(mocks[0].requests.filter(r => r.method === 'thread/start').length, 1);
+    } finally { await adapter.dispose(); }
+  }
+});
+
+test('new bridge route is deleted once on bind, option assembly, or creation-time cancellation', async () => {
+  for (const failure of ['bind', 'options', 'abort']) {
+    const abort = new AbortController();
+    const started = Promise.withResolvers(), gate = Promise.withResolvers(), deleted = Promise.withResolvers();
+    const deletes = [];
+    let creates = 0, binds = 0, opens = 0;
+    const open = Object.assign(async () => { opens++; throw new Error('unexpected open'); }, {
+      bridgePreferences: () => ({ mcpBridge: true, billionContext: false, billionContextOrigin: '' }),
+    });
+    const bridge = {
+      hasTools: () => true, resolveBiliOrigin: () => undefined,
+      async createRoute() {
+        creates++;
+        started.resolve();
+        if (failure === 'abort') await gate.promise;
+        return { token: 'own-route', get mcpUrl() {
+          if (failure === 'options') throw new Error('options failed');
+          return 'http://127.0.0.1:9/mcp';
+        } };
+      },
+      bindRoute() { binds++; if (failure === 'bind') throw new Error('bind failed'); },
+      deleteRoute(token) { deletes.push(token); deleted.resolve(); },
+      unbindStep() {},
+    };
+    const adapter = createAdapter(FakeLlmAdapter, { open, bridge });
+    try {
+      const pending = collect(adapter.stream(baseOptions({ signal: abort.signal, tools: [toolSchema()] })));
+      const rejected = assert.rejects(pending);
+      await started.promise;
+      if (failure === 'abort') { abort.abort(); gate.resolve(); }
+      await rejected;
+      await deleted.promise;
+      assert.deepEqual(deletes, ['own-route']);
+      assert.equal(creates, 1);
+      assert.equal(binds, failure === 'abort' ? 0 : 1);
+      assert.equal(opens, 0);
+    } finally { gate.resolve(); await adapter.dispose(); }
+  }
+});
+
 test('parked idle reuse fails explicitly when the turn input overflows instead of dropping the body', async () => {
   const mocks = [];
   const open = async () => {

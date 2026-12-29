@@ -4,6 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { CODEX_CLIENT_NAME, codedError, connectCodex } from './rpc.js';
 import { ensureDirectToolCatalog } from './model-catalog.js';
+import { raceAbort } from './abort.js';
 
 const APP_CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
 const APP_CODEX_BINARY = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
@@ -663,6 +664,7 @@ export function createOpen(subprocess, config, lifetime) {
   if (typeof config?.codexHome?.get !== 'function') resolveSettings();
   // Keep only the latest successful non-empty probe across opens in this closure.
   let catalogProbeCache = null;
+  const catalogProbes = new Map();
   async function open(requestSignal, options = {}) {
     const persistent = options?.persistent === true;
     const signal = requestSignal ? AbortSignal.any([requestSignal, lifetime]) : lifetime;
@@ -715,7 +717,7 @@ export function createOpen(subprocess, config, lifetime) {
           reject(error);
         }
       });
-      const probeCatalog = async probeSignal => {
+      const probeCatalog = async (probeSignal, budget) => {
         // A valid catalog never reaches this probe; only an actual refresh waits for the
         // resolved binary/version and the config/auth inspection it is keyed on.
         const [resolvedPath, resolvedVersion] = await Promise.all([pathPromise, versionPromise]);
@@ -726,19 +728,42 @@ export function createOpen(subprocess, config, lifetime) {
         if (cacheKey && catalogProbeCache?.key === cacheKey && catalogProbeCache.until > Date.now()) {
           return catalogProbeCache.catalog;
         }
-        const refreshed = await runDebugModels(resolvedPath, probeSignal, []);
-        let catalog = refreshed?.models?.length ? refreshed : null;
-        if (!catalog) {
-          probeSignal?.throwIfAborted?.();
-          // A provider whose catalog refresh failed leaves Codex with an empty model list even
-          // though built-in models still run; the bundled catalog keeps their direct surface.
-          catalog = (await runDebugModels(resolvedPath, probeSignal, ['--bundled'])) ?? refreshed;
-        }
+        const run = async sharedSignal => {
+          const refreshed = await runDebugModels(resolvedPath, sharedSignal, []);
+          let catalog = refreshed?.models?.length ? refreshed : null;
+          if (!catalog) {
+            sharedSignal?.throwIfAborted?.();
+            // A provider whose catalog refresh failed leaves Codex with an empty model list even
+            // though built-in models still run; the bundled catalog keeps their direct surface.
+            catalog = (await runDebugModels(resolvedPath, sharedSignal, ['--bundled'])) ?? refreshed;
+          }
+          sharedSignal?.throwIfAborted?.();
+          if (cacheKey && catalog?.models?.length) {
+            catalogProbeCache = { key: cacheKey, until: Date.now() + CATALOG_PROBE_CACHE_TTL_MS, catalog };
+          }
+          return catalog;
+        };
         probeSignal?.throwIfAborted?.();
-        if (cacheKey && catalog?.models?.length) {
-          catalogProbeCache = { key: cacheKey, until: Date.now() + CATALOG_PROBE_CACHE_TTL_MS, catalog };
+        if (!cacheKey) return run(probeSignal);
+        let entry = catalogProbes.get(cacheKey);
+        if (!entry || entry.budget?.aborted) {
+          const controller = new AbortController();
+          entry = { controller, budget, waiters: 0, promise: null };
+          catalogProbes.set(cacheKey, entry);
+          const sharedSignal = budget ? AbortSignal.any([controller.signal, budget]) : controller.signal;
+          entry.promise = raceAbort(run(sharedSignal), sharedSignal).finally(() => {
+            if (catalogProbes.get(cacheKey) === entry) catalogProbes.delete(cacheKey);
+          });
         }
-        return catalog;
+        entry.waiters++;
+        try {
+          return await raceAbort(entry.promise, probeSignal);
+        } finally {
+          if (--entry.waiters === 0 && catalogProbes.get(cacheKey) === entry) {
+            catalogProbes.delete(cacheKey);
+            entry.controller.abort();
+          }
+        }
       };
       // Codex marks most models `code_mode_only`, which routes every tool call through the
       // code-mode host that DSH deliberately disables; MCP tools then fail closed with

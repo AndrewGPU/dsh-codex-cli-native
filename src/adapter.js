@@ -2837,7 +2837,7 @@ function canResume(entry, fingerprint, messages, snapshots, reuse) {
     toolByCallId.set(msg.toolCallId, msg);
   }
   if (!entry.pendingCalls.every(tc => toolByCallId.has(tc.callId))) return null;
-  const extraMessages = trailing.slice(entry.pendingCalls.length);
+  const extraMessages = trailing.slice(entry.pendingCalls.length).filter(msg => !isToolRegistryMarker(msg));
   if (extraMessages.length > 0 && !extraMessages.every(msg => msg?.role === 'user')) return null;
   return { toolByCallId, extraMessages };
 }
@@ -3633,32 +3633,33 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
           useBili: biliRelay,
           biliOriginOverride: bridgePrefs.billionContextOrigin,
         });
-        const cachedInfo = cachedModelInfo();
-        bridge.bindRoute(routeInfo.token, {
-          sessionId: auxiliaryPurpose ? null : sessionId,
-          purpose: auxiliaryPurpose ?? 'conversation',
-          model,
-          contextWindow: validContextWindow(cachedInfo?.context?.contextWindow) ?? null,
-          maxOutputTokens: maxOutputTokensFor(cachedInfo),
-          schemas: routeSchemas,
-          step: makeStepCallbacks(),
-          useBili: biliRelay,
-          biliOriginOverride: bridgePrefs.billionContextOrigin,
-          imageDetail: prefs.imageDetail,
-          serviceTier: prefs.speedMode === 'fast' ? 'priority' : null,
-          toolTimeoutMs: Math.max(600, Math.round(prefs.idleTimeoutMs / 1000)) * 1000,
-        });
-        const mergedOpts = {
-          ...(openOpts || {}),
-          ...(useMcpBridge ? { mcpBridgeUrl: routeInfo.mcpUrl } : {}),
-          ...(useMcpBridge || hasInspect ? { disableMcpServers: codexInfo?.mcpServers ?? [] } : {}),
-          ...(relayUpstream && upstreamBaseUrl ? {
-            biliRelayUrl: routeInfo.relayBaseUrl,
-            upstream: codexInfo.upstream,
-          } : {}),
-        };
         let opened;
         try {
+          openSignal?.throwIfAborted?.();
+          const cachedInfo = cachedModelInfo();
+          bridge.bindRoute(routeInfo.token, {
+            sessionId: auxiliaryPurpose ? null : sessionId,
+            purpose: auxiliaryPurpose ?? 'conversation',
+            model,
+            contextWindow: validContextWindow(cachedInfo?.context?.contextWindow) ?? null,
+            maxOutputTokens: maxOutputTokensFor(cachedInfo),
+            schemas: routeSchemas,
+            step: makeStepCallbacks(),
+            useBili: biliRelay,
+            biliOriginOverride: bridgePrefs.billionContextOrigin,
+            imageDetail: prefs.imageDetail,
+            serviceTier: prefs.speedMode === 'fast' ? 'priority' : null,
+            toolTimeoutMs: Math.max(600, Math.round(prefs.idleTimeoutMs / 1000)) * 1000,
+          });
+          const mergedOpts = {
+            ...(openOpts || {}),
+            ...(useMcpBridge ? { mcpBridgeUrl: routeInfo.mcpUrl } : {}),
+            ...(useMcpBridge || hasInspect ? { disableMcpServers: codexInfo?.mcpServers ?? [] } : {}),
+            ...(relayUpstream && upstreamBaseUrl ? {
+              biliRelayUrl: routeInfo.relayBaseUrl,
+              upstream: codexInfo.upstream,
+            } : {}),
+          };
           opened = await open(openSignal, mergedOpts);
         } catch (err) {
           bridge.deleteRoute(routeInfo.token);

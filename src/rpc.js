@@ -278,10 +278,11 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
   function close() {
     if (!closePromise) {
       stop('Codex transport closed', 'STREAM_CLOSED');
+      let timer;
       closePromise = Promise.race([
         Promise.resolve(child?.done).catch(() => {}),
-        new Promise(resolve => { const timer = setTimeout(resolve, 2000); timer.unref?.(); }),
-      ]).then(() => {});
+        new Promise(resolve => { timer = setTimeout(resolve, 2000); timer.unref?.(); }),
+      ]).then(() => {}).finally(() => { clearTimeout(timer); });
     }
     return closePromise;
   }

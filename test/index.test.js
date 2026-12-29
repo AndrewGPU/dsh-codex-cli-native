@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import http from 'node:http';
-import { createConnection, createServer } from 'node:net';
-import { chmod, lstat, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { inspectLiveUsageEndpoint, publishLiveUsage } from '../src/live-meter.js';
 
 const APP_NM = '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/';
 if (typeof registerHooks === 'function' && existsSync(APP_NM)) {
@@ -573,7 +571,7 @@ test('apply reports the current agent accumulated native usage and speed without
       assert.equal(res.kind, 'success');
       const meter = new RegExp(`最近原生轮次实测：合计 ${total} token · 输出 ${output} token · 均速 (\\d+\\.\\d) tok\\/s（输出 token ÷ 首步至最近回执耗时，含工具等待，非纯生成速率） · 最近真实回执：\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z`).exec(res.text);
       assert.ok(meter && Number(meter[1]) > 0, res.text);
-      assert.match(res.text, /可选实时视图私有接收端：/);
+      assert.doesNotMatch(res.text, /可选实时视图私有接收端|token-monitor-codex-live/);
       // These samples are 30/160 and 60/320; both display as 18.8%.
       assert.ok(res.text.includes(`输入缓存读取 ${cacheRead} token（命中 18.8%）`), res.text);
       assert.ok(res.text.includes('最近单次请求输入（含缓存）60 token'), res.text);
@@ -624,45 +622,6 @@ test('apply reports the current agent accumulated native usage and speed without
   } finally {
     await rm(home, { recursive: true, force: true });
   }
-});
-
-test('live usage snapshots use only a private same-user Unix socket', { skip: process.platform !== 'darwin' && process.platform !== 'linux', timeout: 5000 }, async t => {
-  const oldHome = process.env.HOME, home = await mkdtemp('/tmp/dsh-live-home-'), other = await mkdtemp('/tmp/dsh-live-other-');
-  const path = join(home, '.dsh-codex-cli-native-live.sock'), snapshot = { at: 1000, elapsedMs: 250, outputTokens: 20, totalTokens: 50 };
-  const received = [], otherConnections = [];
-  let server, otherServer, got;
-  t.after(async () => {
-    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
-    for (const item of [server, otherServer]) if (item?.listening) await new Promise(resolve => item.close(resolve));
-    await Promise.all([rm(home, { recursive: true, force: true }), rm(other, { recursive: true, force: true })]);
-  });
-  process.env.HOME = home;
-  assert.equal((await inspectLiveUsageEndpoint()).state, 'missing');
-  await publishLiveUsage(snapshot, () => true);
-  assert.equal(await lstat(path).then(() => true, () => false), false, 'missing endpoint is not created');
-  const done = new Promise(resolve => { got = resolve; });
-  server = createServer(socket => {
-    let frame = '';
-    socket.on('data', chunk => { frame += chunk; });
-    socket.on('end', () => { received.push(frame); got(); });
-  });
-  await new Promise(resolve => server.listen(path, resolve));
-  await chmod(path, 0o600); await publishLiveUsage(snapshot, () => true);
-  assert.equal((await inspectLiveUsageEndpoint()).state, 'found');
-  await done;
-  assert.equal(received[0], `${JSON.stringify(snapshot)}\n`);
-  assert.deepEqual(Object.keys(JSON.parse(received[0])).sort(), ['at', 'elapsedMs', 'outputTokens', 'totalTokens']);
-  await publishLiveUsage(snapshot, () => false);
-  await chmod(path, 0o666);
-  assert.equal((await inspectLiveUsageEndpoint()).state, 'invalid');
-  await publishLiveUsage(snapshot, () => true);
-  assert.equal(received.length, 1, 'cancelled or group/world-accessible sockets are not sent');
-  await rm(path);
-  otherServer = createServer(socket => { otherConnections.push(socket); socket.destroy(); });
-  await new Promise(resolve => otherServer.listen(join(other, 'socket'), resolve));
-  await symlink(join(other, 'socket'), path);
-  await publishLiveUsage(snapshot, () => true);
-  assert.equal(otherConnections.length, 0, 'symlink to another socket is not followed');
 });
 
 test('apply gates MCP tools/call by the assembled toolSet and runs the initiator context end to end', async () => {

@@ -102,7 +102,7 @@ async function withinProbeBudget(probe, signal, timeoutMs) {
   if (typeof AbortSignal?.timeout !== 'function') return probe(signal);
   const budget = AbortSignal.timeout(timeoutMs);
   const combined = signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, budget]) : budget;
-  return probe(combined);
+  return probe(combined, budget);
 }
 
 async function writeCatalog(targetPath, catalog) {

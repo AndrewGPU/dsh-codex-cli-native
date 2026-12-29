@@ -5,7 +5,6 @@ import { createAdapter, isAccountReady, isAdmittedContextMessage, isSubagentCont
 import { createBridge } from './src/bridge.js';
 import { watchFollowUps } from './src/followup.js';
 import { createOpen } from './src/launch.js';
-import { inspectLiveUsageEndpoint, publishLiveUsage } from './src/live-meter.js';
 
 export const name = 'codex-cli-native';
 export const inject = ['llm', 'subprocess'];
@@ -37,18 +36,6 @@ function windowText(label, value) {
 function receiptTimeText(ms) {
   const date = new Date(ms);
   return Number.isFinite(date.valueOf()) ? date.toISOString() : null;
-}
-
-async function liveReceiverText() {
-  let state;
-  try { state = (await inspectLiveUsageEndpoint())?.state; } catch { state = 'unreadable'; }
-  const label = '可选实时视图私有接收端';
-  if (state === 'found') return `${label}：已检测到本机端点（仅表示路径存在，不确认回执送达或入账）；请在 Token Monitor 展示 token-monitor-codex-live 视图`;
-  if (state === 'unsupported') return `${label}：当前平台不支持或路径过长`;
-  const view = '请确认已启用并在 Token Monitor 展示 token-monitor-codex-live 视图';
-  if (state === 'missing') return `${label}：未检测到；${view}（不影响本插件统计与已结算数据）`;
-  if (state === 'invalid') return `${label}：本机端点非当前用户私有 socket，不会发送；${view}`;
-  return `${label}：无法检测，不会发送；${view}`;
 }
 
 function authSummary(account, config) {
@@ -403,22 +390,8 @@ function createStepTracker(ctx) {
             && Number.isFinite(stepRead) && stepRead >= 0 && stepRead <= stepInput
             ? before.cacheRead + stepRead
             : null;
-          const latestAt = performance.now();
-          const receiptAt = Date.now();
-          activeMeter.latestAt = latestAt;
-          activeMeter.receiptAt = receiptAt;
-          const elapsedMs = latestAt - activeMeter.startedAt;
-          const header = agent.session?.header;
-          if (leaseActive && !options?.purpose && header && header.origin !== 'subagent' && header.origin !== 'side'
-            && !(header.delegationDepth > 0) && Number.isFinite(elapsedMs) && elapsedMs > 0
-            && activeMeter.total > 0 && Number.isSafeInteger(activeMeter.total) && activeMeter.output >= 0 && activeMeter.output <= activeMeter.total && Number.isSafeInteger(activeMeter.output)) {
-            publishLiveUsage({
-              at: receiptAt,
-              elapsedMs,
-              outputTokens: activeMeter.output,
-              totalTokens: activeMeter.total,
-            }, () => meters.get(agent) === activeMeter && activeMeter.latestAt === latestAt && !activeMeter.signal?.aborted).catch(() => {});
-          }
+          activeMeter.latestAt = performance.now();
+          activeMeter.receiptAt = Date.now();
         },
         recordMcpResult(success) {
           if (!leaseActive || meters.get(agent) !== activeMeter || activeMeter.signal !== meterSignal) return;
@@ -655,8 +628,6 @@ export function apply(ctx, config = {}) {
           if (mcp) result.text += `\n${mcp}`;
           const projection = sessionProjectionText(agent, ctx);
           if (projection) result.text += `\n${projection}`;
-          const receiver = await liveReceiverText();
-          if (receiver) result.text += `\n${receiver}`;
         }
         return result;
       },

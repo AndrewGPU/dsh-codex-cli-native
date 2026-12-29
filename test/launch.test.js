@@ -1026,6 +1026,105 @@ test('missing cache reuses one successful probe until CLI version or config chan
   }
 });
 
+test('overlapping catalog probes share work but not cancellation', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codex-probe-share-'));
+  const sub = mockSubprocess({ config: { model_provider: 'openai', web_search: 'disabled' } });
+  const spawn = sub.spawn.bind(sub);
+  const probes = [];
+  const budgets = [];
+  const started = Array.from({ length: 5 }, () => Promise.withResolvers());
+  const joined = Array.from({ length: 7 }, () => Promise.withResolvers());
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const any = AbortSignal.any.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    if (ms !== 15000) return timeout(ms);
+    const controller = new AbortController();
+    budgets.push(controller);
+    return controller.signal;
+  });
+  let joins = 0;
+  const observed = new Set();
+  t.mock.method(AbortSignal, 'any', signals => {
+    const combined = any(signals);
+    if (budgets.some(budget => budget.signal === signals[1]) && !observed.has(signals[1])) {
+      observed.add(signals[1]);
+      const add = combined.addEventListener.bind(combined);
+      combined.addEventListener = (...args) => {
+        if (args[0] === 'abort') joined[joins++]?.resolve();
+        return add(...args);
+      };
+    }
+    return combined;
+  });
+  sub.spawn = spec => {
+    if (spec.argv[1] !== 'debug') return spawn(spec);
+    const stdout = new PassThrough();
+    let finish;
+    const done = new Promise(resolve => { finish = resolve; });
+    const delayed = probes.length === 3;
+    const abort = () => { if (!delayed) finish({ exitCode: null, signal: 'SIGTERM' }); };
+    spec.signal.addEventListener('abort', abort, { once: true });
+    probes.push({ signal: spec.signal, complete: (slug = 'test') => {
+      spec.signal.removeEventListener('abort', abort);
+      stdout.write(JSON.stringify({ models: [{ slug, tool_mode: 'code_mode_only' }] }));
+      finish({ exitCode: 0, signal: null });
+    } });
+    started[probes.length - 1]?.resolve();
+    return { stdout, done, terminate: abort };
+  };
+  const open = createOpen(sub, { executable: '/bin/codex', codexHome: root }, new AbortController().signal);
+  const options = { mcpBridgeUrl: 'http://localhost/mcp' };
+  try {
+    const first = new AbortController();
+    const a = open(first.signal, options);
+    await started[0].promise; // A has started the shared probe; joined tracks waiter attachment.
+    const b = open(undefined, options);
+    await joined[1].promise;
+    assert.equal(probes.length, 1);
+    first.abort();
+    await assert.rejects(a, { name: 'AbortError' });
+    assert.equal(probes[0].signal.aborted, false);
+    probes[0].complete();
+    await (await b).close();
+    await (await open(undefined, options)).close();
+    assert.equal(probes.length, 1);
+    assert.equal(sub.specs.filter(spec => spec.argv[1] === 'app-server').length, 2);
+
+    await writeFile(join(root, 'config.toml'), '# changed\n');
+    const cancel = new AbortController();
+    const c = open(cancel.signal, options);
+    await started[1].promise;
+    cancel.abort();
+    await assert.rejects(c, { name: 'AbortError' });
+    assert.equal(probes[1].signal.aborted, true);
+    const d = open(undefined, options);
+    await started[2].promise;
+    probes[2].complete();
+    await (await d).close();
+
+    await writeFile(join(root, 'config.toml'), '# changed again\n');
+    const e = open(undefined, options);
+    await joined[4].promise;
+    await started[3].promise;
+    const budget = budgets.at(-1);
+    const f = open(undefined, options);
+    await joined[5].promise;
+    budget.abort();
+    assert.equal(probes[3].signal.aborted, true);
+    const g = open(undefined, options);
+    await started[4].promise;
+    probes[4].complete('new');
+    await Promise.all([e, f, g].map(async pending => (await pending).close()));
+    probes[3].complete('late');
+    await (await open(undefined, options)).close();
+    assert.equal(probes.length, 5);
+    const catalog = JSON.parse(await readFile(join(root, MODEL_CATALOG_FILENAME), 'utf8'));
+    assert.equal(catalog.models[0].slug, 'new');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('probe failure with a usable stale cache keeps the launch override', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-codex-catalog-probe-fail-'));
   try {
