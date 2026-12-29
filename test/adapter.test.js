@@ -5372,6 +5372,68 @@ test('park session eviction and dispose close ephemeral threads without thread/d
   }
 });
 
+test('parking under pressure keeps pending tool threads and their full replies', async () => {
+  const mocks = [];
+  const open = Object.assign(async () => {
+    const index = mocks.length;
+    const mock = index === 0 || index >= 9 ? answeringMockClient() : mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => mock.emitToolCall({ id: 'req_1', params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_1', tool: 'read_file', arguments: { path: 'a.txt' } } }));
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+      onToolReply() {
+        queueMicrotask(() => {
+          mock.emit(answerDelta('ok'));
+          mock.emit(answerCompleted('ok'));
+        });
+      },
+    });
+    mocks.push(mock);
+    return mock.client;
+  }, { preferences: () => ({ toolUsageWaitMs: 0 }) });
+  const adapter = createAdapter(FakeLlmAdapter, { open, toolBatchSettleMs: 0, toolBatchMaxMs: 0 });
+  const tools = [toolSchema('read_file')];
+  await collect(adapter.stream(baseOptions({ sessionId: 'pressure_idle' })));
+  for (let i = 0; i < 8; i++) {
+    const chunks = await collect(adapter.stream(baseOptions({ sessionId: `pressure_${i}`, tools })));
+    assert.equal(chunks.at(-1).reason.kind, 'tool-calls');
+  }
+  assert.equal(mocks[0].closeCalls, 1, 'idle is evicted before pending tools');
+  await collect(adapter.stream(baseOptions({ sessionId: 'pressure_extra' })));
+  assert.equal(mocks[9].closeCalls, 1, 'new idle is released when all eight tools are pending');
+  mocks[8].emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'compact', type: 'contextCompaction' } } });
+  await collect(adapter.stream(baseOptions({ sessionId: 'pressure_after_compaction' })));
+  assert.equal(mocks[8].closeCalls, 1, 'late compaction is evicted before valid tool threads');
+  const body = 'full tool result '.repeat(2000);
+  const result = await collect(adapter.stream(baseOptions({ sessionId: 'pressure_0', tools, messages: [
+    ...baseOptions().messages,
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'read_file', arguments: '{"path":"a.txt"}' }] },
+    { role: 'tool', toolCallId: 'call_1', content: [{ type: 'text', text: body }] },
+  ] })));
+  assert.equal(result.at(-1).reason.kind, 'stop');
+  assert.equal(mocks.length, 11, 'no new client or history replay');
+  assert.equal(mocks[1].requests.filter(r => r.method === 'thread/start').length, 1);
+  assert.ok(JSON.stringify(mocks[1].toolReplies).includes(body));
+  await adapter.dispose();
+  assert.ok(mocks.every(mock => mock.closeCalls === 1));
+});
+
+test('non-parkable tool requests inspect only for startup, not a parking fingerprint', async () => {
+  let inspections = 0;
+  const open = Object.assign(async () => answeringMockClient().client,
+    { inspectCodexHome: async () => { inspections++; return { mcpServers: [] }; } });
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const tools = [toolSchema('read_file')];
+  for (const options of [{ tools }, { tools, sessionId: 'aux_inspect', purpose: 'session-title' }]) {
+    const before = inspections;
+    const result = await collect(adapter.stream(baseOptions(options)));
+    assert.equal(result.at(-1).reason.kind, 'stop');
+    assert.equal(inspections - before, 1);
+  }
+  await adapter.dispose();
+});
+
 test('usage is reported per turn when reusing idle thread', async () => {
   let turnCount = 0;
   const mock = mockClient({

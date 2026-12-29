@@ -113,6 +113,41 @@ function httpPostHeld(url, body) {
   return { ready, finish() { req.end(data); return done; } };
 }
 
+test('bridge drops all additional contexts when step changes during image formatting', async () => {
+  const schemas = [{ name: 'image_tool', description: 'Image', parameters: { type: 'object', properties: {} } }];
+  let started, release;
+  const reading = new Promise(resolve => { started = resolve; });
+  const blocked = new Promise(resolve => { release = resolve; });
+  let reads = 0;
+  const tools = { schemas: () => schemas, async execute(input) {
+    return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'main' }] } }],
+      additionalContexts: ['old earlier', { role: 'user', content: [{ type: 'text', text: 'old secret' },
+        { type: 'image', attachment: { name: 'old.png', attachmentId: 'old' } },
+        { type: 'text', text: 'old trailing' }] }, 'old later'] };
+  } };
+  const bridge = createBridge({ getTools: () => tools, getAttachments: () => ({
+    async readImageRequest() { reads++; started(); await blocked; return { data: Buffer.from('image'), mediaType: 'image/png' }; },
+    imageHostPath: () => '/host/old.png',
+  }), mapHostPath: p => p });
+  try {
+    const route = await bridge.createRoute({ upstreamBaseUrl: 'https://example.test/v1', useBili: false });
+    const bind = () => bridge.bindRoute(route.token, { schemas, step: { agent: {}, signal: new AbortController().signal, runInInitiator: fn => fn() } });
+    bind();
+    const call = () => httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'image_tool', arguments: {} } });
+    const pending = call();
+    await Promise.race([reading, pending]);
+    assert.equal(reads, 1);
+    bind();
+    release();
+    assert.deepEqual((await pending).json.result.content, [{ type: 'text', text: 'main' }]);
+    const fresh = (await call()).json.result.content;
+    assert.ok(fresh.some(x => x.type === 'image' && x.data === Buffer.from('image').toString('base64')));
+    assert.ok(JSON.stringify(fresh).includes('old secret'));
+    assert.ok(JSON.stringify(fresh).includes('old earlier'));
+    assert.equal(reads, 2);
+  } finally { release(); await bridge.close(); }
+});
+
 test('readBiliOriginSync parses JSON proxy-origin, passthrough flag, plain URL, and explicit override', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-bili-origin-'));
   try {
@@ -146,6 +181,7 @@ test('bridge Streamable HTTP MCP executes DSH tools, handles deferred retry, and
   const executed = [];
   const mcpResults = [];
   let deferredActivated = false;
+  let activationFails = false;
   let initiatorWrapped = 0;
 
   const toolsService = {
@@ -157,17 +193,19 @@ test('bridge Streamable HTTP MCP executes DSH tools, handles deferred retry, and
         return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'activated bash' }] } }] };
       }
       if (input.name === 'read_doc' && !deferredActivated) {
-        return { results: [{ callId: input.callId, result: { isError: true, code: 'TOOL_DEFERRED', content: [{ type: 'text', text: 'tool is deferred and not yet loaded' }] } }] };
+        return { results: [{ callId: input.callId, result: { isError: true, code: 'TOOL_DEFERRED', content: [{ type: 'text', text: 'tool is deferred and not yet loaded' }] } }], additionalContexts: ['first context'] };
       }
       if (input.name === 'read_doc' && input.arguments.id === 'bad') {
         return { results: [{ callId: input.callId, result: { isError: true, content: [{ type: 'text', text: 'bad document' }] } }] };
       }
       if (input.name === 'defer_execute_tool') {
+        if (activationFails) throw new Error('activation failed');
         deferredActivated = true;
-        return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'activated' }] } }] };
+        return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'activated' }] } }], additionalContexts: [{ role: 'user', content: [{ type: 'file', attachment: { name: 'note.txt' } }] }, 'first context'] };
       }
       if (input.name === 'read_doc') {
-        return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: `doc:${input.arguments.id}` }] } }] };
+        if (input.arguments.id === 'throw') throw new Error('retry failed');
+        return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: `doc:${input.arguments.id}` }] } }], additionalContexts: input.arguments.id === '42' ? ['last context'] : [] };
       }
       return { results: [{ callId: input.callId, result: { content: [{ type: 'text', text: 'ok' }] } }] };
     },
@@ -219,10 +257,35 @@ test('bridge Streamable HTTP MCP executes DSH tools, handles deferred retry, and
     const doc = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'read_doc', arguments: { id: '42' } } });
     assert.equal(doc.json.result.isError, undefined);
     assert.equal(doc.json.result.content[0].text, 'doc:42');
+    assert.deepEqual(doc.json.result.content, [
+      { type: 'text', text: 'doc:42' },
+      { type: 'text', text: 'first context' },
+      { type: 'text', text: '[File "note.txt" (0 bytes)]' },
+      { type: 'text', text: 'first context' },
+      { type: 'text', text: 'last context' },
+    ]);
     assert.ok(initiatorWrapped >= 4);
     const badDoc = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'read_doc', arguments: { id: 'bad' } } });
     assert.equal(badDoc.json.result.isError, true);
     assert.deepEqual(mcpResults, [true, true, false], 'deferred activation/retry counts once and final errors are classified as abnormal');
+    assert.equal(badDoc.json.result.content.length, 1, 'contexts do not leak into a later call');
+    deferredActivated = false;
+    const failedRetry = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'read_doc', arguments: { id: 'throw' } } });
+    assert.equal(failedRetry.json.result.isError, true);
+    assert.deepEqual(failedRetry.json.result.content, [
+      { type: 'text', text: 'retry failed' },
+      { type: 'text', text: 'first context' },
+      { type: 'text', text: '[File "note.txt" (0 bytes)]' },
+      { type: 'text', text: 'first context' },
+    ]);
+    deferredActivated = false;
+    activationFails = true;
+    const failedActivation = await httpPostJson(route.mcpUrl, { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'read_doc', arguments: { id: '42' } } });
+    assert.equal(failedActivation.json.result.isError, true);
+    assert.deepEqual(failedActivation.json.result.content, [
+      { type: 'text', text: 'tool is deferred and not yet loaded' },
+      { type: 'text', text: 'first context' },
+    ]);
 
     // Unknown route fails closed.
     const bad = await httpPostJson(route.mcpUrl.replace(route.token, 'deadbeef'), { jsonrpc: '2.0', id: 6, method: 'ping' });

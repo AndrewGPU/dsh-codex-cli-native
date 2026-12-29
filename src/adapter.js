@@ -3115,10 +3115,6 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
     }
     const toClose = [];
     if (parked.has(sessionId)) toClose.push(closeParked(sessionId));
-    while (parked.size >= MAX_PARKED) {
-      const oldestId = parked.keys().next().value;
-      toClose.push(closeParked(oldestId));
-    }
     const timer = setTimeout(() => {
       if (parked.get(sessionId) !== entry) return;
       void closeParked(sessionId);
@@ -3135,6 +3131,19 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
       entry.snapshotTimer.unref?.();
     }
     parked.set(sessionId, entry);
+    // Include the new idle entry so a full pool of pending tools can keep their threads.
+    while (parked.size > MAX_PARKED) {
+      let invalid, idle, oldest;
+      for (const [id, candidate] of parked) {
+        oldest ??= id;
+        if (candidate.mail.isClosed() || candidate.mail.hasFailure() || candidate.mail.sawContextCompaction()) {
+          invalid = id;
+          break;
+        }
+        if (candidate.kind === 'idle') idle ??= id;
+      }
+      toClose.push(closeParked(invalid ?? idle ?? oldest));
+    }
     if (toClose.length) await Promise.allSettled(toClose);
     return true;
   }
@@ -3375,7 +3384,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
       const warmPath = typeof open.cacheKey === 'function';
       let fingerprint = null;
       const snapshots = snapshotSlots();
-      if (hasTools || sessionId) {
+      if (sessionId && !auxiliaryPurpose) {
         let configSignature = '';
         if (typeof open.inspectCodexHome === 'function') {
           try {

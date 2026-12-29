@@ -12,13 +12,13 @@ test('public npm metadata keeps host peers external and disables automatic host 
   assert.deepEqual(pkg.publishConfig, { access: 'public', registry: 'https://registry.npmjs.org/' });
   assert.equal(pkg.repository.url, 'git+https://github.com/AndrewGPU/dsh-codex-cli-native.git');
   assert.equal(pkg.engines.dsh, pkg.peerDependencies['@deepseek-ai/dsh-llm']);
-  assert.ok(pkg.engines.dsh.split(' || ').includes('0.4.0-alpha.1'));
-  assert.ok(pkg.engines.dsh.split(' || ').includes('0.4.0-alpha.2'));
-  assert.ok(pkg.engines.dsh.split(' || ').includes('0.4.0-alpha.3'));
-  assert.ok(pkg.engines.dsh.split(' || ').includes('0.4.0-rc.1'));
-  assert.ok(pkg.peerDependencies['@deepseek-ai/schemastery'].split(' || ').includes('3.20.2-alpha.3'));
-  assert.ok(pkg.peerDependencies['@deepseek-ai/schemastery'].split(' || ').includes('3.20.2-alpha.4'));
-  assert.ok(pkg.peerDependencies['@deepseek-ai/schemastery'].split(' || ').includes('3.21.0'));
+  assert.deepEqual(pkg.engines.dsh.split(' || '), [
+    '>=0.2.2-rc.5 <0.3.0-0', '>=0.2.3-alpha.4 <0.2.3', '>=0.3.0-rc.1 <0.4.0-0',
+    '0.4.0-alpha.1', '0.4.0-alpha.2', '0.4.0-alpha.3', '0.4.0-rc.1', '0.4.0-rc.2', '0.4.1-alpha.1',
+  ]);
+  assert.deepEqual(pkg.peerDependencies['@deepseek-ai/schemastery'].split(' || '), [
+    '~3.19.0', '~3.20.0-alpha.3', '3.20.2-alpha.3', '3.20.2-alpha.4', '3.21.0', '3.21.1-alpha.1',
+  ]);
   assert.deepEqual(pkg.peerDependenciesMeta, {
     '@deepseek-ai/dsh-llm': { optional: true },
     '@deepseek-ai/schemastery': { optional: true },
@@ -54,6 +54,6 @@ test('npm installation documentation and the exact shipped allowlist match the p
     'docs/release-notes-0.2.15.md',
     'docs/release-notes-0.2.16.md',
     'docs/release-notes-0.2.17.md',
-    'docs/release-notes-0.2.18.md', 'docs/release-notes-0.2.19.md', 'docs/release-notes-0.2.20.md', 'docs/release-notes-0.2.21.md', 'docs/release-notes-0.2.22.md', 'docs/release-notes-0.2.23.md', 'docs/release-notes-0.2.24.md', 'docs/release-notes-0.2.25.md', 'docs/release-notes-0.2.26.md', 'docs/release-notes-0.2.27.md', 'docs/release-notes-0.2.28.md', 'docs/release-notes-0.2.29.md', 'docs/release-notes-0.2.30.md', 'docs/release-notes-0.2.31.md', 'docs/release-notes-0.2.32.md', 'docs/release-notes-0.2.33.md', 'docs/release-notes-0.2.34.md', 'docs/release-notes-0.2.35.md', 'docs/release-notes-0.2.36.md', 'docs/release-notes-0.2.37.md', 'docs/release-notes-0.2.38.md', 'docs/release-notes-0.2.39.md', 'docs/release-notes-0.2.40.md', 'docs/release-notes-0.2.41.md', 'docs/release-notes-0.2.42.md', 'docs/release-notes-0.2.43.md', 'docs/release-notes-0.2.44.md', 'docs/release-notes-0.2.45.md', 'docs/release-notes-0.2.46.md', 'docs/release-notes-0.2.47.md', 'docs/release-notes-0.2.48.md', 'docs/release-notes-0.2.49.md', 'docs/release-notes-0.2.50.md', 'docs/release-notes-0.2.51.md', 'docs/release-notes-0.2.52.md', 'docs/release-notes-0.2.53.md', notesPath,
+    'docs/release-notes-0.2.18.md', 'docs/release-notes-0.2.19.md', 'docs/release-notes-0.2.20.md', 'docs/release-notes-0.2.21.md', 'docs/release-notes-0.2.22.md', 'docs/release-notes-0.2.23.md', 'docs/release-notes-0.2.24.md', 'docs/release-notes-0.2.25.md', 'docs/release-notes-0.2.26.md', 'docs/release-notes-0.2.27.md', 'docs/release-notes-0.2.28.md', 'docs/release-notes-0.2.29.md', 'docs/release-notes-0.2.30.md', 'docs/release-notes-0.2.31.md', 'docs/release-notes-0.2.32.md', 'docs/release-notes-0.2.33.md', 'docs/release-notes-0.2.34.md', 'docs/release-notes-0.2.35.md', 'docs/release-notes-0.2.36.md', 'docs/release-notes-0.2.37.md', 'docs/release-notes-0.2.38.md', 'docs/release-notes-0.2.39.md', 'docs/release-notes-0.2.40.md', 'docs/release-notes-0.2.41.md', 'docs/release-notes-0.2.42.md', 'docs/release-notes-0.2.43.md', 'docs/release-notes-0.2.44.md', 'docs/release-notes-0.2.45.md', 'docs/release-notes-0.2.46.md', 'docs/release-notes-0.2.47.md', 'docs/release-notes-0.2.48.md', 'docs/release-notes-0.2.49.md', 'docs/release-notes-0.2.50.md', 'docs/release-notes-0.2.51.md', 'docs/release-notes-0.2.52.md', 'docs/release-notes-0.2.53.md', 'docs/release-notes-0.2.54.md', notesPath,
   ]);
 });

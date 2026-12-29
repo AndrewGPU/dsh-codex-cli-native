@@ -837,7 +837,7 @@ function isNativeUserImageBlock(block) {
     value.data === undefined && value.url === undefined && value.blob === undefined);
 }
 
-async function formatMcpContent(result, { attachments, signal, additionalContexts, imageDetail, mapHostPath, imageDeadlineAt } = {}) {
+async function formatMcpContent(result, { attachments, signal, additionalContexts, imageDetail, mapHostPath, imageDeadlineAt, contextsCurrent } = {}) {
   const items = [];
   let imageBytes = 0;
   let omittedDataImage = false;
@@ -1003,8 +1003,10 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
   ) {
     items.push({ type: 'text', text: '[image unavailable]' });
   }
+  const mainLength = items.length;
   if (Array.isArray(additionalContexts)) {
     for (const ctxBlock of additionalContexts) {
+      if (!contextsCurrent()) break;
       if (ctxBlock == null) continue;
       const structured = ctxBlock.structuredContent;
       const structuredMedia = isOmittedBinaryContext(structured, false) && (
@@ -1025,6 +1027,7 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
         };
         const isUserMessage = ctxBlock.role === 'user';
         for (const block of ctxBlock.content) {
+          if (!contextsCurrent()) break;
           if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text);
           else if (block?.type === 'file') {
             parts.push(readonlyAttachmentText('file', block.attachment, attachments, mapHostPath));
@@ -1034,7 +1037,10 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
             if (isUserMessage && isNativeUserImageBlock(block)
               && typeof attachments?.readImageRequest === 'function'
               && imageBytes < MAX_MCP_INLINE_IMAGE_BYTES) {
-              const resolved = await readAttachmentImage(block, 'image/png');
+              let resolved;
+              try { resolved = await readAttachmentImage(block, 'image/png'); }
+              catch (err) { if (!contextsCurrent()) break; throw err; }
+              if (!contextsCurrent()) break;
               if (resolved && imageBytes + resolved.data.length <= MAX_MCP_INLINE_IMAGE_BYTES) {
                 flushParts();
                 pushImage(resolved.data, resolved.mimeType, block, resolved.notice);
@@ -1073,7 +1079,7 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
       if (hasExtraText) items.push({ type: 'text', text: extraText });
     }
   }
-  return items;
+  return { items, mainLength };
 }
 
 function extractSettledResult(batchOrSingle, callId) {
@@ -1625,6 +1631,7 @@ export function createBridge({
     onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'start' });
     step?.onToolStart?.();
 
+    const additionalContexts = [];
     const invokeOnce = async (toolName, toolArgs) => {
       const callId = `codex-mcp-${randomUUID()}`;
       // A timed-out or cancelled call must abort what it handed to execute, not merely abandon it.
@@ -1668,10 +1675,12 @@ export function createBridge({
           }
         });
         const raw = await Promise.race([execution, timeout]);
-        return {
-          settled: extractSettledResult(raw, callId),
-          additionalContexts: Array.isArray(raw?.additionalContexts) ? raw.additionalContexts : [],
-        };
+        const settled = extractSettledResult(raw, callId);
+        const contexts = raw?.additionalContexts;
+        if (Array.isArray(contexts)) {
+          for (const context of contexts) additionalContexts.push(context);
+        }
+        return { settled };
       } catch (err) {
         return { err };
       } finally {
@@ -1713,10 +1722,11 @@ export function createBridge({
       step?.onActivity?.();
       onToolActivity?.({ routeToken: route.token, sessionId: route.sessionId, tool: dshName, phase: 'end' });
 
+      let result = attempt.settled;
       if (attempt.err !== undefined) {
         const message = attempt.err instanceof Error ? attempt.err.message : String(attempt.err);
         const errorText = message || 'Tool execution failed.';
-        return {
+        result = {
           content: [{
             type: 'text',
             text: errorText
@@ -1724,17 +1734,21 @@ export function createBridge({
           }],
           isError: true,
         };
+        if (!additionalContexts.length || signal.aborted || route.step !== step) return result;
       }
-      const isError = attempt.settled?.isError === true;
-      const content = await formatMcpContent(attempt.settled, {
+      const isError = result?.isError === true;
+      const contextsCurrent = () => !signal.aborted && route.step === step;
+      const { items: content, mainLength } = await formatMcpContent(result, {
         attachments: getAttachments?.(),
         mapHostPath,
         signal,
-        additionalContexts: attempt.additionalContexts,
+        additionalContexts: contextsCurrent() ? additionalContexts : [],
+        contextsCurrent,
         imageDetail: route.imageDetail,
         imageDeadlineAt: toolStartedAt + toolTimeoutMs,
       });
-      if (isError && isCapabilityNotSelected(attempt.settled, extractResultText(attempt.settled))) {
+      if (!contextsCurrent()) content.length = mainLength;
+      if (attempt.err === undefined && isError && isCapabilityNotSelected(attempt.settled, extractResultText(attempt.settled))) {
         const hintText = CAPABILITY_NOT_SELECTED_HINT.trim();
         const settledText = extractResultText(attempt.settled);
         let appended = typeof settledText === 'string' && settledText.includes(hintText);
