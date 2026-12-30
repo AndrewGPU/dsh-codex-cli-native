@@ -90,8 +90,10 @@ async function status(open, signal, refreshModels, bridge) {
     }
     if (account.type === 'chatgpt') {
       try {
-        const quota = (await client.request('account/rateLimits/read', {}, 10000))?.rateLimits;
-        const windows = [windowText('主要额度', quota?.primary), windowText('次要额度', quota?.secondary)].filter(Boolean);
+        const quota = await client.request('account/rateLimits/read', {}, 10000);
+        const windowsFor = limits => [windowText('主要额度', limits?.primary), windowText('次要额度', limits?.secondary)].filter(Boolean);
+        const grouped = windowsFor(quota?.rateLimitsByLimitId?.codex);
+        const windows = grouped.length ? grouped : windowsFor(quota?.rateLimits);
         lines.push(...(windows.length ? windows : ['Codex 没有返回可显示的额度窗口。']));
       } catch {
         signal?.throwIfAborted();
@@ -610,7 +612,7 @@ function sessionProjectionText(agent, ctx) {
   try {
     const session = agent?.session;
     const snapshot = session
-      && ctx.get?.('sessionProjections')?.getProjections?.(session, ['tokenUsage', 'sessionStats', 'contextPressure']);
+      && ctx.get?.('sessionProjections')?.getProjections?.(session, ['tokenUsage', 'sessionStats', 'contextPressure', 'inbox', 'admitting']);
     if (!snapshot?.values || !snapshot.meta) return '';
     const read = key => snapshot.meta[key]?.error === false && snapshot.values[key] && typeof snapshot.values[key] === 'object'
       ? snapshot.values[key] : undefined;
@@ -631,6 +633,15 @@ function sessionProjectionText(agent, ctx) {
     }
     const window = read('contextPressure')?.contextWindow;
     if (Number.isSafeInteger(window) && window > 0) lines.push(`最近请求窗口：${window} token`);
+    const inbox = read('inbox');
+    const admitting = read('admitting');
+    for (const [label, entries] of [
+      ['下一步待处理', inbox?.['next-step']],
+      ['下一轮待处理', inbox?.['next-turn']],
+      ['已接收待写入', admitting?.admitting],
+    ]) {
+      if (Array.isArray(entries) && entries.length > 0) lines.push(`${label}：${entries.length}`);
+    }
     return lines.join('\n');
   } catch {
     return '';
@@ -718,6 +729,16 @@ export function apply(ctx, config = {}) {
           if (mcp) result.text += `\n${mcp}`;
           const projection = sessionProjectionText(agent, ctx);
           if (projection) result.text += `\n${projection}`;
+          try {
+            const current = agent?.model?.current?.();
+            if (current?.provider === PROVIDER && typeof current.model === 'string' && current.model) {
+              const routes = ctx.get?.('subagentModelSelection')?.allowedRoutes?.({ provider: current.provider, model: current.model });
+              if (Array.isArray(routes)) {
+                const allowed = routes.some(route => route?.provider === current.provider && route?.model === current.model);
+                result.text += `\n子代理显式选模：当前模型${allowed ? '已授权' : '未授权'}`;
+              }
+            }
+          } catch { /* Optional host selection settings must not affect status. */ }
         }
         return result;
       },

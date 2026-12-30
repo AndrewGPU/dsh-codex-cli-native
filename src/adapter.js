@@ -658,6 +658,13 @@ const toolReplyUnconfirmed = delivered => codedError(
     : 'Codex did not confirm delivery of a tool reply. The turn was not retried; check pending input and tool results before continuing.',
   'CODEX_TOOL_REPLY_UNCONFIRMED',
 );
+const toolCallEnded = () => codedError('A Codex tool request has already ended. The batch was not delivered or retried; check pending input before continuing.', 'CODEX_TOOL_REPLY_UNCONFIRMED');
+const hasResolvedToolCall = calls => calls.some(call => call.isResolved?.() === true);
+function assertToolCallsActive(calls) {
+  if (hasResolvedToolCall(calls)) {
+    throw toolCallEnded();
+  }
+}
 const pluginInterruptedUnsent = () => codedError(
   '插件停止或重载，当前请求尚未投递，可安全重试。',
   'CODEX_PLUGIN_INTERRUPTED_UNSENT',
@@ -725,12 +732,11 @@ function splitOversizedHistory(history, itemStrings) {
   };
 }
 
-async function serialize({ messages, system }, { attachments, imageDetail, hasTools, useMcpTools = false, plainSingleUser = false, plainMultiUser = false, signal, mapHostPath, imageCount } = {}) {
+async function serialize({ messages, system }, { attachments, imageDetail, hasTools, useMcpTools = false, plainSingleUser = false, plainMultiUser = false, signal, mapHostPath, imageCount, imageConversionCache } = {}) {
   if (!Array.isArray(messages)) throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
   const maxBytes = perImageMaxBytes(imageCount ?? countNonOffloadedImages(messages));
   const systemText = system ? [system] : [], history = [], imageInputs = [], imageNotices = [];
   // Reuse only successful inline conversions of frozen, complete DSH image refs within this call.
-  let imageConversionCache;
   for (const message of messages) {
     const { role, content, toolCallId, isError } = message ?? {};
     if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(role) || !Array.isArray(content)) {
@@ -997,14 +1003,13 @@ function countNonOffloadedImagesFrom(messages, fromIndex) {
  * image block, so the later inflation can replace that marker with a real image part (or, for a
  * local image, reuse it) instead of appending a second placeholder.
  */
-async function prepareTrailingToolImages(messages, fromIndex, { attachments, imageDetail, signal, inlineBudgetUsed = 0, totalImages } = {}) {
+async function prepareTrailingToolImages(messages, fromIndex, { attachments, imageDetail, signal, inlineBudgetUsed = 0, totalImages, imageConversionCache } = {}) {
   const total = totalImages ?? countNonOffloadedImagesFrom(messages, fromIndex);
   if (!total) return null;
   const maxBytes = perImageMaxBytes(total);
   /** @type {Map<number, Array<{ part: object, marker: string, inline: boolean }>>} */
   const prepared = new Map();
   // Reuse only successful inline conversions of frozen, complete DSH image refs within this preparation.
-  let imageConversionCache;
   let aggregateBytes = inlineBudgetUsed;
   for (let i = Math.max(0, fromIndex); i < messages.length; i++) {
     const message = messages[i];
@@ -1242,6 +1247,7 @@ async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, 
   const tailKind = classifyFreshTail(messages, admittedUserIds);
   const splitToolTail = tailKind.kind === 'tool-round' && tailKind.tailStart !== undefined;
   const totalImages = splitToolTail ? countNonOffloadedImagesFrom(messages, tailKind.roundStart) : undefined;
+  const imageConversionCache = totalImages > 1 ? new Map() : undefined;
   if (tailKind.kind === 'user' || tailKind.kind === 'reminders' || splitToolTail) {
     const tailMessages = messages.slice(tailKind.tailStart);
     const tail = await serialize({ messages: tailMessages, system: '' }, {
@@ -1253,7 +1259,7 @@ async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, 
       plainMultiUser: tailMessages.length > 1,
       signal,
       mapHostPath,
-      ...(splitToolTail ? { imageCount: totalImages } : {}),
+      ...(splitToolTail ? { imageCount: totalImages, imageConversionCache } : {}),
     });
     if (tail.overflowed) {
       throw codedError('Conversation input exceeds the 900,000 character per-turn limit; start a new conversation or shorten the message.', 'CONTEXT_WINDOW_EXCEEDED');
@@ -1262,7 +1268,7 @@ async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, 
       tail,
       trailingImages: splitToolTail
         ? await prepareTrailingToolImages(messages.slice(0, tailKind.tailStart), tailKind.roundStart, {
-            attachments, imageDetail, signal, inlineBudgetUsed: tail.inlineImageBytes ?? 0, totalImages,
+            attachments, imageDetail, signal, inlineBudgetUsed: tail.inlineImageBytes ?? 0, totalImages, imageConversionCache,
           })
         : null,
     };
@@ -1714,7 +1720,9 @@ function dynamicToolsFingerprint(tools, wireToDsh) {
       ? { ...original, required: sortedRequired }
       : original;
     const projected = openDefaultSimpleFingerprintSchema(sortedSchema);
-    const inputSchema = projected !== original && hasSchemaReference(original) ? original : projected;
+    const schema = projected !== original && hasSchemaReference(original) ? original : projected;
+    // Normalize only the projected root for fingerprinting.
+    const inputSchema = isDeepStrictEqual(schema, { type: 'object', properties: {} }) ? { type: 'object' } : schema;
     return { ...tool, inputSchema, dshName: wireToDsh?.get(tool.name) };
   }));
 }
@@ -1946,7 +1954,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     enqueue(event);
   });
   if (allowDynamicTools) {
-    client.setToolCallHandler?.(({ params, reply }) => {
+    client.setToolCallHandler?.(({ params, reply, isResolved }) => {
       if (
         disposed || failure || stepSignal?.aborted
         || !params || params.threadId !== threadId
@@ -1976,6 +1984,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
           tool: wireToDsh?.get(params.tool) ?? params.tool,
           argumentsJson,
           reply,
+          isResolved,
         },
       });
     });
@@ -2444,6 +2453,7 @@ async function* output(mail, { batchSettleMs = 40, batchMaxMs = 300, usageWaitMs
         deferredEvents.push(nextEv);
       }
       for (let i = deferredEvents.length - 1; i >= 0; i--) mail.pushBack(deferredEvents[i]);
+      assertToolCallsActive(pendingCalls);
       for (const [id, { index, kind, value }] of blocks) {
         priorBlocks.set(id, (priorBlocks.get(id) ?? '') + value);
         yield { type: 'block-end', index, block: { type: kind, text: value } };
@@ -2575,6 +2585,10 @@ function isFrozenMessage(msg) {
     const block = ownData(content, i);
     if (!frozenRecord(block)) return false;
     const type = ownData(block, 'type');
+    // These blocks are omitted by both serialization and the digest. The frozen
+    // record and own data type prove their projection cannot change.
+    if (IGNORED_BLOCK_TYPES.has(type) && !('attachment' in block)
+      && Reflect.ownKeys(block).every(key => ownData(block, key) !== NO_DATA)) continue;
     if (type === 'text' && typeof ownData(block, 'text') === 'string') continue;
     if (type === 'tool-call' && typeof ownData(block, 'name') === 'string'
       && typeof ownData(block, 'id') === 'string' && typeof ownData(block, 'arguments') === 'string') continue;
@@ -2711,6 +2725,12 @@ function digestMessage(message, previous, remember, index) {
   }
   if (plain && cacheable) messageDigestCache.set(message, h);
   return h;
+}
+
+function rejectedToolDigest(messages) {
+  return Array.isArray(messages)
+    ? digestMessages(messages.filter(message => !isStandaloneSystemReminder(message)))
+    : null;
 }
 
 function digestMessages(messages, count = messages?.length ?? 0, { remember, reuse, rememberLimit = Infinity, capture, known } = {}) {
@@ -2888,6 +2908,7 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
   }
   const maxBytes = perImageMaxBytes(imageCount);
   let inlineImageBytes = 0; // Tool-result images share the same per-turn inline budget as the transcript.
+  const imageConversions = imageCount > 1 ? new Map() : undefined;
   const responses = [];
   const imageFallbackText = block => {
     signal?.throwIfAborted?.();
@@ -2907,18 +2928,27 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
         } else if (block.attachment && typeof attachments?.readImageRequest === 'function') {
           try {
             signal?.throwIfAborted?.();
-            const req = await raceAbort(Promise.resolve(attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal)), signal);
-            signal?.throwIfAborted?.();
-            if (!isValidImageResponse(req)) throw codedError('Invalid image attachment response.', 'CODEX_REQUEST_REJECTED');
-            const imageUrl = imageDataUrl(req);
-            const size = Buffer.byteLength(imageUrl);
-            if (inlineImageBytes + size > MAX_INLINE_IMAGE_BYTES) contentItems.push({ type: 'inputText', text: imageFallbackText(block) });
-            else {
-              const notice = imageResizeNotice(block.attachment, req.width, req.height);
-              if (notice) contentItems.push({ type: 'inputText', text: notice });
-              inlineImageBytes += size;
-              contentItems.push({ type: 'inputImage', imageUrl });
+            const ref = imageConversions && frozenRecord(block) ? ownData(block, 'attachment') : NO_DATA;
+            const id = imageConversions ? reusableImageId(ref) : undefined;
+            let conversion = imageConversions?.get(id);
+            if (!conversion || !isDeepStrictEqual(conversion.ref, ref)
+              || inlineImageBytes + conversion.size > MAX_INLINE_IMAGE_BYTES) {
+              const req = await raceAbort(Promise.resolve(attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal)), signal);
+              signal?.throwIfAborted?.();
+              if (!isValidImageResponse(req)) throw codedError('Invalid image attachment response.', 'CODEX_REQUEST_REJECTED');
+              const imageUrl = imageDataUrl(req);
+              const size = Buffer.byteLength(imageUrl);
+              if (inlineImageBytes + size > MAX_INLINE_IMAGE_BYTES) {
+                contentItems.push({ type: 'inputText', text: imageFallbackText(block) });
+                continue;
+              }
+              conversion = { ref, imageUrl, size, notice: imageResizeNotice(block.attachment, req.width, req.height) };
+              if (id) imageConversions.set(id, conversion);
             }
+            const { imageUrl, size, notice } = conversion;
+            if (notice) contentItems.push({ type: 'inputText', text: notice });
+            inlineImageBytes += size;
+            contentItems.push({ type: 'inputImage', imageUrl });
           } catch (err) {
             if (signal?.aborted) throw signal.reason ?? err;
             contentItems.push({ type: 'inputText', text: imageFallbackText(block) });
@@ -3013,6 +3043,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
   const WARM_TTL_MS = 90_000;
   const warmPool = new Map();
   const parkedClosing = new Map();
+  const endedParked = new Map();
   async function closeWarmClient(client) { if (client) await client.close().catch(() => {}); }
   function takeWarm(key) {
     const entry = warmPool.get(key);
@@ -3108,6 +3139,14 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
     }
   }
 
+  function discardParked(sessionId) {
+    const entry = parked.get(sessionId);
+    if (entry?.pendingCalls && hasResolvedToolCall(entry.pendingCalls)) {
+      endedParked.set(sessionId, null);
+    }
+    return closeParked(sessionId);
+  }
+
   async function parkSession(sessionId, entry) {
     if (disposed || entry.mail.isClosed() || entry.mail.hasFailure()) {
       await closeEntry(entry);
@@ -3117,13 +3156,13 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
     if (parked.has(sessionId)) toClose.push(closeParked(sessionId));
     const timer = setTimeout(() => {
       if (parked.get(sessionId) !== entry) return;
-      void closeParked(sessionId);
+      void discardParked(sessionId);
     }, PARK_TTL_MS);
     timer.unref?.();
     entry.timer = timer;
     entry.mail.setClosedCallback(() => {
       if (parked.get(sessionId) !== entry) return;
-      void closeParked(sessionId);
+      void discardParked(sessionId);
     });
     if (entry.fingerprint.parkedSnapshots) {
       entry.snapshotDeadline = performance.now() + SNAPSHOT_TTL_MS;
@@ -3136,13 +3175,14 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
       let invalid, idle, oldest;
       for (const [id, candidate] of parked) {
         oldest ??= id;
-        if (candidate.mail.isClosed() || candidate.mail.hasFailure() || candidate.mail.sawContextCompaction()) {
+        if (candidate.mail.isClosed() || candidate.mail.hasFailure() || candidate.mail.sawContextCompaction()
+          || (candidate.pendingCalls && hasResolvedToolCall(candidate.pendingCalls))) {
           invalid = id;
           break;
         }
         if (candidate.kind === 'idle') idle ??= id;
       }
-      toClose.push(closeParked(invalid ?? idle ?? oldest));
+      toClose.push(discardParked(invalid ?? idle ?? oldest));
     }
     if (toClose.length) await Promise.allSettled(toClose);
     return true;
@@ -3227,6 +3267,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
     }
     dispose() {
       disposed = true;
+      endedParked.clear();
       const closing = [...parkedClosing.values()];
       for (const sessionId of [...parked.keys()]) closing.push(closeParked(sessionId));
       closing.push(...drainWarmPool());
@@ -3234,6 +3275,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
     }
     async disposeSession(sessionId) {
       if (typeof sessionId !== 'string' || !sessionId) return;
+      endedParked.delete(sessionId);
       await closeParked(sessionId);
     }
     providerInfo() { return { id: PROVIDER, name: 'Codex CLI Native' }; }
@@ -3708,6 +3750,18 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
         resetIdle();
         signal.throwIfAborted();
 
+        if (sessionId && !auxiliaryPurpose && endedParked.has(sessionId)) {
+          const previous = endedParked.get(sessionId);
+          const messages = options.messages;
+          if (Array.isArray(messages) && messages.some(message => message?.role === 'tool')) {
+            const digest = rejectedToolDigest(messages);
+            if (!digest || previous === null || previous === digest) {
+              endedParked.set(sessionId, digest);
+              throw toolCallEnded();
+            }
+          }
+          endedParked.delete(sessionId);
+        }
         const parkedSession = sessionId && !auxiliaryPurpose ? parked.get(sessionId) : undefined;
         freshPreDispatch = !auxiliaryPurpose && !parkedSession;
         if (parkedSession) {
@@ -3816,6 +3870,14 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
               await closeEntry(candidate);
             }
           } else {
+            // A resolved parked request must not fall through to fresh replay, even if
+            // the conversation no longer matches the parked prefix.
+            if (candidate.pendingCalls && hasResolvedToolCall(candidate.pendingCalls)) {
+              endedParked.set(sessionId, rejectedToolDigest(options.messages));
+              await closeEntry(candidate);
+              signal.throwIfAborted();
+              throw toolCallEnded();
+            }
             const resumed = canResume(candidate, fingerprint, options.messages, snapshots, carry.reuse);
             carry.reuse = undefined;
             if (resumed) {
@@ -3854,6 +3916,12 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
                 const blocked = mail.reuseError?.(delivered);
                 if (blocked) throw blocked;
               };
+              // Response construction and attachment conversion can await. Recheck the
+              // entire batch before sending even its first reply.
+              if (hasResolvedToolCall(candidate.pendingCalls)) {
+                endedParked.set(sessionId, rejectedToolDigest(options.messages));
+                throw toolCallEnded();
+              }
               for (let i = 0; i < candidate.pendingCalls.length; i++) {
                 assertDeliverable();
                 try {
@@ -4467,6 +4535,15 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
               fingerprint: storedFingerprint('tool-calls'),
               visibleTextDigest: outcome.visibleTextDigest,
             });
+          }
+          // Parking can await eviction; a request may end during that handoff.
+          if (hasResolvedToolCall(outcome.pendingCalls)) {
+            if (shouldKeepAlive) {
+              endedParked.delete(sessionId);
+              if (parked.get(sessionId)?.pendingCalls === outcome.pendingCalls) await closeParked(sessionId);
+            }
+            signal.throwIfAborted();
+            throw toolCallEnded();
           }
           releaseSession();
           yield { type: 'finish', reason: { kind: 'tool-calls' } };

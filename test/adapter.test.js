@@ -44,7 +44,7 @@ function mockClient({
     emit(event) {
       for (const listener of [...listeners]) listener(event);
     },
-    emitToolCall({ id = `tc_req_${toolReplies.length + toolDenials.length + 1}`, params }) {
+    emitToolCall({ id = `tc_req_${toolReplies.length + toolDenials.length + 1}`, params, isResolved }) {
       if (!toolCallHandler) {
         toolDenials.push({ id, code: -32601 });
         closeWith(new Error('Codex requested an unsupported interactive action'));
@@ -59,7 +59,7 @@ function mockClient({
         return true;
       };
       try {
-        toolCallHandler({ id, params, reply });
+        toolCallHandler({ id, params, reply, isResolved });
       } catch (err) {
         toolDenials.push({ id, code: -32601, error: err });
         closeWith(new Error('Codex requested an unsupported interactive action'));
@@ -5374,12 +5374,14 @@ test('park session eviction and dispose close ephemeral threads without thread/d
 
 test('parking under pressure keeps pending tool threads and their full replies', async () => {
   const mocks = [];
+  let resolved = false;
   const open = Object.assign(async () => {
     const index = mocks.length;
-    const mock = index === 0 || index >= 9 ? answeringMockClient() : mockClient({
+    const mock = index === 0 || index >= 9 ? answeringMockClient({ uniqueTurnIds: true }) : mockClient({
       async onRequest(method) {
         if (method !== 'turn/start') return;
-        queueMicrotask(() => mock.emitToolCall({ id: 'req_1', params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_1', tool: 'read_file', arguments: { path: 'a.txt' } } }));
+        queueMicrotask(() => mock.emitToolCall({ id: 'req_1', isResolved: () => index === 7 && resolved,
+          params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_1', tool: 'read_file', arguments: { path: 'a.txt' } } }));
         return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
       },
       onToolReply() {
@@ -5405,14 +5407,27 @@ test('parking under pressure keeps pending tool threads and their full replies',
   mocks[8].emit({ method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'compact', type: 'contextCompaction' } } });
   await collect(adapter.stream(baseOptions({ sessionId: 'pressure_after_compaction' })));
   assert.equal(mocks[8].closeCalls, 1, 'late compaction is evicted before valid tool threads');
+  resolved = true;
+  await collect(adapter.stream(baseOptions({ sessionId: 'pressure_after_resolution' })));
+  assert.equal(mocks[7].closeCalls, 1, 'resolved tool is evicted before healthy idle');
+  assert.equal(mocks[10].closeCalls, 0);
+  await collect(adapter.stream(baseOptions({ sessionId: 'pressure_after_compaction', messages: [
+    ...baseOptions().messages, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+    { role: 'user', content: [{ type: 'text', text: 'continue' }] },
+  ] })));
+  assert.equal(mocks[10].requests.filter(r => r.method === 'turn/start').length, 2);
+  assert.equal(mocks[10].requests.some(r => r.method === 'thread/inject_items'), false);
   const body = 'full tool result '.repeat(2000);
-  const result = await collect(adapter.stream(baseOptions({ sessionId: 'pressure_0', tools, messages: [
+  const continuation = sessionId => baseOptions({ sessionId, tools, messages: [
     ...baseOptions().messages,
     { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'read_file', arguments: '{"path":"a.txt"}' }] },
     { role: 'tool', toolCallId: 'call_1', content: [{ type: 'text', text: body }] },
-  ] })));
+  ] });
+  await assert.rejects(collect(adapter.stream(continuation('pressure_6'))), { code: 'CODEX_TOOL_REPLY_UNCONFIRMED' });
+  assert.equal(mocks[7].toolReplies.length, 0);
+  const result = await collect(adapter.stream(continuation('pressure_0')));
   assert.equal(result.at(-1).reason.kind, 'stop');
-  assert.equal(mocks.length, 11, 'no new client or history replay');
+  assert.equal(mocks.length, 12, 'no new client or history replay');
   assert.equal(mocks[1].requests.filter(r => r.method === 'thread/start').length, 1);
   assert.ok(JSON.stringify(mocks[1].toolReplies).includes(body));
   await adapter.dispose();
@@ -6438,6 +6453,113 @@ test('catalogFallbackForProvider strips a prior provider Fast tier so Fast falls
   assert.equal(opened[1].requests.find(r => r.method === 'thread/start').params.serviceTier, 'priority');
   assert.equal((await adapter.catalog()).models.get('gpt-6-sol').fastTier, undefined, 'a foreign provider Fast tier must be stripped');
   await adapter.dispose();
+});
+
+test('resolved dynamic calls reject the whole batch without replay or steering', async () => {
+  const tools = [{ name: 'read_file', description: 'Read', parameters: { type: 'object', properties: {} } }];
+  for (const mode of ['before-output', 'during-output', 'last-block', 'parked', 'changed-prefix', 'during-responses', 'active', 'resolved-disconnect', 'ordinary-disconnect']) {
+    let resolved = false, checks = 0, armed = false;
+    const mocks = [];
+    const open = async () => {
+      const mock = mockClient({ async onRequest(method) {
+        if (method === 'turn/start') {
+          queueMicrotask(() => {
+            for (const n of [1, 2]) mock.emitToolCall({ id: `req_${n}`,
+              params: { threadId: 'thr_1', turnId: 'turn_1', callId: `call_${n}`, tool: 'read_file', arguments: {} },
+              isResolved: n === 2 ? () => {
+                if (armed && mode === 'during-responses' && ++checks === 1) queueMicrotask(() => { resolved = true; });
+                if (mode === 'during-output' && ++checks === 1) queueMicrotask(() => { resolved = true; });
+                return resolved;
+              } : undefined,
+            });
+            if (mode === 'before-output') resolved = true;
+          });
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        }
+        if (method === 'turn/steer') {
+          queueMicrotask(() => {
+            mock.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'answer', delta: 'ok' } });
+            mock.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+          });
+          return { turnId: 'turn_1' };
+        }
+      } });
+      mocks.push(mock);
+      return mock.client;
+    };
+    const adapter = createAdapter(FakeLlmAdapter, { open, toolBatchSettleMs: 10, toolBatchMaxMs: 30 });
+    try {
+      const initial = baseOptions({ sessionId: `resolved_${mode}`, tools });
+      if (mode === 'last-block') {
+        const stream = adapter.stream(initial)[Symbol.asyncIterator]();
+        for (;;) {
+          const next = await stream.next();
+          assert.equal(next.done, false);
+          assert.notEqual(next.value.type, 'finish');
+          if (next.value.type === 'block-end' && next.value.block?.type === 'tool-call' && next.value.block.id === 'call_2') break;
+        }
+        resolved = true;
+        await assert.rejects(async () => { while (!(await stream.next()).done) {} }, { code: 'CODEX_TOOL_REPLY_UNCONFIRMED' });
+        assert.equal(mocks[0].closeCalls, 1);
+      } else if (mode === 'before-output' || mode === 'during-output') {
+        await assert.rejects(collect(adapter.stream(initial)), { code: 'CODEX_TOOL_REPLY_UNCONFIRMED' });
+      } else {
+        const first = await collect(adapter.stream(initial));
+        assert.equal(first.at(-1).reason.kind, 'tool-calls');
+        armed = true;
+        if (mode === 'parked' || mode === 'changed-prefix' || mode === 'resolved-disconnect') resolved = true;
+        if (mode.endsWith('-disconnect')) {
+          mocks[0].closeWith(new Error('disconnected while parked'));
+          await new Promise(resolve => setImmediate(resolve));
+        }
+        const messages = [
+          ...(mode === 'changed-prefix' ? baseOptions().messages.map(m => ({ ...m, content: [{ type: 'text', text: 'changed' }] })) : initial.messages),
+          { role: 'assistant', content: [1, 2].map(n => ({ type: 'tool-call', id: `call_${n}`, name: 'read_file', arguments: '{}' })) },
+          ...[1, 2].map(n => ({ role: 'tool', toolCallId: `call_${n}`, content: [{ type: 'text', text: 'ok' }] })),
+          { role: 'user', content: [{ type: 'text', text: 'follow up' }] },
+        ];
+        const next = mode === 'resolved-disconnect' ? undefined : collect(adapter.stream({ ...initial, messages }));
+        if (mode === 'ordinary-disconnect') {
+          assert.equal((await next).at(-1).reason.kind, 'tool-calls');
+          assert.equal(mocks.length, 2);
+        } else if (mode === 'active') assert.equal((await next).at(-1).reason.kind, 'stop');
+        else if (next) await assert.rejects(next, { code: 'CODEX_TOOL_REPLY_UNCONFIRMED' });
+        if (mode === 'parked' || mode === 'during-responses') {
+          await assert.rejects(collect(adapter.stream({ ...initial, messages: structuredClone(messages) })), { code: 'CODEX_TOOL_REPLY_UNCONFIRMED' });
+          assert.equal(mocks.length, 1);
+          resolved = false;
+          armed = false;
+          const changed = [...messages, { role: 'user', content: [{ type: 'text', text: 'new request' }] }];
+          assert.equal((await collect(adapter.stream({ ...initial, messages: changed }))).at(-1).reason.kind, 'tool-calls');
+        }
+        if (mode === 'resolved-disconnect') {
+          assert.equal(mocks.length, 1);
+          resolved = false;
+          for (let i = 0; i < 8; i++) {
+            await collect(adapter.stream({ ...initial, sessionId: `late_${i}` }));
+            resolved = true;
+            mocks.at(-1).closeWith(new Error('disconnected while parked'));
+            await new Promise(resolve => setImmediate(resolve));
+            resolved = false;
+          }
+          const count = mocks.length;
+          await collect(adapter.stream({ ...initial, purpose: 'session-title' }));
+          await assert.rejects(collect(adapter.stream({ ...initial, messages })), { code: 'CODEX_TOOL_REPLY_UNCONFIRMED' });
+          await assert.rejects(collect(adapter.stream({ ...initial, messages: structuredClone(messages) })), { code: 'CODEX_TOOL_REPLY_UNCONFIRMED' });
+          await assert.rejects(collect(adapter.stream({ ...initial, messages: [...messages,
+            { role: 'user', content: [{ type: 'text', text: '<system-reminder>host notice</system-reminder>' }] },
+          ] })), { code: 'CODEX_TOOL_REPLY_UNCONFIRMED' });
+          assert.equal(mocks.length, count + 1, 'only auxiliary work may open a client');
+          assert.ok(mocks.every(mock => mock.toolReplies.length === 0));
+          assert.equal((await collect(adapter.stream(initial))).at(-1).reason.kind, 'tool-calls');
+        }
+      }
+      assert.equal(mocks.length, mode === 'resolved-disconnect' ? 11 : ['parked', 'during-responses'].includes(mode) || mode.endsWith('-disconnect') ? 2 : 1);
+      assert.equal(mocks[0].toolReplies.length, mode === 'active' ? 2 : 0);
+      assert.equal(mocks[0].requests.filter(r => r.method === 'turn/steer').length, mode === 'active' ? 1 : 0);
+      assert.equal(mocks[0].requests.filter(r => r.method === 'turn/start').length, 1);
+    } finally { await adapter.dispose(); }
+  }
 });
 
 test('canResume turn/steer resumes trailing user text and rejects a lost receipt without replay', async () => {
@@ -7659,6 +7781,45 @@ test('dynamicTools dedupe and sort by name regardless of input order', async () 
     assert.equal(mocks.length - before, 2, `${ref} must keep the original fingerprint`);
   }
   await adapter.dispose();
+});
+
+test('bare object and empty properties reuse only equivalent dynamic tool declarations', async () => {
+  const bare = { type: 'object' };
+  const empty = { ...bare, properties: {} };
+  const open = { ...empty, additionalProperties: true };
+  const nested = x => ({ ...bare, properties: { x }, $ref: '#/x' });
+  const cases = [
+    [bare, empty, true], [empty, bare, true], [open, empty, true], [open, bare, true],
+    [bare, JSON.parse('{"__proto__":{"type":"object"},"properties":{}}'), false],
+    [empty, { ...bare, properties: [] }, false], [empty, { ...bare, properties: false }, false],
+    [nested(open), nested(bare), false],
+    [{ ...bare, properties: { x: empty } }, { ...bare, properties: { x: bare } }, false],
+    ...[{ properties: { path: { type: 'string' } } }, { ...empty, additionalProperties: false },
+      { ...empty, default: {} }, { ...empty, examples: [{}] }, { ...empty, $ref: '#/x' },
+      { ...empty, required: ['x'] }, { ...empty, anyOf: [false] }].map(schema => [bare, { ...bare, ...schema }, false]),
+  ];
+  for (const [first, second, reuse] of cases) {
+    const mocks = [];
+    const open = async () => {
+      const mock = answeringMockClient({ uniqueTurnIds: true });
+      mocks.push(mock);
+      return mock.client;
+    };
+    const adapter = createAdapter(FakeLlmAdapter, { open });
+    const tool = parameters => ({ ...toolSchema('noop'), parameters });
+    await collect(adapter.stream(baseOptions({ sessionId: 'empty', tools: [tool(first)] })));
+    await collect(adapter.stream(baseOptions({ sessionId: 'empty', tools: [tool(second)], messages: [
+      ...baseOptions().messages, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+      { role: 'user', content: [{ type: 'text', text: 'next' }] },
+    ] })));
+    const requests = mocks.flatMap(mock => mock.requests);
+    assert.equal(mocks.length, reuse ? 1 : 2, JSON.stringify(second));
+    assert.equal(requests.filter(r => r.method === 'thread/inject_items').length, reuse ? 0 : 1);
+    if (reuse) assert.deepEqual(requests.filter(r => r.method === 'turn/start').at(-1).params.input,
+      [{ type: 'text', text: 'next', text_elements: [] }]);
+    assert.deepEqual(requests.find(r => r.method === 'thread/start').params.dynamicTools[0].inputSchema, first);
+    await adapter.dispose();
+  }
 });
 
 test('dynamic tool mapping changes rebuild colliding wire descriptors before dispatch', async () => {
@@ -10114,6 +10275,43 @@ test('serialize reuses equal frozen user image refs within one call only', async
   await adapter.dispose();
 });
 
+test('split tool tail shares only equal frozen image conversions within one preparation', async () => {
+  const ref = Object.freeze(imageRef({ attachmentId: `sha256:${'e'.repeat(64)}`, name: 'split.png' }));
+  const copy = Object.freeze({ ...ref });
+  let reads = 0;
+  const mocks = [];
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open: async () => { const mock = answeringMockClient(); mocks.push(mock); return mock.client; },
+    enterStep: () => ({ admittedUserIds: ['first', 'last'] }),
+    getAttachments: () => ({ async readImageRequest() {
+      reads++;
+      return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
+    } }),
+  });
+  const messages = last => [
+    { id: 'first', role: 'user', source: { kind: 'user' }, content: [Object.freeze(imageBlock(ref))] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read_file', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'result' }] },
+    { id: 'last', role: 'user', source: { kind: 'ptc-mode' }, content: [Object.freeze(imageBlock(last))] },
+  ];
+  try {
+    await collect(adapter.stream(baseOptions({ sessionId: 'split-images', tools: [toolSchema('read_file')], messages: messages(copy) })));
+    assert.equal(reads, 1);
+    const requests = mocks.flatMap(mock => mock.requests);
+    const injected = requests.filter(r => r.method === 'thread/inject_items').flatMap(r => r.params.items);
+    const input = requests.find(r => r.method === 'turn/start').params.input;
+    assert.ok(injected.some(item => item.type === 'function_call' && item.call_id === 'c1'));
+    assert.ok(injected.some(item => item.type === 'function_call_output' && item.call_id === 'c1'));
+    const historyImages = injected.filter(item => item.type === 'message' && item.role === 'user')
+      .flatMap(item => item.content).filter(part => part.type === 'input_image');
+    assert.equal(historyImages.length, 1);
+    assert.deepEqual(input.filter(part => part.type === 'image').map(part => part.url), ['data:image/png;base64,AQID']);
+    assert.equal(historyImages[0].image_url, 'data:image/png;base64,AQID');
+    await collect(adapter.stream(baseOptions({ sessionId: 'split-images-2', tools: [toolSchema('read_file')], messages: messages(Object.freeze({ ...ref, name: 'changed.png' })) })));
+    assert.equal(reads, 3);
+  } finally { await adapter.dispose(); }
+});
+
 test('pending user image read cancels promptly and consumes a late rejection', { timeout: 2000 }, async () => {
   const ac = new AbortController(), read = Promise.withResolvers(), started = Promise.withResolvers();
   const mock = answeringMockClient();
@@ -10135,4 +10333,61 @@ test('pending user image read cancels promptly and consumes a late rejection', {
     read.reject(new Error('late read failure'));
     await new Promise(resolve => setImmediate(resolve));
   } finally { await adapter.dispose(); }
+});
+
+test('dynamic tool replies reuse only equal frozen image references in the batch', async () => {
+  for (const mode of ['equal', 'renamed', 'metadata', 'mutable-ref', 'mutable-block', 'mutable-nested', 'failed', 'budget']) {
+    const ref = Object.freeze(imageRef({ attachmentId: `sha256:${'f'.repeat(64)}`, name: 'dup.png',
+      coordinateSpace: Object.freeze({ width: 2048, height: 2048 }) }));
+    const copy = { ...ref, coordinateSpace: Object.freeze({ ...ref.coordinateSpace }) };
+    if (mode === 'renamed') copy.name = 'other.png';
+    if (mode === 'metadata') copy.bytes++;
+    if (mode === 'mutable-nested') copy.coordinateSpace = { ...ref.coordinateSpace };
+    if (mode !== 'mutable-ref') Object.freeze(copy);
+    const data = mode === 'budget' ? new Uint8Array(6_100_000) : new Uint8Array([1, 2, 3]);
+    let reads = 0;
+    const mock = mockClient({
+      async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => {
+          for (const n of [1, 2]) mock.emitToolCall({ id: `req_${n}`,
+            params: { threadId: 'thr_1', turnId: 'turn_1', callId: `c${n}`, tool: 'read_file', arguments: '{}' } });
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      },
+      onToolReply({ totalReplies }) {
+        if (totalReplies === 2) queueMicrotask(() => { mock.emit(answerDelta('ok')); mock.emit(answerCompleted('ok')); });
+      },
+    });
+    const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client,
+      toolBatchSettleMs: 10, toolBatchMaxMs: 30,
+      getAttachments: () => ({ async readImageRequest() {
+        reads++;
+        if (mode === 'failed' && reads === 1) throw new Error('read failed');
+        return { mediaType: 'image/png', data, width: 512, height: 512 };
+      } }),
+    });
+    const initial = baseOptions({ sessionId: 'dynamic-image-dedup', tools: [toolSchema('read_file')] });
+    try {
+      await collect(adapter.stream(initial));
+      await collect(adapter.stream({ ...initial, messages: [ ...initial.messages,
+        { role: 'assistant', content: [1, 2].map(n => ({ type: 'tool-call', id: `c${n}`, name: 'read_file', arguments: '{}' })) },
+        ...[ref, copy].map((attachment, i) => ({ role: 'tool', toolCallId: `c${i + 1}`,
+          content: [{ type: 'text', text: `result ${i + 1}` },
+            i === 1 && mode === 'mutable-block' ? imageBlock(attachment) : Object.freeze(imageBlock(attachment))] })),
+      ] }));
+      assert.equal(reads, mode === 'equal' ? 1 : 2, mode);
+      const imageUrl = `data:image/png;base64,${Buffer.from(data).toString('base64')}`;
+      assert.deepEqual(mock.toolReplies, [1, 2].map(n => {
+        const unavailable = (mode === 'failed' && n === 1) || (mode === 'budget' && n === 2);
+        const notice = imageResizeNotice(n === 1 ? ref : copy, 512, 512);
+        return { id: `req_${n}`, result: { success: true, contentItems: [
+          { type: 'inputText', text: `result ${n}` },
+          ...(unavailable ? [{ type: 'inputText', text: '[image unavailable]' }] : [
+            ...(notice ? [{ type: 'inputText', text: notice }] : []), { type: 'inputImage', imageUrl },
+          ]),
+        ] } };
+      }), mode);
+    } finally { await adapter.dispose(); }
+  }
 });

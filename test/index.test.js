@@ -597,7 +597,8 @@ test('apply reports the current agent accumulated native usage and speed without
     const projectionMeta = { tokenUsage: { error: false }, sessionStats: { error: false }, contextPressure: { error: false } };
     projectionSnapshot = { values: projectionValues, meta: projectionMeta };
     const getService = env.ctx.get;
-    env.ctx.get = service => service === 'sessionProjections' ? { getProjections() { if (projectionSnapshot instanceof Error) throw projectionSnapshot; return projectionSnapshot; } } : getService(service);
+    let projectionKeys, projectionReads = 0;
+    env.ctx.get = service => service === 'sessionProjections' ? { getProjections(session, keys) { projectionReads++; projectionKeys = keys; if (projectionSnapshot instanceof Error) throw projectionSnapshot; return projectionSnapshot; } } : getService(service);
     const projectStatus = async () => {
       const res = await env.commands[0].handler({ agent, signal: nextTurnSignal });
       assert.equal(res.kind, 'success');
@@ -609,6 +610,28 @@ test('apply reports the current agent accumulated native usage and speed without
     assert.ok(projected.includes('本会话全部模型（已结算）用量：合计 53 token · 未缓存输入 30 · 缓存读取 5 · 缓存写入 7 · 输出 11'), projected);
     assert.match(projected, /本会话全部模型（已结算）解码均速：40\.0 tok\/s（首个增量至消息提交，可能含工具等待）/);
     assert.match(projected, /最近请求窗口：128000 token/);
+    assert.deepEqual(projectionKeys, ['tokenUsage', 'sessionStats', 'contextPressure', 'inbox', 'admitting']);
+    assert.equal(projectionReads, 1);
+    assert.doesNotMatch(projected, /下一步待处理|下一轮待处理|已接收待写入/);
+    projectionSnapshot = {
+      values: { ...projectionValues, inbox: { 'next-step': ['private-step'], 'next-turn': ['private-turn', 'private-turn2'] }, admitting: { admitting: ['private-admit'], settled: ['private-settled'] } },
+      meta: { ...projectionMeta, inbox: { error: false }, admitting: { error: false } },
+    };
+    const queued = await projectStatus();
+    assert.match(queued, /下一步待处理：1/);
+    assert.match(queued, /下一轮待处理：2/);
+    assert.match(queued, /已接收待写入：1/);
+    assert.doesNotMatch(queued, /private-/);
+    projectionSnapshot = { ...projectionSnapshot, meta: { ...projectionSnapshot.meta, inbox: { error: true } } };
+    const partialQueue = await projectStatus();
+    assert.doesNotMatch(partialQueue, /下一步待处理|下一轮待处理|private-/);
+    assert.match(partialQueue, /已接收待写入：1/);
+    projectionSnapshot = { ...projectionSnapshot, meta: { ...projectionSnapshot.meta, inbox: { error: false }, admitting: { error: true } } };
+    const failedAdmitting = await projectStatus();
+    assert.match(failedAdmitting, /下一步待处理：1/);
+    assert.doesNotMatch(failedAdmitting, /已接收待写入|private-/);
+    projectionSnapshot = { values: { inbox: { 'next-step': [], 'next-turn': 'private-invalid' }, admitting: { admitting: [], settled: ['private-settled'] } }, meta: { inbox: { error: false }, admitting: { error: false } } };
+    assert.doesNotMatch(await projectStatus(), /下一步待处理|下一轮待处理|已接收待写入|private-/);
     projectionSnapshot = { values: { tokenUsage: { uncachedInputTokens: Number.MAX_SAFE_INTEGER, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1 }, sessionStats: { decodeTokens: 10, decodeMs: 0 }, contextPressure: { contextWindow: -1 } }, meta: projectionMeta };
     assert.doesNotMatch(await projectStatus(), /本会话全部模型（已结算）|最近请求窗口：/);
     projectionSnapshot = { values: projectionValues, meta: { ...projectionMeta, tokenUsage: { error: true } } };
@@ -775,7 +798,7 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
   const home = await mkdtemp(join(tmpdir(), 'dsh-codex-idx-'));
   try {
     // 1. ChatGPT with primary + secondary quota windows and default outputVerbosity omitted
-    let accountReadsOk = 0, modelListsOk = 0;
+    let accountReadsOk = 0, modelListsOk = 0, quotaReads = 0, grouped;
     const subOk = mockSubprocess((msg, stdout) => {
       if (msg.method === 'account/read') {
         accountReadsOk++;
@@ -786,9 +809,12 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
         stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ model: 'gpt-5-codex', inputModalities: ['text'] }], nextCursor: null } }) + '\n');
       }
       if (msg.method === 'account/rateLimits/read') {
+        quotaReads++;
         stdout.write(JSON.stringify({
           id: msg.id,
           result: {
+            rateLimitsByLimitId: grouped,
+            limitId: 'private-id',
             rateLimits: {
               primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1700000000 },
               secondary: { usedPercent: 10, windowDurationMins: 10080, resetsAt: 1700500000 },
@@ -826,6 +852,41 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
     assert.match(resOk.text, /CLI 路径：\/bin\/codex/);
     assert.equal(subOk.terminates, 1);
     assert.deepEqual(envOk.emitted, [['llm/models-updated', 'codex-cli-native']]);
+    const current = { provider: 'codex-cli-native', model: 'private-model' };
+    const statusAgent = { model: { current: () => current } };
+    const getService = envOk.ctx.get;
+    let routes, parent;
+    envOk.ctx.get = service => service === 'subagentModelSelection'
+      ? { allowedRoutes(value) { parent = value; if (routes instanceof Error) throw routes; return routes; } }
+      : getService(service);
+    const selectionStatus = async () => (await envOk.commands[0].handler({ agent: statusAgent, signal: new AbortController().signal })).text;
+    routes = [current];
+    const authorized = await selectionStatus();
+    assert.deepEqual(parent, current);
+    assert.match(authorized, /子代理显式选模：当前模型已授权/);
+    assert.doesNotMatch(authorized, /private-model/);
+    for (routes of [[{ provider: 'other', model: current.model }], [{ provider: current.provider, model: 'private-other' }]]) {
+      assert.match(await selectionStatus(), /子代理显式选模：当前模型未授权/);
+    }
+    for (routes of [undefined, new Error('unavailable')]) {
+      const degraded = await selectionStatus();
+      assert.doesNotMatch(degraded, /子代理显式选模|private-/);
+      assert.match(degraded, /已使用 ChatGPT 订阅登录/);
+    }
+    for (const [codex, expected] of [
+      [{ primary: { usedPercent: 42 } }, 42],
+      [{ primary: { usedPercent: 150 } }, 25],
+      [undefined, 25],
+    ]) {
+      grouped = { codex, secretPool: { secondary: { usedPercent: 87 } } };
+      const before = quotaReads;
+      const text = await selectionStatus();
+      assert.match(text, new RegExp(`主要额度(?:（300 分钟）)?：已用 ${expected}%`));
+      assert.doesNotMatch(text, /87%|secretPool|private-id/);
+      if (expected === 42) assert.doesNotMatch(text, /次要额度/);
+      else assert.match(text, /次要额度（10080 分钟）：已用 10%/);
+      assert.equal(quotaReads, before + 1);
+    }
     envOk.dispose();
 
     // Explicit WebSocket + steer: report bypass while retaining reverse MCP; auto stays on relay.

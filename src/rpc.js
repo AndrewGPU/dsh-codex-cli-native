@@ -56,8 +56,9 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
   const closed = new Promise(resolve => { resolveClosed = resolve; });
   const pending = new Map();
   // Server-originated tool requests awaiting a local reply write. While an id is open, no
-  // server request of any method may reuse it; released by a written reply or stop().
-  const pendingServerRequestIds = new Set();
+  // server request of any method may reuse it; released by a written reply, matching
+  // resolved notification, or stop().
+  const pendingServerRequestIds = new Map();
   const listeners = new Set();
   const queued = [];
   let nextId = 1;
@@ -163,9 +164,11 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
           return;
         }
         if (msg.method === 'item/tool/call' && toolCallHandler) {
-          pendingServerRequestIds.add(msg.id);
+          const entry = { threadId: msg.params?.threadId, resolved: false };
+          pendingServerRequestIds.set(msg.id, entry);
           let replied = false;
           const reply = result => {
+            if (entry.resolved) throw codedError('Codex request was resolved before reply', 'CODEX_REQUEST_RESOLVED');
             if (replied || stopped) return false;
             if (result === undefined) {
               stop('Invalid Codex request', 'CODEX_REQUEST_REJECTED');
@@ -178,11 +181,11 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
               throw error;
             }
             replied = true;
-            pendingServerRequestIds.delete(msg.id);
+            if (pendingServerRequestIds.get(msg.id) === entry) pendingServerRequestIds.delete(msg.id);
             return true;
           };
           try {
-            toolCallHandler({ id: msg.id, params: msg.params, reply });
+            toolCallHandler({ id: msg.id, params: msg.params, reply, isResolved: () => entry.resolved });
             return;
           } catch {
             if (replied) return;
@@ -196,6 +199,14 @@ export async function connectCodex({ subprocess, argv, cwd, env, codexVersion, s
         try { write({ id: msg.id, error: { code: -32601, message: 'Request denied' } }); } catch { /* already closed */ }
         stop('Codex requested an unsupported interactive action', 'CODEX_NATIVE_ACTION');
         return;
+      }
+      if (msg.method === 'serverRequest/resolved') {
+        const { requestId, threadId } = msg.params ?? {};
+        const entry = pendingServerRequestIds.get(requestId);
+        if (entry && typeof threadId === 'string' && threadId.length > 0 && entry.threadId === threadId) {
+          entry.resolved = true;
+          pendingServerRequestIds.delete(requestId);
+        }
       }
       const notification = { method: msg.method, params: msg.params };
       if (queued.length >= MAX_QUEUED_NOTIFICATIONS) { stop('Codex notification limit exceeded', 'TRANSPORT'); return; }

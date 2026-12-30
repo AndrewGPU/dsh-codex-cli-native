@@ -1475,6 +1475,34 @@ test('bridge aborts an in-flight tool call on notifications/cancelled', async ()
   }
 });
 
+test('bridge rejects repeated tool request ids only within one batch', async () => {
+  let executions = 0;
+  const bridge = createBridge({ getTools: () => ({
+    execute: async input => ({ results: [{ callId: input.callId, result: {
+      content: [{ type: 'text', text: String(++executions) }],
+    } }] }),
+  }) });
+  try {
+    const route = await bridge.createRoute({ useBili: false });
+    bridge.bindRoute(route.token, {
+      schemas: [{ name: 'batch_tool', parameters: { type: 'object', properties: {} } }],
+      step: { agent: { id: 'agent' }, signal: new AbortController().signal, runInInitiator: fn => fn() },
+    });
+    const call = id => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'batch_tool', arguments: {} } });
+    const batch = await httpPostJson(route.mcpUrl, [call(7), call(7), call('7'), call(8)]);
+    assert.equal(batch.status, 200);
+    assert.deepEqual(batch.json.map(reply => reply.id), [7, 7, '7', 8]);
+    assert.equal(batch.json[1].error.code, -32600);
+    assert.deepEqual([0, 2, 3].map(i => batch.json[i].result.content[0].text), ['1', '2', '3']);
+    assert.equal(executions, 3);
+    const reused = await httpPostJson(route.mcpUrl, call(7));
+    assert.equal(reused.json.result.content[0].text, '4');
+    assert.equal(executions, 4);
+  } finally {
+    await bridge.close();
+  }
+});
+
 test('bridge stops MCP batch dispatch when onToolStart deletes the route', async () => {
   let calls = 0;
   const bridge = createBridge({ getTools: () => ({ execute: () => { calls++; } }) });
@@ -1502,6 +1530,20 @@ test('bridge appends a next-turn hint when a tool reports CAPABILITY_NOT_SELECTE
     schemas: () => [{ name: 'cap_tool', description: 'Cap', parameters: { type: 'object', properties: {} } }],
     async execute(input) {
       if (input.arguments?.mode === 'throw') throw new Error('CAPABILITY_NOT_SELECTED: tool not available');
+      if (input.arguments?.mode === 'throw-hint') throw new Error(`CAPABILITY_NOT_SELECTED: tool not available\n${hint}`);
+      if (['context', 'image', 'existing'].includes(input.arguments?.mode)) {
+        const mode = input.arguments.mode;
+        return {
+          results: [{ callId: input.callId, result: {
+            isError: true, code: 'CAPABILITY_NOT_SELECTED',
+            content: mode === 'image' ? [{ type: 'image', data: 'QUJD', mimeType: 'image/png' }]
+              : [{ type: 'text', text: mode === 'existing' ? `failed\n${hint}` : 'failed' },
+                { type: 'file', attachment: { name: 'main.txt', bytes: 3 } }],
+          } }],
+          additionalContexts: [{ content: [{ type: 'text', text: 'context unchanged' },
+            { type: 'file', attachment: { name: 'extra.txt', bytes: 4 } }] }],
+        };
+      }
       if (input.arguments?.mode === 'info' || input.arguments?.mode === 'reason-only') {
         return {
           results: [{
@@ -1559,6 +1601,27 @@ test('bridge appends a next-turn hint when a tool reports CAPABILITY_NOT_SELECTE
     });
     assert.equal(reasonOnly.json.result.isError, true);
     assert.equal(reasonOnly.json.result.content[0].text, 'not selected');
+
+    for (const [index, mode] of ['context', 'image', 'existing', 'throw-hint'].entries()) {
+      const res = await httpPostJson(route.mcpUrl, {
+        jsonrpc: '2.0', id: 10 + index, method: 'tools/call', params: { name: 'cap_tool', arguments: { mode } },
+      });
+      const content = res.json.result.content;
+      assert.equal(content.filter(c => c.type === 'text').map(c => c.text).join('\n').split(hint).length - 1, 1, `${mode}: ${JSON.stringify(content)}`);
+      if (mode === 'context' || mode === 'image' || mode === 'existing') {
+        assert.equal(content.at(-1).text, 'context unchanged\n[File "extra.txt" (4 bytes)]', mode);
+      }
+      if (mode === 'context') {
+        assert.equal(content[0].text, 'failed');
+        assert.equal(content[1].text, '[File "main.txt" (3 bytes)]');
+        assert.equal(content[2].text, hint);
+      }
+      if (mode === 'image') {
+        assert.deepEqual(content[0], { type: 'image', data: 'QUJD', mimeType: 'image/png' });
+        assert.equal(content[1].text, hint);
+      }
+      if (mode === 'existing') assert.ok(content[1].text.includes('main.txt'));
+    }
   } finally {
     await bridge.close();
   }
@@ -2707,6 +2770,13 @@ test('bridge surfaces structuredContent beside empty text and marks additionalCo
   const hiddenSerializerResult = { additionalContexts: ['hidden context'] };
   Object.defineProperty(hiddenSerializerResult, 'toJSON', { value: () => ({ ok: 'hidden serializer' }) });
   const cases = [
+    { result: { content: [{ type: 'text', text: ' \t\n' }], structuredContent: { ok: 1 } }, additionalContexts: ['extra'], expected: [{ type: 'text', text: '{"ok":1}' }, { type: 'text', text: 'extra' }] },
+    { result: { content: [{ type: 'text', text: ' ' }, { type: 'text', text: 'kept' }], structuredContent: { ok: 1 } }, expected: [{ type: 'text', text: ' ' }, { type: 'text', text: 'kept' }] },
+    { result: { isError: true, content: [{ type: 'text', text: ' \t\n' }], structuredContent: { ok: 1 } }, expected: [{ type: 'text', text: '{"ok":1}' }] },
+    { result: { isError: true, content: [{ type: 'text', text: ' \t\n' }], structuredContent: { ok: 1 }, error: { message: 'real failure' } }, expected: [{ type: 'text', text: 'real failure' }] },
+    { result: { isError: true, content: [{ type: 'text', text: ' \t' }], error: { message: 'real failure', info: { reason: 'PRIVATE' } } }, expected: [{ type: 'text', text: 'real failure' }] },
+    { result: { isError: true, content: [{ type: 'text', text: '' }], structuredContent: { detail: 'kept' }, error: { message: 'real failure' } }, expected: [{ type: 'text', text: '{"detail":"kept"}' }] },
+    { result: { isError: true, content: [], structuredContent: {}, error: { message: 'real failure' } }, expected: [{ type: 'text', text: '{}' }] },
     { result: { content: [{ type: 'text', text: '' }], structuredContent: { ok: 1 } }, additionalContexts: [{ role: 'user', content: [{ type: 'image', attachment: { name: 'diagram.png' }, data: imagePayload }] }], expected: [{ type: 'text', text: '{"ok":1}' }, { type: 'text', text: '[Image "diagram.png"]' }] },
     { direct: true, result: { ok: true, note: 'kept', additionalContexts: [{ content: [{ type: 'text', text: 'extra' }] }] }, expected: [{ type: 'text', text: '{"ok":true,"note":"kept"}' }, { type: 'text', text: 'extra' }] },
     { direct: true, result: Object.assign(Object.create(null), { ok: true, additionalContexts: [{ content: [{ type: 'image', attachment: { name: 'direct.png' }, data: imagePayload }] }] }), expected: [{ type: 'text', text: '{"ok":true}' }, { type: 'text', text: '[Image "direct.png"]' }] },

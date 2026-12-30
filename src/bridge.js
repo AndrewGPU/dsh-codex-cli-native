@@ -974,12 +974,14 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
       }
     }
   }
-  // Some tools publish their payload only in `structuredContent` beside empty `text: ''` blocks;
+  // Some tools publish their payload only in `structuredContent` beside blank text blocks;
   // replace those no-op items so the value is not swallowed by the placeholder content.
   if (
     result?.structuredContent !== undefined
     && result?.structuredContent !== null
-    && items.every(it => it.type === 'text' && it.text === '')
+    && (items.every(it => it.type === 'text' && it.text === '')
+      || ((result?.isError !== true || !hostFailureMessage(result)?.trim())
+        && items.every(it => it.type === 'text' && typeof it.text === 'string' && it.text.trim() === '')))
   ) {
     items.splice(0, items.length, {
       type: 'text',
@@ -1725,12 +1727,13 @@ export function createBridge({
       let result = attempt.settled;
       if (attempt.err !== undefined) {
         const message = attempt.err instanceof Error ? attempt.err.message : String(attempt.err);
-        const errorText = message || 'Tool execution failed.';
+        const errorText = String(message || 'Tool execution failed.');
         result = {
           content: [{
             type: 'text',
             text: errorText
-              + (isCapabilityNotSelected(attempt.err, errorText) ? CAPABILITY_NOT_SELECTED_HINT : ''),
+              + (isCapabilityNotSelected(attempt.err, errorText) && !errorText.includes(CAPABILITY_NOT_SELECTED_HINT.trim())
+                ? CAPABILITY_NOT_SELECTED_HINT : ''),
           }],
           isError: true,
         };
@@ -1748,22 +1751,22 @@ export function createBridge({
         imageDeadlineAt: toolStartedAt + toolTimeoutMs,
       });
       if (!contextsCurrent()) content.length = mainLength;
-      if (attempt.err === undefined && isError && isCapabilityNotSelected(attempt.settled, extractResultText(attempt.settled))) {
+      const settledText = attempt.err === undefined && isError ? extractResultText(attempt.settled) : '';
+      if (attempt.err === undefined && isError && isCapabilityNotSelected(attempt.settled, settledText)) {
         const hintText = CAPABILITY_NOT_SELECTED_HINT.trim();
-        const settledText = extractResultText(attempt.settled);
-        let appended = typeof settledText === 'string' && settledText.includes(hintText);
-        for (let i = content.length - 1; i >= 0 && !appended; i--) {
-          if (content[i]?.type === 'text' && typeof content[i].text === 'string') {
-            if (content[i].text.includes(hintText)) {
-              appended = true;
-              break;
-            }
-            content[i] = { ...content[i], text: content[i].text + CAPABILITY_NOT_SELECTED_HINT };
-            appended = true;
-            break;
-          }
+        const main = content.slice(0, mainLength);
+        if (!main.some(item => item.type === 'text' && typeof item.text === 'string' && item.text.includes(hintText))) {
+          // Append only to a single visible error text; complex results may contain attachment markers.
+          const blocks = attempt.settled?.content;
+          const singleText = attempt.settled?.structuredContent == null && Array.isArray(blocks) && blocks.length === 1
+            && blocks[0]?.type === 'text' && typeof blocks[0].text === 'string' && blocks[0].text === main[0]?.text;
+          const failureMessage = Array.isArray(blocks) && blocks.length === 0 && attempt.settled?.structuredContent == null
+            ? hostFailureMessage(attempt.settled) : undefined;
+          const failureText = typeof failureMessage === 'string' && failureMessage === main[0]?.text;
+          if (main.length === 1 && main[0].type === 'text' && (singleText || failureText)) {
+            content[0] = { ...content[0], text: content[0].text + CAPABILITY_NOT_SELECTED_HINT };
+          } else content.splice(mainLength, 0, { type: 'text', text: hintText });
         }
-        if (!appended) content.push({ type: 'text', text: CAPABILITY_NOT_SELECTED_HINT.slice(1) });
       }
       mcpSuccess = !isError;
       return { content, ...(isError ? { isError: true } : {}) };
@@ -1777,7 +1780,7 @@ export function createBridge({
     }
   }
 
-  async function handleMcpRpcMessage(route, msg, reqAbortSignal, stepAtRequest) {
+  async function handleMcpRpcMessage(route, msg, reqAbortSignal, stepAtRequest, callIds) {
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
       return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
     }
@@ -1820,7 +1823,9 @@ export function createBridge({
     if (method === 'tools/call') {
       // The Map keeps the raw JSON-RPC id, so 7 and "7" are different calls. A same-type id
       // that is still in flight is refused before execute and must not replace or cancel it.
-      if (route.inFlightCalls.has(msg.id)) {
+      const duplicateInBatch = callIds?.has(msg.id);
+      callIds?.add(msg.id);
+      if (duplicateInBatch || route.inFlightCalls.has(msg.id)) {
         return {
           jsonrpc: '2.0',
           id: msg.id,
@@ -1912,11 +1917,13 @@ export function createBridge({
     try {
       if (Array.isArray(parsed)) {
         const responses = [];
+        // Calls run sequentially, but their IDs remain reserved until this POST completes.
+        const callIds = new Set();
         for (const msg of parsed) {
           if (abortController.signal.aborted || res.writableEnded || res.destroyed) return;
           // Route deletion stops new dispatches, but the connected client still gets completed replies.
           if (routes.get(route.token) !== route) break;
-          const reply = await handleMcpRpcMessage(route, msg, abortController.signal, stepAtRequest);
+          const reply = await handleMcpRpcMessage(route, msg, abortController.signal, stepAtRequest, callIds);
           if (reply) responses.push(reply);
         }
         if (res.writableEnded || res.destroyed) return; // client disappeared while the call ran

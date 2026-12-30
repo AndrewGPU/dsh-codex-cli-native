@@ -28,6 +28,31 @@ const init = (message, stdout) => {
 };
 const connect = f => connectCodex({ subprocess: f.subprocess, argv: ['codex', 'app-server'], cwd: '/', env: {}, codexVersion: CODEX_VERSION });
 
+test('resolved tool requests cannot write late replies or affect reused ids', async () => {
+  const f = fixture(init); const client = await connect(f);
+  const calls = [], notifications = [];
+  client.setToolCallHandler(call => calls.push(call));
+  client.subscribe(n => notifications.push(n));
+  const send = msg => f.stdout.write(JSON.stringify(msg) + '\n');
+  const tool = id => send({ method: 'item/tool/call', id, params: { threadId: 'thread' } });
+  const resolved = (requestId, threadId) => send({ method: 'serverRequest/resolved', params: { requestId, threadId } });
+  tool(1);
+  resolved('1', 'thread'); resolved(1, 'other'); resolved(1, undefined);
+  assert.equal(calls[0].isResolved(), false);
+  resolved(1, 'thread');
+  assert.equal(calls[0].isResolved(), true);
+  tool(1);
+  assert.throws(() => calls[0].reply({ success: true }), { code: 'CODEX_REQUEST_RESOLVED' });
+  assert.equal(calls[1].isResolved(), false);
+  assert.equal(calls[1].reply({ success: true }), true);
+  resolved(1, 'thread');
+  assert.equal(calls[1].isResolved(), false);
+  assert.equal(calls[1].reply({ success: true }), false);
+  assert.equal(f.sent.filter(x => x.id === 1 && Object.hasOwn(x, 'result')).length, 1);
+  assert.equal(notifications.length, 5);
+  await client.close();
+});
+
 test('initialize, early ordered UTF-8 notifications and response', async () => {
   const f = fixture((message, stdout) => {
     if (message.method === 'initialize') {
