@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createBridge, readBiliOriginSync } from '../src/bridge.js';
+import { matchesImageReference } from '../src/image-coord.js';
 
 const MAX_MCP_BODY_BYTES_EXPECTED = 8 * 1024 * 1024;
 const STALE_BILI_RELAY_HEADERS = {
@@ -17,6 +18,19 @@ const STALE_BILI_RELAY_HEADERS = {
   'X-Bili-Plugin-Max-Output': '200',
   'X-Bili-Plugin-Future': 'stale-future',
 };
+
+test('image references use original attachment IDs, not variants', () => {
+  assert.equal(matchesImageReference('original', { attachment: { attachmentId: 'original' }, variantId: 'variant' }), true);
+  assert.equal(matchesImageReference('original', { attachment: { attachmentId: 'other' } }), false);
+  const attachment = { attachmentId: 'original' };
+  assert.equal(matchesImageReference('original', {}, attachment), true);
+  attachment.attachmentId = 'other';
+  assert.equal(matchesImageReference('original', {}, attachment), false);
+  assert.equal(matchesImageReference('original', { attachment: { attachmentId: 'original' } }, attachment), true);
+  assert.equal(matchesImageReference(undefined, {}, attachment), false);
+  assert.equal(matchesImageReference('original', { attachment: null }), false);
+  assert.equal(matchesImageReference(undefined, { attachment: { attachmentId: 'original' } }), false);
+});
 
 function biliRelayHeaders(headers) {
   return Object.fromEntries(Object.entries(headers).filter(([name]) => /^x-bili-plugin(?:-|$)/.test(name)));
@@ -1071,7 +1085,7 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
               { type: 'file', attachment: { attachmentId: 'bad', name: 'bad.bin', bytes: 4, path: '/block/bad' } },
               { type: 'image', url: 'https://example.test/pic.png' },
               { type: 'image', attachment: { attachmentId: 'att_inline', name: 'inline.png' }, data: 'AQID', mimeType: 'image/png' },
-              ...['fail', 'empty', 'big', 'fallback_unmap', 'fallback_throw'].map(id => ({
+              ...['fail', 'empty', 'mismatch', 'big', 'fallback_unmap', 'fallback_throw'].map(id => ({
                 type: 'image', attachment: { attachmentId: `att_${id}`, name: `${id}.png` }, ...(id === 'big' ? { data: bigPayload, mimeType: 'image/png' } : {}),
               })),
               { type: 'image', attachment: { attachmentId: 'att_known', name: quotedName }, offloaded: true },
@@ -1096,7 +1110,7 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
   const attachments = {
     hostFiles: { ok: hostFile },
     hostImages: { att_known: hostShot, att_unmap: unmappedShot, img: hostImage, att_fail: hostFallback,
-      att_empty: hostFallback, att_big: hostFallback, att_fallback_unmap: unmappedShot },
+      att_empty: hostFallback, att_mismatch: hostFallback, wrong: hostImage, att_big: hostFallback, att_fallback_unmap: unmappedShot },
     fileHostPath(ref) {
       if (ref?.attachmentId === 'bad') throw new Error('bad ref');
       return this.hostFiles[ref?.attachmentId];
@@ -1114,6 +1128,10 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
       imageReads.push(id);
       if (id === 'att_abort') cancelAc.abort();
       if (id === 'att_abort' || ['att_fail', 'att_fallback_unmap', 'att_fallback_throw'].includes(id)) throw new Error(`read failed ${throwPath}`);
+      if (id === 'att_mismatch') {
+        ref.attachmentId = 'wrong';
+        return { attachment: ref, mediaType: 'image/png', data: new Uint8Array([9, 9, 9]) };
+      }
       return { mediaType: 'image/png', data: id === 'att_empty' ? new Uint8Array(0) : new Uint8Array([1, 2, 3]) };
     },
   };
@@ -1138,6 +1156,7 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
       { type: 'text', text: '[Image URL: https://example.test/pic.png]' },
       { type: 'image', data: 'AQID', mimeType: 'image/png' },
       { type: 'text', text: `[Image "fail.png"; read-only at ${JSON.stringify(execFallback)}]` }, { type: 'text', text: `[Image "empty.png"; read-only at ${JSON.stringify(execFallback)}]` },
+      { type: 'text', text: '[image unavailable]' },
       { type: 'text', text: `[Image "big.png"; read-only at ${JSON.stringify(execFallback)}]` },
       { type: 'text', text: '[image unavailable]' }, { type: 'text', text: '[image unavailable]' },
       { type: 'text', text: `[Image ${JSON.stringify(quotedName)} offloaded; read-only copy at ${JSON.stringify(execShot)}]` },
@@ -1150,7 +1169,7 @@ test('bridge formats file blocks, remote image URLs, offloaded image paths, and 
     ]);
     // A JSON.stringify fallback would push the whole base64 payload into the model context.
     assert.ok(!call.raw.includes('QUJDQUJD'), 'binary payload must not leak into the tool result');
-    assert.deepEqual([imageReads, imagePathReads.includes('att_inline'), imagePathGets], [['att_fail', 'att_empty', 'att_fallback_unmap', 'att_fallback_throw'], false, imagePathReads.length]);
+    assert.deepEqual([imageReads, imagePathReads.includes('att_inline'), imagePathGets], [['att_fail', 'att_empty', 'att_mismatch', 'att_fallback_unmap', 'att_fallback_throw'], false, imagePathReads.length]);
     assert.ok(![hostFile, hostImage, hostShot, hostFallback, unmappedShot, throwPath, '/block/', 'do-not-show', 'private-reasoning', 'lookup failed', 'read failed'].some(text => call.raw.includes(text)));
 
     cancelledCall = true;

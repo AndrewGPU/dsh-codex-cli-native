@@ -9,7 +9,7 @@ import { raceAbort } from './abort.js';
 // each export at call time instead of relying on a top-level named import that may not exist.
 import * as dshLlm from '@deepseek-ai/dsh-llm';
 import { redactDiagnostic } from './diagnostics.js';
-import { imageResizeNotice } from './image-coord.js';
+import { imageResizeNotice, matchesImageReference } from './image-coord.js';
 import {
   buildHistoryReplay,
   elideText,
@@ -563,9 +563,49 @@ function imageReadonlyText(block, attachments, mapHostPath, fallback = '[image u
   return `[Image ${JSON.stringify(block.attachment?.name || 'image')}; read-only at ${JSON.stringify(path)}]`;
 }
 
+// Remember the first observation of each input slot, including failed reads and cache hits.
+function rememberImageRead(reads, message, index, block) {
+  if (!reads) return;
+  try {
+    let slots = reads.get(message);
+    if (reads.has(message) && !slots) return;
+    if (!slots) {
+      reads.set(message, slots = new Map());
+      slots.position = reads.messages.lastIndexOf(message);
+    }
+    if (slots.has(index)) return;
+    const attachment = block.attachment;
+    slots.set(index, { block, attachment, id: attachment?.attachmentId, name: attachment?.name, offloaded: block.offloaded });
+  } catch { reads.set(message, null); }
+}
+function imageReadsCurrent(reads) {
+  try {
+    for (const [message, slots] of reads) {
+      if (!slots) return false;
+      const { position } = slots;
+      if (position >= 0 && reads.messages[position] !== message) return false;
+      for (const [index, { block, attachment, id, name, offloaded }] of slots) {
+        if (message.content[index] !== block || block.type !== 'image' || block.attachment !== attachment
+          || attachment?.attachmentId !== id || attachment?.name !== name || block.offloaded !== offloaded) return false;
+      }
+    }
+    return true;
+  } catch { return false; }
+}
+function imageNoticeRef(attachment) {
+  try {
+    const { attachmentId, name, coordinateSpace } = attachment;
+    return { attachmentId, name, coordinateSpace: { width: coordinateSpace?.width, height: coordinateSpace?.height } };
+  } catch { return null; }
+}
+function assertImageReadsCurrent(reads) {
+  if (!imageReadsCurrent(reads)) throw codedError('Image attachment changed during input preparation; start a new turn.', 'CODEX_REQUEST_REJECTED');
+}
 async function toCodexImageInput(block, { attachments, imageDetail, maxBytes, signal, conversionCache }) {
   const detail = imageDetail && imageDetail !== 'auto' ? imageDetail : undefined;
   if (block.attachment) {
+    const attachment = block.attachment;
+    const expectedId = attachment.attachmentId;
     if (typeof attachments?.readImageRequest === 'function') {
       const ref = conversionCache && frozenRecord(block) ? ownData(block, 'attachment') : NO_DATA;
       const reusableId = reusableImageId(ref);
@@ -576,13 +616,14 @@ async function toCodexImageInput(block, { attachments, imageDetail, maxBytes, si
       }
       try {
         signal?.throwIfAborted?.();
-        const req = await raceAbort(Promise.resolve(attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal)), signal);
+        const readRef = imageNoticeRef(attachment);
+        const req = await raceAbort(Promise.resolve(attachments.readImageRequest(attachment, requestImageTarget(maxBytes), signal)), signal);
         signal?.throwIfAborted?.();
-        if (isValidImageResponse(req)) {
+        if (matchesImageReference(expectedId, req, attachment) && isValidImageResponse(req)) {
           const url = imageDataUrl(req);
           const converted = {
             image: { type: 'image', url, ...(detail ? { detail } : {}) },
-            notice: imageResizeNotice(block.attachment, req.width, req.height),
+            notice: imageResizeNotice(readRef, req.width, req.height),
           };
           if (reusableId && conversionCache) conversionCache.set(reusableId, { ref, converted });
           return converted;
@@ -591,8 +632,8 @@ async function toCodexImageInput(block, { attachments, imageDetail, maxBytes, si
         if (signal?.aborted) throw err;
       }
     }
-    if (typeof attachments?.imageHostPath === 'function') {
-      const hostPath = attachments.imageHostPath(block.attachment);
+    if (attachment.attachmentId === expectedId && typeof attachments?.imageHostPath === 'function') {
+      const hostPath = attachments.imageHostPath(attachment);
       if (text(hostPath)) {
         return { image: { type: 'localImage', path: hostPath, ...(detail ? { detail } : {}) }, notice: '' };
       }
@@ -732,7 +773,7 @@ function splitOversizedHistory(history, itemStrings) {
   };
 }
 
-async function serialize({ messages, system }, { attachments, imageDetail, hasTools, useMcpTools = false, plainSingleUser = false, plainMultiUser = false, signal, mapHostPath, imageCount, imageConversionCache } = {}) {
+async function serialize({ messages, system }, { attachments, imageDetail, hasTools, useMcpTools = false, plainSingleUser = false, plainMultiUser = false, signal, mapHostPath, imageCount, imageConversionCache, imageReads } = {}) {
   if (!Array.isArray(messages)) throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
   const maxBytes = perImageMaxBytes(imageCount ?? countNonOffloadedImages(messages));
   const systemText = system ? [system] : [], history = [], imageInputs = [], imageNotices = [];
@@ -743,7 +784,7 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
       throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
     }
     const parts = [];
-    for (const block of content) {
+    for (const [index, block] of content.entries()) {
       switch (block?.type) {
         case 'text':
           if (typeof block.text !== 'string') throw codedError('Invalid DSH text block.', 'CODEX_REQUEST_REJECTED');
@@ -754,12 +795,14 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
           parts.push(fileMarkerText(block, attachments, mapHostPath));
           break;
         case 'image':
+          rememberImageRead(imageReads, message, index, block);
           if (role === 'system') throw codedError('Unsupported DSH conversation format.', 'CODEX_REQUEST_REJECTED');
           if (block.offloaded === true) {
             parts.push(offloadedVisibleText(block.attachment, attachments, mapHostPath, false));
           } else {
             const conversionCache = role === 'user' && frozenRecord(block)
               ? (imageConversionCache ??= new Map()) : undefined;
+            const imageName = block.attachment?.name;
             const converted = await toCodexImageInput(block, {
               attachments, imageDetail, maxBytes, signal, conversionCache,
             });
@@ -767,7 +810,7 @@ async function serialize({ messages, system }, { attachments, imageDetail, hasTo
             const imageIndex = imageInputs.length + 1;
             imageInputs.push(codexImage);
             imageNotices.push(notice);
-            parts.push({ imageIndex, ...(block.attachment?.name ? { name: block.attachment.name } : {}) });
+            parts.push({ imageIndex, ...(imageName ? { name: imageName } : {}) });
           }
           break;
         case 'tool-call':
@@ -1003,7 +1046,7 @@ function countNonOffloadedImagesFrom(messages, fromIndex) {
  * image block, so the later inflation can replace that marker with a real image part (or, for a
  * local image, reuse it) instead of appending a second placeholder.
  */
-async function prepareTrailingToolImages(messages, fromIndex, { attachments, imageDetail, signal, inlineBudgetUsed = 0, totalImages, imageConversionCache } = {}) {
+async function prepareTrailingToolImages(messages, fromIndex, { attachments, imageDetail, signal, inlineBudgetUsed = 0, totalImages, imageConversionCache, imageReads } = {}) {
   const total = totalImages ?? countNonOffloadedImagesFrom(messages, fromIndex);
   if (!total) return null;
   const maxBytes = perImageMaxBytes(total);
@@ -1018,8 +1061,9 @@ async function prepareTrailingToolImages(messages, fromIndex, { attachments, ima
     if ((message?.role !== 'tool' && message?.role !== 'user') || !Array.isArray(message.content)) continue;
     const entries = [];
     let imageIndex = 0;
-    for (const block of message.content) {
+    for (const [index, block] of message.content.entries()) {
       if (block?.type !== 'image') continue;
+      rememberImageRead(imageReads, message, index, block);
       imageIndex += 1;
       // messageText numbers images across the whole message (offloaded ones included); only
       // non-offloaded images travel as parts here, so match its marker exactly.
@@ -1243,7 +1287,7 @@ function classifyFreshTail(messages, admittedUserIds = null) {
  * limits), otherwise the images of an unfinished current tool round. Historical turns are never
  * serialized here.
  */
-async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, useMcpTools, signal, mapHostPath, admittedUserIds = null }) {
+async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, useMcpTools, signal, mapHostPath, imageReads, admittedUserIds = null }) {
   const tailKind = classifyFreshTail(messages, admittedUserIds);
   const splitToolTail = tailKind.kind === 'tool-round' && tailKind.tailStart !== undefined;
   const totalImages = splitToolTail ? countNonOffloadedImagesFrom(messages, tailKind.roundStart) : undefined;
@@ -1259,6 +1303,7 @@ async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, 
       plainMultiUser: tailMessages.length > 1,
       signal,
       mapHostPath,
+      imageReads,
       ...(splitToolTail ? { imageCount: totalImages, imageConversionCache } : {}),
     });
     if (tail.overflowed) {
@@ -1268,7 +1313,7 @@ async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, 
       tail,
       trailingImages: splitToolTail
         ? await prepareTrailingToolImages(messages.slice(0, tailKind.tailStart), tailKind.roundStart, {
-            attachments, imageDetail, signal, inlineBudgetUsed: tail.inlineImageBytes ?? 0, totalImages, imageConversionCache,
+            attachments, imageDetail, signal, inlineBudgetUsed: tail.inlineImageBytes ?? 0, totalImages, imageConversionCache, imageReads,
           })
         : null,
     };
@@ -1276,7 +1321,7 @@ async function prepareFreshTail(messages, { attachments, imageDetail, hasTools, 
   if (tailKind.kind === 'tool-round') {
     // The current user message and the tool results that follow it are still in flight; keep
     // their readable images instead of archiving them as placeholders.
-    return { tail: null, trailingImages: await prepareTrailingToolImages(messages, tailKind.roundStart, { attachments, imageDetail, signal }) };
+    return { tail: null, trailingImages: await prepareTrailingToolImages(messages, tailKind.roundStart, { attachments, imageDetail, signal, imageReads }) };
   }
   return { tail: null, trailingImages: null };
 }
@@ -1298,6 +1343,7 @@ async function planFreshReplay({
   tail = null,
   trailingImages = null,
   mapHostPath,
+  imageReads,
   admittedUserIds = null,
 }) {
   const conversation = Array.isArray(messages) ? messages : [];
@@ -1348,6 +1394,7 @@ async function planFreshReplay({
     plainMultiUser: tailMessages.length > 1,
     signal,
     mapHostPath,
+    imageReads,
     ...(protectedRound ? { imageCount: countNonOffloadedImagesFrom(rest, tailKind.roundStart) } : {}),
   });
   if (tailSerialized.overflowed) {
@@ -1675,9 +1722,10 @@ function buildDynamicTools(tools) {
 
 // Fingerprint projection only: explicit `additionalProperties: true` is the open default for a
 // simple DSH object; non-standard keys keep their exact shape. Recurse only through `properties`
-// of simple whitelisted objects (never combinations, arrays, $defs, additionalProperties schemas
-// or data keywords), copying only a changed node. The wire schema stays untouched.
+// of simple whitelisted objects and direct simple array items (required only); never combinations,
+// $defs, additionalProperties schemas or data keywords. The wire schema stays untouched.
 const DSH_SIMPLE_OBJECT_KEYS = new Set(['type', 'properties', 'required', 'additionalProperties', 'description', 'title', 'default', 'examples']);
+const DSH_SIMPLE_ARRAY_KEYS = new Set(['type', 'items', 'description', 'title', 'default', 'examples']);
 const SCHEMA_REFERENCE_KEYS = new Set(['$ref', '$dynamicRef', '$recursiveRef']);
 function hasSchemaReference(value, seen = new Set(), depth = 0) {
   if (depth >= MAX_SCHEMA_DEPTH) return true;
@@ -1696,6 +1744,12 @@ function sortFingerprintRequired(schema) {
     : schema;
 }
 function openDefaultSimpleFingerprintSchema(schema, root = false) {
+  if (schema?.type === 'array' && Object.keys(schema).every(key => DSH_SIMPLE_ARRAY_KEYS.has(key))) {
+    const items = schema.items;
+    if (items?.type !== 'object' || !Object.keys(items).every(key => DSH_SIMPLE_OBJECT_KEYS.has(key))) return schema;
+    const sorted = sortFingerprintRequired(items);
+    return sorted === items ? schema : { ...schema, items: sorted };
+  }
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)
     || schema.type !== 'object' || !Object.keys(schema).every(key => DSH_SIMPLE_OBJECT_KEYS.has(key))) {
     return root ? sortFingerprintRequired(schema) : schema;
@@ -2875,6 +2929,17 @@ function canResume(entry, fingerprint, messages, snapshots, reuse) {
   }
   if (!entry.pendingCalls.every(tc => toolByCallId.has(tc.callId))) return null;
   const tail = messages.slice(toolEnd);
+  const mixedTextTail = tail.length === 2 && tail.some(msg => isToolRegistryMarker(msg)
+    && msg.content.every(block => typeof block.toolName === 'string' && block.toolName.trim().length > 0))
+    && tail.some(msg => msg?.role === 'user' && msg.source?.kind === 'user'
+      && Array.isArray(msg.content) && msg.content.length > 0
+      && msg.content.every(block => block?.type === 'text' && typeof block.text === 'string')
+      && msg.content.some(block => block.text.trim().length > 0));
+  if (mixedTextTail && [...toolByCallId.values()].every(msg => msg.content.every(
+    block => block?.type === 'text' && typeof block.text === 'string',
+  ))) {
+    return { toolByCallId, extraMessages: tail.filter(msg => !isToolRegistryMarker(msg)) };
+  }
   if (tail.length && tail.every(isToolRegistryMarker)) {
     // Fresh replay preserves image detail and its per-turn budget.
     for (const msg of toolByCallId.values()) {
@@ -2913,7 +2978,7 @@ function canContinue(entry, fingerprint, messages, snapshots, reuse) {
   return delta;
 }
 
-async function buildToolResponses(pendingCalls, toolByCallId, { attachments, signal, mapHostPath }) {
+async function buildToolResponses(pendingCalls, toolByCallId, { attachments, signal, mapHostPath, imageReads }) {
   let imageCount = 0;
   for (const tc of pendingCalls) {
     const msg = toolByCallId.get(tc.callId);
@@ -2933,15 +2998,20 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
   for (const tc of pendingCalls) {
     const msg = toolByCallId.get(tc.callId);
     const contentItems = [];
-    for (const block of msg.content) {
+    for (const [index, block] of msg.content.entries()) {
       if (block?.type === 'text') {
         if (typeof block.text === 'string') contentItems.push({ type: 'inputText', text: block.text });
       } else if (block?.type === 'file') {
         contentItems.push({ type: 'inputText', text: fileMarkerText(block, attachments, mapHostPath) });
       } else if (block?.type === 'image') {
+        rememberImageRead(imageReads, msg, index, block);
         if (block.offloaded === true) {
           contentItems.push({ type: 'inputText', text: offloadedVisibleText(block.attachment, attachments, mapHostPath, true) });
         } else if (block.attachment && typeof attachments?.readImageRequest === 'function') {
+          const attachment = block.attachment;
+          const expectedId = attachment.attachmentId;
+          const safeFallback = () => attachment.attachmentId === expectedId
+            ? imageFallbackText({ type: 'image', attachment }) : '[image unavailable]';
           try {
             signal?.throwIfAborted?.();
             const ref = imageConversions && frozenRecord(block) ? ownData(block, 'attachment') : NO_DATA;
@@ -2949,16 +3019,17 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
             let conversion = imageConversions?.get(id);
             if (!conversion || !isDeepStrictEqual(conversion.ref, ref)
               || inlineImageBytes + conversion.size > MAX_INLINE_IMAGE_BYTES) {
-              const req = await raceAbort(Promise.resolve(attachments.readImageRequest(block.attachment, requestImageTarget(maxBytes), signal)), signal);
+              const readRef = imageNoticeRef(attachment);
+              const req = await raceAbort(Promise.resolve(attachments.readImageRequest(attachment, requestImageTarget(maxBytes), signal)), signal);
               signal?.throwIfAborted?.();
-              if (!isValidImageResponse(req)) throw codedError('Invalid image attachment response.', 'CODEX_REQUEST_REJECTED');
+              if (!matchesImageReference(expectedId, req, attachment) || !isValidImageResponse(req)) throw codedError('Invalid image attachment response.', 'CODEX_REQUEST_REJECTED');
               const imageUrl = imageDataUrl(req);
               const size = Buffer.byteLength(imageUrl);
               if (inlineImageBytes + size > MAX_INLINE_IMAGE_BYTES) {
-                contentItems.push({ type: 'inputText', text: imageFallbackText(block) });
+                contentItems.push({ type: 'inputText', text: safeFallback() });
                 continue;
               }
-              conversion = { ref, imageUrl, size, notice: imageResizeNotice(block.attachment, req.width, req.height) };
+              conversion = { ref, imageUrl, size, notice: imageResizeNotice(readRef, req.width, req.height) };
               if (id) imageConversions.set(id, conversion);
             }
             const { imageUrl, size, notice } = conversion;
@@ -2967,7 +3038,7 @@ async function buildToolResponses(pendingCalls, toolByCallId, { attachments, sig
             contentItems.push({ type: 'inputImage', imageUrl });
           } catch (err) {
             if (signal?.aborted) throw signal.reason ?? err;
-            contentItems.push({ type: 'inputText', text: imageFallbackText(block) });
+            contentItems.push({ type: 'inputText', text: safeFallback() });
           }
         } else if (isValidImageUrl(block.url)) {
           const size = Buffer.byteLength(block.url);
@@ -3473,6 +3544,9 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
 
       const controller = new AbortController();
       const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+      // Lifetime cancellation interrupts only input preparation, not an in-flight CLI RPC.
+      const inputSignal = lifetimeSignal ? AbortSignal.any([signal, lifetimeSignal]) : signal;
+      const imageReads = new Map();
       let idleTimer;
       let activeToolCalls = 0;
       let lastIdleArmedAt = 0;
@@ -3509,6 +3583,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
       let steerSealed = false;
       let steerPrepare;
       const steered = [];
+      imageReads.messages = options.messages;
       const storedFingerprint = kind => {
         const messages = steered.length ? [...options.messages, ...steered] : options.messages;
         // Idle parking includes the final length; unsteered tool parking keeps its initial base count.
@@ -3517,7 +3592,8 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
         const prefixDigest = digestMessages(messages, undefined, { reuse: snapshots, remember: slots, rememberLimit: SNAPSHOT_SLOTS, capture });
         const baseMessageCount = steered.length || kind === 'idle' ? messages.length : fingerprint.baseMessageCount;
         snapshots.length = 0;
-        return { ...fingerprint, prefixDigest, baseMessageCount, digestCount: capture.count, parkedSnapshots: prefixDigest ? ownPrefixSnapshots(slots) : undefined };
+        const validDigest = imageReadsCurrent(imageReads) ? prefixDigest : null;
+        return { ...fingerprint, prefixDigest: validDigest, baseMessageCount, digestCount: capture.count, parkedSnapshots: validDigest ? ownPrefixSnapshots(slots) : undefined };
       };
       const releaseStepLease = async toolsPending => {
         if (!stepLease || leaseReleased) return;
@@ -3581,7 +3657,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
             }
             let serialized;
             steerPrepare ??= new AbortController();
-            const prepareSignal = AbortSignal.any([signal, steerPrepare.signal]);
+            const prepareSignal = AbortSignal.any([inputSignal, steerPrepare.signal]);
             try {
               serialized = await raceAbort(serialize({ messages: [steerMessage], system: '' }, {
                 attachments,
@@ -3591,6 +3667,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
                 plainSingleUser: true,
                 signal: prepareSignal,
                 mapHostPath,
+                imageReads,
               }), prepareSignal);
             } catch { return false; }
             // turn/steer sends input only; the overflow section exists only in developerInstructions.
@@ -3750,6 +3827,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
       };
 
       let entry, client, mail, priorBlocks, receiptIds, gen, threadId;
+      let turnEffort;
       let replayTrimmed = false;
       let shouldKeepAlive = false;
       // Latest single prompt learned from a real `last` for the current yielded usage.
@@ -3800,8 +3878,9 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
                   useMcpTools: useMcpBridge,
                   plainSingleUser: true,
                   plainMultiUser: true,
-                  signal,
+                  signal: inputSignal,
                   mapHostPath,
+                  imageReads,
                 };
                 // A short delta is wire-identical either way, so never pre-emptively elide normal
                 // 30k developer/tool text just because a relay route exists: only an actual
@@ -3844,6 +3923,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
                 mail.attachStep({ controller, signal, onActivity: resetIdle });
                 resetIdle();
                 const effectiveEffort = reasoningEffort ?? cachedModelInfo()?.reasoning?.defaultEffort;
+                turnEffort = effectiveEffort;
                 const resumed = Promise.resolve(client.request('turn/start', {
                   threadId,
                   input: serialized.input,
@@ -3894,14 +3974,20 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
               signal.throwIfAborted();
               throw toolCallEnded();
             }
-            const resumed = canResume(candidate, fingerprint, options.messages, snapshots, carry.reuse);
+            const trustedDefault = cache && cache.key === candidate.fingerprint.cacheKey && cache.until > Date.now()
+              && sameCatalogConfig(candidate.client.config, cache.config) ? cache.models.get(model)?.reasoning?.defaultEffort : undefined;
+            const nextEffort = reasoningEffort ?? trustedDefault;
+            const effortMatches = nextEffort !== undefined ? nextEffort === candidate.turnEffort
+              : candidate.requestedEffort === undefined;
+            const resumed = effortMatches ? canResume(candidate, fingerprint, options.messages, snapshots, carry.reuse) : null;
             carry.reuse = undefined;
             if (resumed) {
+              turnEffort = candidate.turnEffort;
               client = candidate.client;
               mail = candidate.mail;
               threadId = candidate.threadId;
               bindClientRoute(client, null);
-              const responses = await buildToolResponses(candidate.pendingCalls, resumed.toolByCallId, { attachments, signal, mapHostPath });
+              const responses = await buildToolResponses(candidate.pendingCalls, resumed.toolByCallId, { attachments, signal: inputSignal, mapHostPath, imageReads });
               const extraSerialized = resumed.extraMessages.length > 0
                 ? await serialize({ messages: resumed.extraMessages, system: '' }, {
                     attachments,
@@ -3909,8 +3995,9 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
                     hasTools,
                     useMcpTools: useMcpBridge,
                     plainMultiUser: true,
-                    signal,
+                    signal: inputSignal,
                     mapHostPath,
+                    imageReads,
                   })
                 : null;
               if (extraSerialized?.overflowed) {
@@ -4110,8 +4197,9 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
                 imageDetail: prefs.imageDetail,
                 hasTools,
                 useMcpTools: useMcpBridge,
-                signal,
+                signal: inputSignal,
                 mapHostPath,
+                imageReads,
                 admittedUserIds: stepLease?.admittedUserIds,
               });
               return { replayTail: { tail: prepared.tail, trailingImages: prepared.trailingImages } };
@@ -4124,8 +4212,9 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
                 useMcpTools: useMcpBridge,
                 plainSingleUser: true,
                 plainMultiUser: legacyInject && options.messages.length > 1 && options.messages.every(message => message?.role === 'user'),
-                signal,
+                signal: inputSignal,
                 mapHostPath,
+                imageReads,
               }),
             };
           })();
@@ -4214,6 +4303,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
               ?? null;
             const relayActive = Boolean(useBiliRelay && client?.routeToken && client.relayUpstream === true);
             if (prepared.replayTail) {
+              assertImageReadsCurrent(imageReads);
               const planOptions = {
                 messages: options.messages,
                 system: options.system,
@@ -4221,7 +4311,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
                 imageDetail: prefs.imageDetail,
                 hasTools,
                 useMcpTools: useMcpBridge,
-                signal,
+                signal: inputSignal,
                 contextWindow,
                 // With an actually active relay, keep the full structured history: billion-context
                 // folds it on the wire and the originals stay recoverable through its content
@@ -4230,6 +4320,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
                 tail: prepared.replayTail.tail,
                 trailingImages: prepared.replayTail.trailingImages,
                 mapHostPath,
+                imageReads,
                 admittedUserIds: stepLease?.admittedUserIds,
               };
               let plan = await planFreshReplay(planOptions);
@@ -4248,6 +4339,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
                   plan = await planFreshReplay({ ...planOptions, preserveAll: false });
                 } else replayMeasurement = measured;
               }
+              assertImageReadsCurrent(imageReads);
               developerInstructions = plan.developerInstructions;
               input = plan.turnInput;
               replay = plan;
@@ -4296,9 +4388,11 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
                 useMcpTools: useMcpBridge,
                 plainSingleUser: true,
                 plainMultiUser: options.messages.length > 1 && options.messages.every(message => message?.role === 'user'),
-                signal,
+                signal: inputSignal,
                 mapHostPath,
+                imageReads,
               }));
+              assertImageReadsCurrent(imageReads);
               r = await requestThreadStart(client, {
                 model,
                 developerInstructions,
@@ -4323,6 +4417,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
           mail.attachStep({ controller, signal, onActivity: resetIdle });
           signal.throwIfAborted();
           const effectiveEffort = reasoningEffort ?? info?.reasoning?.defaultEffort;
+          turnEffort = effectiveEffort;
           const turn = (await client.request('turn/start', {
             threadId,
             input,
@@ -4540,6 +4635,8 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
             // Only after the entry is parked may the finally block skip closing this client.
             shouldKeepAlive = await parkSession(sessionId, {
               kind: 'tool-calls',
+              turnEffort,
+              requestedEffort: reasoningEffort,
               client,
               mail,
               priorBlocks,

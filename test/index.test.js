@@ -884,7 +884,7 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
     const authorized = await selectionStatus();
     assert.deepEqual(parent, current);
     assert.match(authorized, /子代理显式选模：当前模型已授权/);
-    assert.doesNotMatch(authorized, /private-model/);
+    assert.doesNotMatch(authorized, /子代理默认模型|private-model/);
     for (routes of [[{ provider: 'other', model: current.model }], [{ provider: current.provider, model: 'private-other' }]]) {
       assert.match(await selectionStatus(), /子代理显式选模：当前模型未授权/);
     }
@@ -893,6 +893,32 @@ test('/codex-cli-status reports chatgpt quota, preferences, missing quota fallba
       assert.doesNotMatch(degraded, /子代理显式选模|private-/);
       assert.match(degraded, /已使用 ChatGPT 订阅登录/);
     }
+    for (const [defaultRoute, expected] of [
+      [() => undefined, /子代理默认模型：继承当前模型/],
+      [() => current, /子代理默认模型：固定当前模型/],
+      [() => ({ provider: 'private-provider', model: 'private-other' }), /子代理默认模型：固定其他模型/],
+      [() => null, null], [() => ({ provider: 'private-provider' }), null],
+      [() => { throw new Error('private-error'); }, null],
+    ]) {
+      envOk.ctx.get = service => service === 'subagentModelSelection'
+        ? { defaultRoute, allowedRoutes: () => [] } : getService(service);
+      const text = await selectionStatus();
+      if (expected) assert.match(text, expected);
+      else assert.doesNotMatch(text, /子代理默认模型/);
+      assert.match(text, /子代理显式选模：当前模型未授权/);
+      assert.doesNotMatch(text, /private-/);
+    }
+    envOk.ctx.get = service => service === 'subagentModelSelection'
+      ? { defaultRoute: () => undefined, allowedRoutes() { throw new Error('private-error'); } } : getService(service);
+    const independent = await selectionStatus();
+    assert.match(independent, /子代理默认模型：继承当前模型/);
+    assert.doesNotMatch(independent, /子代理显式选模|private-/);
+    envOk.ctx.get = service => service === 'subagentModelSelection'
+      ? { defaultRoute: () => current, allowedRoutes: () => undefined } : getService(service);
+    const disabled = await selectionStatus();
+    assert.match(disabled, /子代理默认模型：固定当前模型/);
+    assert.doesNotMatch(disabled, /子代理显式选模|private-/);
+    envOk.ctx.get = getService;
     for (const [codex, expected] of [
       [{ primary: { usedPercent: 42 } }, 42],
       [{ primary: { usedPercent: 150 } }, 25],

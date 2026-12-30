@@ -40,6 +40,7 @@ export function watchFollowUps(ctx, { agent, signal, mode, onAdmitted } = {}) {
   let offStep;
 
   const present = (message) => agent.inbox.nextTurn.includes(message) || agent.inbox.nextStep.includes(message);
+  const isLive = () => ctx.fiber?.isLive !== false && ctx.fiber?.isDisposed !== true;
   // Logs carry neither content nor id: either may be private user text.
   const warn = (text) => {
     try { ctx.logger?.warn?.(text); } catch { /* logging must not change delivery */ }
@@ -235,10 +236,11 @@ export function watchFollowUps(ctx, { agent, signal, mode, onAdmitted } = {}) {
   }
 
   async function close(toolsPending = false) {
+    const live = isLive();
     if (!closed) {
       closed = true;
       sender = undefined; // no further steer RPC
-      if (toolsPending && !signal?.aborted) {
+      if (toolsPending && !signal?.aborted && live) {
         gap = true;
         offStep = ctx.on('session/event', (session, event) => {
           if (session === agent.session && event?.type === 'step/end') release();
@@ -247,7 +249,7 @@ export function watchFollowUps(ctx, { agent, signal, mode, onAdmitted } = {}) {
       } else {
         release();
       }
-    } else if (!toolsPending && gap) {
+    } else if ((!toolsPending || !live) && gap) {
       release();
     }
     // Wait only for a confirmation already sent; unsent pending input stays with the host.
@@ -258,11 +260,14 @@ export function watchFollowUps(ctx, { agent, signal, mode, onAdmitted } = {}) {
 
   // Pre-watcher next-step RPC input (arrived during preparation) is offered
   // once through the same insertion entry, in queue order.
-  for (const message of agent.inbox.nextStep) {
-    if (isRpcHuman(message)) onInserted({ agent, message });
+  if (isLive()) {
+    for (const message of agent.inbox.nextStep) {
+      if (isRpcHuman(message)) onInserted({ agent, message });
+    }
+    off = ctx.on('agent/inbox/inserted', onInserted);
+  } else {
+    closed = true;
   }
-
-  off = ctx.on('agent/inbox/inserted', onInserted);
 
   return {
     /** Supply the adapter's `(message) => Promise<boolean> | boolean` steer. */

@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { raceAbort } from './abort.js';
 import { CODEX_CLIENT_NAME } from './rpc.js';
-import { imageResizeNotice } from './image-coord.js';
+import { imageResizeNotice, matchesImageReference } from './image-coord.js';
 
 const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_MCP_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -858,9 +858,10 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
     items.push({ type: 'image', data, mimeType });
   };
   // One read path for main and additional-context images; callers keep their own fallback.
-  const readAttachmentImage = async (block, mimeType) => {
+  const readAttachmentImage = async (attachment, mimeType) => {
     try {
       signal?.throwIfAborted?.();
+      const attachmentId = attachment?.attachmentId;
       if (!imageReadSignal) {
         const remainingMs = (imageDeadlineAt ?? Infinity) - performance.now();
         const timeoutMs = Math.min(MAX_IMAGE_FORMAT_TIMEOUT_MS, Math.floor(remainingMs / 2));
@@ -870,13 +871,14 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
       }
       if (imageReadSignal.aborted) return null;
       const req = await raceAbort(Promise.resolve(attachments.readImageRequest(
-        block.attachment,
+        attachment,
         imageDetail === 'low'
           ? requestImageTarget(512, 512, 262_144)
           : requestImageTarget(2048, 2048, 1_048_576),
         imageReadSignal,
       )), imageReadSignal);
       signal?.throwIfAborted?.();
+      if (!matchesImageReference(attachmentId, req, attachment)) return null;
       const bytes = req?.data;
       const data = bytes
         ? (bytes instanceof Uint8Array
@@ -887,7 +889,7 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
       return {
         data,
         mimeType: text(req?.mediaType) ? req.mediaType : mimeType,
-        notice: imageResizeNotice(block.attachment, req?.width, req?.height),
+        notice: imageResizeNotice(attachment, req?.width, req?.height),
       };
     } catch (err) {
       if (signal?.aborted) throw signal.reason ?? err;
@@ -945,11 +947,14 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
           } else if (imageBytes >= MAX_MCP_INLINE_IMAGE_BYTES) {
             items.push({ type: 'text', text: imageFallbackText(block, '[image omitted: inline size budget exceeded]') });
           } else {
-            const resolved = await readAttachmentImage(block, mimeType);
+            const attachment = block.attachment;
+            const attachmentId = attachment?.attachmentId;
+            const resolved = await readAttachmentImage(attachment, mimeType);
+            const fallbackBlock = attachment?.attachmentId === attachmentId ? { attachment } : {};
             if (resolved) {
-              pushImage(resolved.data, resolved.mimeType, block, resolved.notice);
+              pushImage(resolved.data, resolved.mimeType, fallbackBlock, resolved.notice);
             } else {
-              items.push({ type: 'text', text: imageFallbackText(block, '[image unavailable]') });
+              items.push({ type: 'text', text: imageFallbackText(fallbackBlock, '[image unavailable]') });
             }
           }
         } else if (ArrayBuffer.isView(block.data) || typeof block.blob === 'string' || ArrayBuffer.isView(block.blob)) {
@@ -1040,7 +1045,7 @@ async function formatMcpContent(result, { attachments, signal, additionalContext
               && typeof attachments?.readImageRequest === 'function'
               && imageBytes < MAX_MCP_INLINE_IMAGE_BYTES) {
               let resolved;
-              try { resolved = await readAttachmentImage(block, 'image/png'); }
+              try { resolved = await readAttachmentImage(block.attachment, 'image/png'); }
               catch (err) { if (!contextsCurrent()) break; throw err; }
               if (!contextsCurrent()) break;
               if (resolved && imageBytes + resolved.data.length <= MAX_MCP_INLINE_IMAGE_BYTES) {

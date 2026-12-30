@@ -751,7 +751,19 @@ export function apply(ctx, config = {}) {
           try {
             const current = agent?.model?.current?.();
             if (current?.provider === PROVIDER && typeof current.model === 'string' && current.model) {
-              const routes = ctx.get?.('subagentModelSelection')?.allowedRoutes?.({ provider: current.provider, model: current.model });
+              const selection = ctx.get?.('subagentModelSelection');
+              try {
+                if (typeof selection?.defaultRoute === 'function') {
+                  const route = selection.defaultRoute();
+                  if (route === undefined) result.text += `\n子代理默认模型：继承当前模型`;
+                  else if (typeof route?.provider === 'string' && route.provider.trim()
+                    && typeof route.model === 'string' && route.model.trim()) {
+                    const same = route.provider === current.provider && route.model === current.model;
+                    result.text += `\n子代理默认模型：固定${same ? '当前' : '其他'}模型`;
+                  }
+                }
+              } catch { /* Optional default route must not affect explicit selection status. */ }
+              const routes = selection?.allowedRoutes?.({ provider: current.provider, model: current.model });
               if (Array.isArray(routes)) {
                 const allowed = routes.some(route => route?.provider === current.provider && route?.model === current.model);
                 result.text += `\n子代理显式选模：当前模型${allowed ? '已授权' : '未授权'}`;

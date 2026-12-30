@@ -237,6 +237,44 @@ test('close(true): each mode routes new user input until this session emits step
   assert.equal(sends, 0, 'gap never calls steer'); assert.deepEqual(s.logs, []);
 });
 
+test('close(true) does not register on a dead fiber and releases an existing gap', async () => {
+  for (const fiber of [{ isLive: false }, { isDisposed: true }]) {
+    const h = host(), w = watchFollowUps(h.ctx, { agent: h.agent, mode: 'queue' });
+    h.ctx.fiber = fiber;
+    h.ctx.on = () => { throw new Error('NOT_LIVE'); };
+    await w.close(true);
+    assert.equal(h.listeners.get('agent/inbox/inserted').size, 0);
+    assert.equal(h.listeners.has('session/event'), false);
+    assert.deepEqual(h.logs, []);
+  }
+  const h = host(), w = watchFollowUps(h.ctx, { agent: h.agent, mode: 'queue' });
+  await w.close(true);
+  h.ctx.fiber = { isLive: false };
+  await w.close(true);
+  assert.equal(h.listeners.get('session/event').size, 0);
+  assert.equal(h.listeners.get('agent/inbox/inserted').size, 0);
+});
+
+test('non-live initialization leaves all input with the host', async () => {
+  for (const fiber of [{ isLive: false }, { isDisposed: true }]) {
+    for (const mode of ['queue', 'steer']) {
+      const step = rpcMsg('step'), turn = rpcMsg('turn');
+      const h = host({ nextStep: [step], nextTurn: [turn] });
+      h.ctx.fiber = fiber;
+      h.ctx.on = () => { throw new Error('non-live subscription'); };
+      const w = watchFollowUps(h.ctx, { agent: h.agent, mode });
+      let sends = 0;
+      w.bind(() => { sends++; return true; });
+      await flush();
+      await w.close(true); await w.close();
+      assert.equal(sends, 0);
+      assert.deepEqual(h.q['next-step'], [step]);
+      assert.deepEqual(h.q['next-turn'], [turn]);
+      assert.deepEqual(h.logs, []);
+    }
+  }
+});
+
 test('rpc user steers honor the host lane in both modes', { timeout: 1000 }, async () => {
   for (const mode of ['queue', 'steer']) {
     const pre = rpcMsg('pre');

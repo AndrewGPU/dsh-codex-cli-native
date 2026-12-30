@@ -2,6 +2,17 @@ import * as dshLlm from '@deepseek-ai/dsh-llm';
 
 const positiveSafeInteger = value => Number.isSafeInteger(value) && value > 0;
 
+// Older hosts do not return the original attachment reference.
+export function matchesImageReference(expectedId, request, attachment) {
+  try {
+    const original = request?.attachment;
+    if (original === undefined) return attachment?.attachmentId === expectedId;
+    if (typeof expectedId !== 'string' || !expectedId.trim()) return false;
+    return original !== null && typeof original === 'object'
+      && original.attachmentId === expectedId;
+  } catch { return false; }
+}
+
 // Reuse the host SDK's coordinate conversion, but keep only its trailing notice so the handle
 // prefix (names, ids, private paths) never enters the wire text.
 export function imageResizeNotice(ref, width, height) {

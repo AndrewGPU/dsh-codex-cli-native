@@ -6719,7 +6719,7 @@ test('canResume turn/steer resumes trailing user text and rejects a lost receipt
   }
 });
 
-test('tool registry tail markers do not steer or rebuild, but mixed tails remain conservative', async () => {
+test('registry markers and explicit text users steer narrowly; complex tails remain conservative', async () => {
   const marker = { role: 'developer', source: { kind: 'tool-registry' }, content: [
     { type: 'tool-addition', toolName: 'read_file' }, { type: 'tool-removal', toolName: 'old' },
   ] };
@@ -6727,8 +6727,15 @@ test('tool registry tail markers do not steer or rebuild, but mixed tails remain
     content: [{ type: 'text', text: 'subagent done' }] };
   const user = { role: 'user', content: [{ type: 'text', text: 'follow up' },
     { type: 'image', url: 'data:image/png;base64,AQID' }, { type: 'file', attachment: { name: 'notes.txt' } }] };
+  const plainUser = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'follow up' }] };
   const cases = [
     { tail: [marker], steer: false },
+    { tail: [marker, plainUser], steer: true, plain: true },
+    { tail: [plainUser, marker], steer: true, plain: true },
+    { tail: [marker, { ...plainUser, content: user.content }], rebuild: true },
+    { tail: [marker, { ...plainUser, source: { kind: 'other' } }], rebuild: true },
+    { tail: [{ ...marker, content: [{ type: 'tool-addition' }] }, plainUser], rebuild: true },
+    { tail: [marker, plainUser], rebuild: true, toolBlock: user.content[2] },
     { tail: [marker], reject: true, toolBlock: { type: 'unknown-block' } },
     { tail: [marker], rebuild: true, toolBlock: user.content[1] },
     { tail: [marker, notice, marker, user, marker], rebuild: true },
@@ -6737,7 +6744,7 @@ test('tool registry tail markers do not steer or rebuild, but mixed tails remain
     { tail: [{ ...marker, content: [...marker.content, { type: 'file', attachment: { name: 'extra' } }] }], reject: true },
     { tail: [{ ...marker, source: { kind: 'other' } }], rebuild: true },
   ];
-  for (const { tail, steer, rebuild, reject, toolBlock } of cases) {
+  for (const { tail, steer, rebuild, reject, toolBlock, plain } of cases) {
     const mocks = [];
     const finish = () => queueMicrotask(() => {
       mocks[0].emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'done', delta: 'ok' } });
@@ -6802,10 +6809,15 @@ test('tool registry tail markers do not steer or rebuild, but mixed tails remain
         assert.ok(input.includes('AQID') && input.includes('notes.txt'));
       }
       if (steer) {
+        assert.equal(steers[0].params.expectedTurnId, 'turn_1');
         const input = JSON.stringify(steers[0].params.input);
         const userIndex = input.indexOf('follow up');
         assert.ok(userIndex >= 0);
-        assert.ok(input.includes('AQID') && input.includes('notes.txt'));
+        if (plain) {
+          assert.deepEqual(steers[0].params.input, [{ type: 'text', text: 'follow up', text_elements: [] }]);
+          assert.equal(mocks[0].requests.some(r => r.method === 'thread/inject_items'), false);
+        }
+        else assert.ok(input.includes('AQID') && input.includes('notes.txt'));
         assert.ok(!input.includes('tool-addition'));
       }
       if (!rebuild) assert.equal(mocks[0].requests.filter(r => r.method === 'thread/start').length, 1);
@@ -7506,6 +7518,68 @@ test('sends baseInstructions, ephemeral:true, clears fast serviceTier in standar
   assert.equal('serviceTier' in mock.requests.find(r => r.method === 'turn/start').params, false, 'Standard turn/start must inherit the cleared thread tier, not re-request one');
   assert.deepEqual(openOpts[0].disableMcpServers, ['user_mcp']);
   await adapter.dispose();
+});
+
+test('tool continuation guards effort and fingerprints simple array item required only', async () => {
+  const schema = (required, extra = {}) => ({ type: 'object', properties: {
+    rows: { type: 'array', items: { type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' } }, required, ...extra } },
+  } });
+  const cases = [
+    ['same', 'high', 'high', schema(['a', 'b']), schema(['a', 'b']), true],
+    ['unset', undefined, undefined, schema(['a', 'b']), schema(['a', 'b']), true],
+    ['order', 'high', 'high', schema(['a', 'b']), schema(['b', 'a']), true],
+    ['effort', 'high', 'low', schema(['a', 'b']), schema(['a', 'b']), false],
+    ['explicit_after_unset', undefined, 'high', schema(['a', 'b']), schema(['a', 'b']), true],
+    ['unset_after_explicit', 'high', undefined, schema(['a', 'b']), schema(['a', 'b']), true],
+    ['default_changed', undefined, 'low', schema(['a', 'b']), schema(['a', 'b']), false],
+    ['required', 'high', 'high', schema(['a', 'b']), schema(['a']), false],
+    ['composition', 'high', 'high', schema(['a', 'b'], { anyOf: [{ type: 'object' }] }), schema(['b', 'a'], { anyOf: [{ type: 'object' }] }), false],
+    ...['$ref', '$dynamicRef', '$recursiveRef'].map(key => [key, 'high', 'high',
+      schema(['a', 'b'], { [key]: '#/x' }), schema(['b', 'a'], { [key]: '#/x' }), false]),
+    ...['$ref', '$dynamicRef', '$recursiveRef', 'anyOf', 'default', 'examples', 'enum', 'additionalProperties'].map(key => {
+      const value = key.includes('Ref') || key === '$ref' ? '#/x' : key === 'anyOf' ? [{ type: 'string' }] : key === 'additionalProperties' ? true : [{ required: ['a', 'b'] }];
+      const changed = key === 'additionalProperties' ? false : Array.isArray(value) ? [...value, 'changed'] : '#/changed';
+      return [key, 'high', 'high', schema(['a', 'b'], { [key]: value }), schema(['b', 'a'], { [key]: changed }), false];
+    }),
+  ];
+  for (const [label, firstEffort, nextEffort, first, second, reuse] of cases) {
+    const mocks = [];
+    let catalog = ['explicit_after_unset', 'unset_after_explicit', 'default_changed'].includes(label);
+    const adapter = createAdapter(FakeLlmAdapter, { toolBatchSettleMs: 0, toolBatchMaxMs: 0, async open() {
+      if (catalog) return mockClient().client;
+      const idx = mocks.length;
+      const m = mockClient({ onToolReply() {
+        queueMicrotask(() => {
+          m.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+          m.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+        });
+      }, async onRequest(method) {
+        if (method !== 'turn/start') return;
+        queueMicrotask(() => {
+          if (!idx) m.emitToolCall({ id: 'r1', params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'c1', tool: 't1', arguments: '{}' } });
+          else {
+            m.emit({ method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'ok' } });
+            m.emit({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed', items: [] } } });
+          }
+        });
+        return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+      } });
+      mocks.push(m);
+      return m.client;
+    } });
+    if (catalog) { await adapter.listModels(); catalog = false; }
+    const tool = parameters => ({ ...toolSchema('t1'), parameters });
+    const messages = [...baseOptions().messages,
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 't1', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'tool result' }] }];
+    await collect(adapter.stream(baseOptions({ sessionId: label, reasoningEffort: firstEffort, tools: [tool(first)] })));
+    await collect(adapter.stream(baseOptions({ sessionId: label, reasoningEffort: nextEffort, tools: [tool(second)], messages })));
+    assert.equal(mocks.length, reuse ? 1 : 2, label);
+    assert.equal(mocks[0].toolReplies.length, reuse ? 1 : 0, label);
+    if (!reuse) assert.match(JSON.stringify(mocks[1].requests.find(r => r.method === 'thread/inject_items')?.params.items), /tool result/, label);
+    assert.deepEqual(mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools[0].inputSchema, first);
+    await adapter.dispose();
+  }
 });
 
 test('changing reasoningEffort mid-session reuses parked thread without calling thread/start again', async () => {
@@ -10352,9 +10426,9 @@ test('split tool tail shares only equal frozen image conversions within one prep
   const adapter = createAdapter(FakeLlmAdapter, {
     open: async () => { const mock = answeringMockClient(); mocks.push(mock); return mock.client; },
     enterStep: () => ({ admittedUserIds: ['first', 'last'] }),
-    getAttachments: () => ({ async readImageRequest() {
+    getAttachments: () => ({ async readImageRequest(attachment) {
       reads++;
-      return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
+      return { attachment, mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
     } }),
   });
   const messages = last => [
@@ -10381,33 +10455,116 @@ test('split tool tail shares only equal frozen image conversions within one prep
   } finally { await adapter.dispose(); }
 });
 
+test('user image receipt is checked against the reference at read time', async () => {
+  for (const mode of ['original', 'replacement', 'mutated', 'legacy-mutated', 'mismatch']) {
+    const ref = imageRef({ attachmentId: 'A', name: 'a.png' });
+    const block = imageBlock(ref);
+    const mock = answeringMockClient();
+    const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client,
+      getAttachments: () => ({ async readImageRequest(attachment) {
+        assert.equal(attachment, ref);
+        if (mode === 'mutated' || mode === 'legacy-mutated') ref.attachmentId = 'B';
+        else if (mode !== 'mismatch') block.attachment = imageRef({ attachmentId: 'B', name: 'b.png' });
+        if (mode === 'legacy-mutated') return { mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
+        return { attachment: { attachmentId: mode === 'original' ? 'A' : 'B' },
+          mediaType: 'image/png', data: new Uint8Array([1, 2, 3]) };
+      } }),
+    });
+    try {
+      const run = collect(adapter.stream(baseOptions({ messages: [
+        { role: 'user', source: { kind: 'user' }, content: [block] },
+      ] })));
+      if (mode === 'original') await run;
+      else await assert.rejects(run, err => err.code === 'CODEX_REQUEST_REJECTED');
+      assert.equal(JSON.stringify(mock.requests).includes('AQID'), mode === 'original', mode);
+      if (mode === 'original') {
+        const sent = JSON.stringify(mock.requests);
+        assert.ok(sent.includes('a.png'));
+        assert.ok(!sent.includes('b.png'));
+      }
+    } finally { await adapter.dispose(); }
+  }
+});
+
+test('replaced image blocks cannot contaminate replay or a parked fingerprint', async () => {
+  for (const mode of ['session-block', 'session-slot', 'session-message', 'replay-block', 'replay-slot', 'replay-message', 'replay-failed', 'stable']) {
+    const replay = mode.startsWith('replay');
+    const A = { attachmentId: 'A', name: 'A.png' }, B = { attachmentId: 'B', name: 'B.png' };
+    const block = { type: 'image', attachment: A }, mocks = [];
+    if (mode.endsWith('slot')) Object.freeze(block);
+    const adapter = createAdapter(FakeLlmAdapter, { async open() {
+      const mock = answeringMockClient({ uniqueTurnIds: true }); mocks.push(mock); return mock.client;
+    }, mapHostPath: p => p, getAttachments: () => ({ imageHostPath: ref => `/host/${ref.attachmentId}.png`,
+      async readImageRequest(ref) {
+        if (ref === A && mode !== 'stable') {
+          if (mode.endsWith('message')) messages[messages.length - 1] = { ...messages.at(-1), content: [messages.at(-1).content[0], { type: 'image', attachment: B }] };
+          else if (mode.endsWith('slot')) messages.at(-1).content[1] = { type: 'image', attachment: B };
+          else block.attachment = B;
+        }
+        return { attachment: mode === 'replay-failed' ? B : ref, mediaType: 'image/png', data: Buffer.from(ref.attachmentId) };
+      },
+    }) });
+    const messages = replay ? [
+      { role: 'user', content: [{ type: 'text', text: 'go' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'screenshot', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'captured' }, block] },
+    ] : [{ role: 'user', content: [{ type: 'text', text: 'go' }, block] }];
+    try {
+      const run = collect(adapter.stream(baseOptions({ sessionId: 'image-replacement', messages })));
+      if (replay) {
+        await assert.rejects(run, { code: 'CODEX_REQUEST_REJECTED' });
+        assert.equal(mocks[0].requests.some(r => ['thread/start', 'thread/inject_items', 'turn/start'].includes(r.method)), false);
+      } else {
+        await run;
+        const input = JSON.stringify(mocks[0].requests.find(r => r.method === 'turn/start').params.input);
+        assert.match(input, /QQ==/); // A's bytes, not B's.
+        assert.doesNotMatch(input, /B\.png|Qg==/);
+        await collect(adapter.stream(baseOptions({ sessionId: 'image-replacement', messages: [...messages,
+          { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }, { role: 'user', content: [{ type: 'text', text: 'next' }] }] })));
+        assert.equal(mocks.length, mode === 'stable' ? 1 : 2, 'only stable image history may reuse A thread');
+        if (mode === 'stable') assert.equal(mocks[0].requests.some(r => r.method === 'thread/inject_items'), false);
+      }
+    } finally { await adapter.dispose(); }
+  }
+});
+
 test('pending user image read cancels promptly and consumes a late rejection', { timeout: 2000 }, async () => {
-  const ac = new AbortController(), read = Promise.withResolvers(), started = Promise.withResolvers();
-  const mock = answeringMockClient();
-  const adapter = createAdapter(FakeLlmAdapter, {
-    open: async () => mock.client,
-    getAttachments: () => ({
-      readImageRequest() { started.resolve(); return read.promise; },
-    }),
-  });
-  try {
-    const run = collect(adapter.stream(baseOptions({
-      signal: ac.signal,
-      messages: [{ role: 'user', content: [imageBlock(imageRef({ attachmentId: 'pending', name: 'pending.png' }))] }],
-    })));
-    await started.promise;
-    ac.abort();
-    await assert.rejects(run, { code: 'CODEX_TURN_INTERRUPTED' });
-    assert.equal(mock.requests.some(request => request.method === 'turn/start'), false);
-    read.reject(new Error('late read failure'));
-    await new Promise(resolve => setImmediate(resolve));
-  } finally { await adapter.dispose(); }
+  for (const mode of ['user', 'lifetime', 'both']) {
+    const ac = new AbortController(), life = new AbortController(), read = Promise.withResolvers(), started = Promise.withResolvers();
+    let opened = false;
+    const mock = answeringMockClient();
+    const adapter = createAdapter(FakeLlmAdapter, {
+      open: async () => { opened = true; return mock.client; },
+      lifetimeSignal: life.signal,
+      getAttachments: () => ({
+        readImageRequest() { started.resolve(); return read.promise; },
+      }),
+    });
+    try {
+      const run = collect(adapter.stream(baseOptions({
+        signal: ac.signal,
+        messages: [{ role: 'user', content: [imageBlock(imageRef({ attachmentId: 'pending', name: 'pending.png' }))] }],
+      })));
+      await started.promise;
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(opened, true);
+      if (mode !== 'user') life.abort();
+      if (mode !== 'lifetime') ac.abort();
+      await assert.rejects(run, { code: mode === 'lifetime' ? 'CODEX_PLUGIN_INTERRUPTED' : 'CODEX_TURN_INTERRUPTED' });
+      assert.equal(mock.requests.some(request => request.method === 'turn/start'), false);
+      read.reject(new Error('late read failure'));
+      await new Promise(resolve => setImmediate(resolve));
+    } finally { await adapter.dispose(); }
+  }
 });
 
 test('dynamic tool replies reuse only equal frozen image references in the batch', async () => {
-  for (const mode of ['equal', 'renamed', 'metadata', 'mutable-ref', 'mutable-block', 'mutable-nested', 'failed', 'budget']) {
-    const ref = Object.freeze(imageRef({ attachmentId: `sha256:${'f'.repeat(64)}`, name: 'dup.png',
-      coordinateSpace: Object.freeze({ width: 2048, height: 2048 }) }));
+  for (const mode of ['equal', 'renamed', 'metadata', 'mutable-ref', 'mutable-block', 'mutable-nested', 'failed', 'mismatch', 'replacement', 'mutated', 'budget']) {
+    const ref = imageRef({ attachmentId: `sha256:${'f'.repeat(64)}`, name: 'dup.png',
+      coordinateSpace: Object.freeze({ width: 2048, height: 2048 }) });
+    if (mode !== 'mutated') Object.freeze(ref);
+    const firstBlock = imageBlock(ref);
+    if (mode !== 'replacement') Object.freeze(firstBlock);
     const copy = { ...ref, coordinateSpace: Object.freeze({ ...ref.coordinateSpace }) };
     if (mode === 'renamed') copy.name = 'other.png';
     if (mode === 'metadata') copy.bytes++;
@@ -10430,10 +10587,16 @@ test('dynamic tool replies reuse only equal frozen image references in the batch
     });
     const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client,
       toolBatchSettleMs: 10, toolBatchMaxMs: 30,
-      getAttachments: () => ({ async readImageRequest() {
+      getAttachments: () => ({ async readImageRequest(attachment) {
         reads++;
         if (mode === 'failed' && reads === 1) throw new Error('read failed');
-        return { mediaType: 'image/png', data, width: 512, height: 512 };
+        if (mode === 'mismatch' && reads === 1) return { attachment: { attachmentId: 'wrong' }, mediaType: 'image/png', data };
+        if (['replacement', 'mutated'].includes(mode) && reads === 1) {
+          if (mode === 'replacement') firstBlock.attachment = imageRef({ attachmentId: 'B' });
+          else attachment.attachmentId = 'B';
+          return { attachment: { attachmentId: 'B' }, mediaType: 'image/png', data };
+        }
+        return { attachment, mediaType: 'image/png', data, width: 512, height: 512 };
       } }),
     });
     const initial = baseOptions({ sessionId: 'dynamic-image-dedup', tools: [toolSchema('read_file')] });
@@ -10443,12 +10606,12 @@ test('dynamic tool replies reuse only equal frozen image references in the batch
         { role: 'assistant', content: [1, 2].map(n => ({ type: 'tool-call', id: `c${n}`, name: 'read_file', arguments: '{}' })) },
         ...[ref, copy].map((attachment, i) => ({ role: 'tool', toolCallId: `c${i + 1}`,
           content: [{ type: 'text', text: `result ${i + 1}` },
-            i === 1 && mode === 'mutable-block' ? imageBlock(attachment) : Object.freeze(imageBlock(attachment))] })),
+            i === 0 ? firstBlock : mode === 'mutable-block' ? imageBlock(attachment) : Object.freeze(imageBlock(attachment))] })),
       ] }));
       assert.equal(reads, mode === 'equal' ? 1 : 2, mode);
       const imageUrl = `data:image/png;base64,${Buffer.from(data).toString('base64')}`;
       assert.deepEqual(mock.toolReplies, [1, 2].map(n => {
-        const unavailable = (mode === 'failed' && n === 1) || (mode === 'budget' && n === 2);
+        const unavailable = (['failed', 'mismatch', 'replacement', 'mutated'].includes(mode) && n === 1) || (mode === 'budget' && n === 2);
         const notice = imageResizeNotice(n === 1 ? ref : copy, 512, 512);
         return { id: `req_${n}`, result: { success: true, contentItems: [
           { type: 'inputText', text: `result ${n}` },
