@@ -770,6 +770,32 @@ test('queued adjacent deltas coalesce in bounded batches only when a backpressur
   assert.equal(chunks.find(c => c.type === 'block-end')?.block.text, deltas.join(''));
 });
 
+test('duplicate dynamic call IDs with distinct RPC IDs fail before dispatch', async () => {
+  let mock;
+  mock = mockClient({
+    onRequest(method) {
+      if (method !== 'turn/start') return;
+      queueMicrotask(() => {
+        for (const id of ['rpc_1', 'rpc_2']) mock.emitToolCall({
+          id, params: { threadId: 'thr_1', turnId: 'turn_1', callId: 'same', tool: 'read_file', arguments: '{"secret":"private"}' },
+        });
+      });
+      return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const adapter = createAdapter(FakeLlmAdapter, { async open() { return mock.client; } });
+  const chunks = [];
+  await assert.rejects(async () => {
+    for await (const chunk of adapter.stream(baseOptions({ tools: [toolSchema('read_file')] }))) chunks.push(chunk);
+  }, error => {
+    assert.equal(error.code, 'CODEX_PROTOCOL_MISMATCH');
+    assert.doesNotMatch(error.message, /private/);
+    return true;
+  });
+  assert.equal(chunks.some(chunk => chunk.type === 'tool-call-delta'), false);
+  assert.equal(mock.toolDenials.length, 1);
+});
+
 test('stream handles dynamicTools, parallel item/tool/call batching, multi-step live resume, and usage.last', async () => {
   const { offloadedImageText } = await import('@deepseek-ai/dsh-llm');
   const openCalls = [];
@@ -6455,6 +6481,42 @@ test('catalogFallbackForProvider strips a prior provider Fast tier so Fast falls
   await adapter.dispose();
 });
 
+test('parked duplicate dynamic calls cannot replay after disconnect', async () => {
+  const tools = [{ name: 'read_file', description: 'Read', parameters: { type: 'object', properties: {} } }];
+  for (const waitForClose of [false, true]) {
+    const mocks = [];
+    const params = { threadId: 'thr_1', turnId: 'turn_1', callId: 'call_1', tool: 'read_file', arguments: {} };
+    const open = async () => {
+      const mock = mockClient({ async onRequest(method) {
+        if (method === 'turn/start') {
+          queueMicrotask(() => mock.emitToolCall({ id: 'original', params }));
+          return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+        }
+      } });
+      mocks.push(mock);
+      return mock.client;
+    };
+    const adapter = createAdapter(FakeLlmAdapter, { open, toolBatchSettleMs: 10, toolBatchMaxMs: 30 });
+    try {
+      const initial = baseOptions({ sessionId: `duplicate_parked_${waitForClose}`, tools });
+      assert.equal((await collect(adapter.stream(initial))).at(-1).reason.kind, 'tool-calls');
+      mocks[0].emitToolCall({ id: 'duplicate', params });
+      if (waitForClose) await new Promise(resolve => setImmediate(resolve));
+      const messages = [...initial.messages,
+        { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'read_file', arguments: '{}' }] },
+        { role: 'tool', toolCallId: 'call_1', content: [{ type: 'text', text: 'ok' }] },
+      ];
+      for (let i = 0; i < 2; i++) {
+        await assert.rejects(collect(adapter.stream({ ...initial, messages })), { code: 'CODEX_TOOL_REPLY_UNCONFIRMED' });
+      }
+      assert.equal(mocks.length, 1);
+      assert.equal(mocks[0].toolReplies.length, 0);
+      assert.equal(mocks[0].requests.filter(r => r.method === 'turn/start').length, 1);
+      assert.equal(mocks[0].toolDenials[0].error.code, 'CODEX_PROTOCOL_MISMATCH');
+    } finally { await adapter.dispose(); }
+  }
+});
+
 test('resolved dynamic calls reject the whole batch without replay or steering', async () => {
   const tools = [{ name: 'read_file', description: 'Read', parameters: { type: 'object', properties: {} } }];
   for (const mode of ['before-output', 'during-output', 'last-block', 'parked', 'changed-prefix', 'during-responses', 'active', 'resolved-disconnect', 'ordinary-disconnect']) {
@@ -6526,6 +6588,8 @@ test('resolved dynamic calls reject the whole batch without replay or steering',
         else if (next) await assert.rejects(next, { code: 'CODEX_TOOL_REPLY_UNCONFIRMED' });
         if (mode === 'parked' || mode === 'during-responses') {
           await assert.rejects(collect(adapter.stream({ ...initial, messages: structuredClone(messages) })), { code: 'CODEX_TOOL_REPLY_UNCONFIRMED' });
+          const marker = { role: 'developer', source: { kind: 'tool-registry' }, content: [{ type: 'tool-addition', toolName: 'other' }] };
+          await assert.rejects(collect(adapter.stream({ ...initial, messages: [...messages, marker] })), { code: 'CODEX_TOOL_REPLY_UNCONFIRMED' });
           assert.equal(mocks.length, 1);
           resolved = false;
           armed = false;
@@ -7713,11 +7777,11 @@ test('dynamicTools dedupe and sort by name regardless of input order', async () 
   const adapter = createAdapter(FakeLlmAdapter, { open });
   const assistantOk = { role: 'assistant', content: [{ type: 'text', text: 'ok' }] };
   const next = text => ({ role: 'user', content: [{ type: 'text', text }] });
-  const readFile = (required, additionalProperties, nestedAdditionalProperties = additionalProperties) => ({ ...toolSchema('read_file'), parameters: {
+  const readFile = (required, additionalProperties, nestedAdditionalProperties = additionalProperties, nestedRequired = ['b', 'a']) => ({ ...toolSchema('read_file'), parameters: {
     type: 'object', properties: {
       path: { type: 'string' }, mode: { type: 'string' },
       nested: {
-        type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' } }, required: ['a', 'b'],
+        type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' } }, required: nestedRequired,
         ...(nestedAdditionalProperties === undefined ? {} : { additionalProperties: nestedAdditionalProperties }),
       },
     }, required,
@@ -7735,11 +7799,12 @@ test('dynamicTools dedupe and sort by name regardless of input order', async () 
   assert.deepEqual(mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools[0].inputSchema.required, ['path', 'mode']);
   assert.equal(mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools[0].inputSchema.additionalProperties, true);
   assert.equal(mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools[0].inputSchema.properties.nested.additionalProperties, true);
+  assert.deepEqual(mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools[0].inputSchema.properties.nested.required, ['b', 'a']);
 
   // Reordered tools/required entries and the omitted open default keep the same toolsDigest.
   const step2 = await collect(adapter.stream(baseOptions({
     sessionId: 'sess_sort',
-    tools: [readFile(['mode', 'path']), toolSchema('run_cmd', { deferLoading: true })],
+    tools: [readFile(['mode', 'path'], undefined, undefined, ['a', 'b']), toolSchema('run_cmd', { deferLoading: true })],
     messages: [...baseOptions().messages, assistantOk, next('next')],
   })));
   assert.equal(step2.at(-1).reason.kind, 'stop');
@@ -7766,6 +7831,10 @@ test('dynamicTools dedupe and sort by name regardless of input order', async () 
   await collect(adapter.stream(baseOptions({ sessionId: 'sess_nested_class', tools: [readFile(['path', 'mode'])],
     messages: [...baseOptions().messages, assistantOk, next('next')] })));
   assert.equal(mocks.length, 5, 'nested:false versus omitted must rebuild the parked thread');
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_nested_required', tools: [readFile(['path', 'mode'])] })));
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_nested_required', tools: [readFile(['path', 'mode'], undefined, undefined, ['a'])],
+    messages: [...baseOptions().messages, assistantOk, next('next')] })));
+  assert.equal(mocks.length, 7, 'changed nested required set must rebuild the parked thread');
   // Any reference keyword anywhere in the wire schema keeps the original fingerprint.
   for (const ref of ['$ref', '$dynamicRef', '$recursiveRef']) {
     const refTool = additional => ({ ...toolSchema('read_file'), parameters: {

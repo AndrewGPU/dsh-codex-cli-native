@@ -593,7 +593,7 @@ test('apply reports the current agent accumulated native usage and speed without
     assert.equal(otherRes.kind, 'success');
     assert.doesNotMatch(otherRes.text, /最近原生轮次实测|最近记账步骤/);
     let projectionSnapshot;
-    const projectionValues = { tokenUsage: { uncachedInputTokens: 30, cacheReadTokens: 5, cacheWriteTokens: 7, outputTokens: 11, reasoningTokens: 99 }, sessionStats: { decodeTokens: 10, decodeMs: 250 }, contextPressure: { contextWindow: 128000 } };
+    const projectionValues = { tokenUsage: { uncachedInputTokens: 30, cacheReadTokens: 5, cacheWriteTokens: 7, outputTokens: 11, reasoningTokens: 99 }, sessionStats: { decodeTokens: 10, decodeMs: 250 }, contextPressure: { contextWindow: 128000, pressureTokens: 42, projectedTokens: 48 } };
     const projectionMeta = { tokenUsage: { error: false }, sessionStats: { error: false }, contextPressure: { error: false } };
     projectionSnapshot = { values: projectionValues, meta: projectionMeta };
     const getService = env.ctx.get;
@@ -610,9 +610,29 @@ test('apply reports the current agent accumulated native usage and speed without
     assert.ok(projected.includes('本会话全部模型（已结算）用量：合计 53 token · 未缓存输入 30 · 缓存读取 5 · 缓存写入 7 · 输出 11'), projected);
     assert.match(projected, /本会话全部模型（已结算）解码均速：40\.0 tok\/s（首个增量至消息提交，可能含工具等待）/);
     assert.match(projected, /最近请求窗口：128000 token/);
+    assert.match(projected, /宿主最近上报输入（含缓存）：42 token/);
+    assert.match(projected, /宿主下次输入估算：48 token/);
     assert.deepEqual(projectionKeys, ['tokenUsage', 'sessionStats', 'contextPressure', 'inbox', 'admitting']);
     assert.equal(projectionReads, 1);
     assert.doesNotMatch(projected, /下一步待处理|下一轮待处理|已接收待写入/);
+    agent.ctx = {};
+    let preset = 'preset-live';
+    const getProjectionsService = env.ctx.get;
+    env.ctx.get = service => service === 'agentPresets' ? { composedPreset(ctx) {
+      assert.equal(ctx, agent.ctx);
+      if (preset instanceof Error) throw preset;
+      return preset;
+    } } : getProjectionsService(service);
+    assert.match(await projectStatus(), /当前代理预设：preset-live/);
+    for (preset of ['', 'bad\nline', 123, new Error('unavailable')]) {
+      assert.doesNotMatch(await projectStatus(), /当前代理预设：/);
+    }
+    delete agent.ctx;
+    env.ctx.get = getProjectionsService;
+    projectionSnapshot = { values: { contextPressure: { contextWindow: 128000, pressureTokens: -1, projectedTokens: 1.5 } }, meta: projectionMeta };
+    const invalidPressure = await projectStatus();
+    assert.match(invalidPressure, /最近请求窗口：128000 token/);
+    assert.doesNotMatch(invalidPressure, /宿主最近上报输入|宿主下次输入估算/);
     projectionSnapshot = {
       values: { ...projectionValues, inbox: { 'next-step': ['private-step'], 'next-turn': ['private-turn', 'private-turn2'] }, admitting: { admitting: ['private-admit'], settled: ['private-settled'] } },
       meta: { ...projectionMeta, inbox: { error: false }, admitting: { error: false } },
@@ -1053,6 +1073,7 @@ test('/codex-cli-status reuses one client: open once, refresh before close, refr
       if (msg.method === 'account/read') stdout.write(JSON.stringify({ id: msg.id, result: { account: { type: 'apiKey' } } }) + '\n');
     });
     const env2 = mockCtx(sub2);
+    env2.ctx.fiber = { isDisposed: false };
     apply(env2.ctx, { executable: '/bin/codex', codexHome: home });
     env2.adapters[0].adapter.refreshCatalog = async () => { throw new Error('refresh boom'); };
     const res2 = await env2.commands[0].handler({ signal: new AbortController().signal });
@@ -1060,6 +1081,9 @@ test('/codex-cli-status reuses one client: open once, refresh before close, refr
     assert.match(res2.text, /已使用 Codex API Key 配置/);
     assert.equal(sub2.spawns, 1);
     assert.equal(sub2.terminates, 1);
+    assert.deepEqual(env2.emitted, [['llm/models-updated', 'codex-cli-native']]);
+    env2.adapters[0].adapter.refreshCatalog = async () => { env2.ctx.fiber.isDisposed = true; };
+    assert.equal((await env2.commands[0].handler({ signal: new AbortController().signal })).kind, 'success');
     assert.deepEqual(env2.emitted, [['llm/models-updated', 'codex-cli-native']]);
     env2.dispose();
 

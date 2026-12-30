@@ -631,8 +631,11 @@ function sessionProjectionText(agent, ctx) {
       const speed = stats.decodeTokens / (stats.decodeMs / 1000);
       if (Number.isFinite(speed)) lines.push(`本会话全部模型（已结算）解码均速：${speed.toFixed(1)} tok/s（首个增量至消息提交，可能含工具等待）`);
     }
-    const window = read('contextPressure')?.contextWindow;
+    const pressure = read('contextPressure');
+    const window = pressure?.contextWindow;
     if (Number.isSafeInteger(window) && window > 0) lines.push(`最近请求窗口：${window} token`);
+    if (count(pressure?.pressureTokens)) lines.push(`宿主最近上报输入（含缓存）：${pressure.pressureTokens} token`);
+    if (count(pressure?.projectedTokens)) lines.push(`宿主下次输入估算：${pressure.projectedTokens} token`);
     const inbox = read('inbox');
     const admitting = read('admitting');
     for (const [label, entries] of [
@@ -648,6 +651,17 @@ function sessionProjectionText(agent, ctx) {
   }
 }
 
+function activePresetText(agent, ctx) {
+  try {
+    if (!agent?.ctx) return '';
+    const id = ctx.get?.('agentPresets')?.composedPreset?.(agent.ctx);
+    return typeof id === 'string' && id.trim() && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/u.test(id)
+      ? `当前代理预设：${id.trim()}` : '';
+  } catch {
+    return '';
+  }
+}
+
 export function apply(ctx, config = {}) {
   ctx.effect(() => {
     const lifetime = new AbortController();
@@ -657,6 +671,9 @@ export function apply(ctx, config = {}) {
     const signal = fiberSignal && typeof AbortSignal.any === 'function'
       ? AbortSignal.any([lifetime.signal, fiberSignal])
       : lifetime.signal;
+    const notifyModelsUpdated = () => {
+      if (!signal.aborted && fiber?.isDisposed !== true) ctx.emit?.('llm/models-updated', PROVIDER);
+    };
     const open = createOpen(ctx.subprocess, config, signal);
     const stepTracker = createStepTracker(ctx);
     const mapHostPath = path => ctx.get?.('fs')?.processPathFromHostPath?.(path);
@@ -674,7 +691,7 @@ export function apply(ctx, config = {}) {
       bridge,
       enterStep: stepTracker.enterStep,
       mapHostPath,
-      onModelsUpdated: () => ctx.emit?.('llm/models-updated', PROVIDER),
+      onModelsUpdated: notifyModelsUpdated,
     });
     const disposeAdapter = ctx.llm.registerAdapter([PROVIDER], adapter);
     const disposeToolsChange = typeof ctx.on === 'function'
@@ -714,7 +731,7 @@ export function apply(ctx, config = {}) {
       : null;
     const refreshModels = async (client, account) => {
       try { await adapter.refreshCatalog?.(client, account); } catch { /* 刷新失败不影响状态命令 */ }
-      ctx.emit?.('llm/models-updated', PROVIDER);
+      notifyModelsUpdated();
     };
     const commandSpec = {
       name: 'codex-cli-status',
@@ -729,6 +746,8 @@ export function apply(ctx, config = {}) {
           if (mcp) result.text += `\n${mcp}`;
           const projection = sessionProjectionText(agent, ctx);
           if (projection) result.text += `\n${projection}`;
+          const preset = activePresetText(agent, ctx);
+          if (preset) result.text += `\n${preset}`;
           try {
             const current = agent?.model?.current?.();
             if (current?.provider === PROVIDER && typeof current.model === 'string' && current.model) {

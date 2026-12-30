@@ -1686,9 +1686,21 @@ function hasSchemaReference(value, seen = new Set(), depth = 0) {
   if (Array.isArray(value)) return value.some(item => hasSchemaReference(item, seen, depth + 1));
   return Object.keys(value).some(key => SCHEMA_REFERENCE_KEYS.has(key) || hasSchemaReference(value[key], seen, depth + 1));
 }
-function openDefaultSimpleFingerprintSchema(schema) {
+function sortFingerprintRequired(schema) {
+  const required = schema?.required;
+  const sorted = Array.isArray(required) && required.length > 1 && required.every(name => typeof name === 'string')
+    ? [...required].sort()
+    : null;
+  return sorted && sorted.some((name, index) => name !== required[index])
+    ? { ...schema, required: sorted }
+    : schema;
+}
+function openDefaultSimpleFingerprintSchema(schema, root = false) {
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)
-    || schema.type !== 'object' || !Object.keys(schema).every(key => DSH_SIMPLE_OBJECT_KEYS.has(key))) return schema;
+    || schema.type !== 'object' || !Object.keys(schema).every(key => DSH_SIMPLE_OBJECT_KEYS.has(key))) {
+    return root ? sortFingerprintRequired(schema) : schema;
+  }
+  const normalized = sortFingerprintRequired(schema);
   let mapped;
   const properties = schema.properties;
   if (properties && typeof properties === 'object' && !Array.isArray(properties)) {
@@ -1700,26 +1712,19 @@ function openDefaultSimpleFingerprintSchema(schema) {
       }
     }
   }
-  if (!mapped && schema.additionalProperties !== true) return schema;
-  const out = { ...schema };
+  if (!mapped && schema.additionalProperties !== true) return normalized;
+  const out = { ...normalized };
   if (mapped) out.properties = mapped;
   if (out.additionalProperties === true) delete out.additionalProperties;
   return out;
 }
-// JSON Schema `required` is an unordered string set at the top level, so hash a sorted copy and
+// JSON Schema `required` is an unordered string set, so hash a sorted copy and
 // include the original DSH name. The wire tools (names, schemas, property/enum/example/default
 // orders) stay untouched.
 function dynamicToolsFingerprint(tools, wireToDsh) {
   return digestJson(tools.map(tool => {
     const original = tool.inputSchema;
-    const required = original?.required;
-    const sortedRequired = Array.isArray(required) && required.length > 1 && required.every(name => typeof name === 'string')
-      ? [...required].sort()
-      : null;
-    const sortedSchema = sortedRequired && sortedRequired.some((name, index) => name !== required[index])
-      ? { ...original, required: sortedRequired }
-      : original;
-    const projected = openDefaultSimpleFingerprintSchema(sortedSchema);
+    const projected = openDefaultSimpleFingerprintSchema(original, true);
     const schema = projected !== original && hasSchemaReference(original) ? original : projected;
     // Normalize only the projected root for fingerprinting.
     const inputSchema = isDeepStrictEqual(schema, { type: 'object', properties: {} }) ? { type: 'object' } : schema;
@@ -1839,6 +1844,9 @@ function onClientClosed(closed, listener) {
 // pre-ack frames until we can match the *server-returned* turn id. No second send.
 function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, allowMcpTools = false, allowedToolNames = new Set(), wireToDsh = null } = {}) {
   const pending = [];
+  // Calls can be parked and resumed several times within the same native turn.
+  // Track IDs through those steps, including requests received before bind().
+  const dynamicCallIds = allowDynamicTools ? new Set() : null;
   let turnId, bytes = 0, wake, failure, closed = false, closedError, disposed = false;
   // Cumulative codex usage already accounted for on this thread, carried across steps
   // so a step missing its per-step breakdown can be recovered from the total's move.
@@ -1954,6 +1962,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     enqueue(event);
   });
   if (allowDynamicTools) {
+    let duplicateCall = false;
     client.setToolCallHandler?.(({ params, reply, isResolved }) => {
       if (
         disposed || failure || stepSignal?.aborted
@@ -1965,6 +1974,13 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
         fail(err);
         throw err;
       }
+      if (dynamicCallIds.has(params.callId)) {
+        duplicateCall = true;
+        const err = badProtocol('duplicate dynamic tool call');
+        fail(err);
+        throw err;
+      }
+      dynamicCallIds.add(params.callId);
       let argumentsJson;
       try {
         argumentsJson = typeof params.arguments === 'string'
@@ -1984,7 +2000,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
           tool: wireToDsh?.get(params.tool) ?? params.tool,
           argumentsJson,
           reply,
-          isResolved,
+          isResolved: () => duplicateCall || isResolved?.() === true,
         },
       });
     });
@@ -2022,7 +2038,7 @@ function inbox(client, threadId, expectedProvider, { allowDynamicTools = false, 
     },
     // A parked idle thread gets a new turn id next round; dropping the completed one lets early
     // events for that turn buffer instead of being discarded as belonging to an unrelated turn.
-    resetTurn() { turnId = undefined; lastPublished = undefined; },
+    resetTurn() { turnId = undefined; lastPublished = undefined; dynamicCallIds?.clear(); },
     currentTurnId() { return turnId; },
     setClosedCallback(cb) { onCloseCallback = cb; },
     isClosed() { return closed; },
@@ -2729,7 +2745,7 @@ function digestMessage(message, previous, remember, index) {
 
 function rejectedToolDigest(messages) {
   return Array.isArray(messages)
-    ? digestMessages(messages.filter(message => !isStandaloneSystemReminder(message)))
+    ? digestMessages(messages.filter(message => !isStandaloneSystemReminder(message) && !isToolRegistryMarker(message)))
     : null;
 }
 
