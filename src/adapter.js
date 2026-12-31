@@ -3536,18 +3536,8 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
       let fingerprint = null;
       const snapshots = snapshotSlots();
       if (sessionId && !auxiliaryPurpose) {
-        let configSignature = '';
-        if (typeof open.inspectCodexHome === 'function') {
-          try {
-            const codexInfo = await raceAbort(Promise.resolve().then(() => open.inspectCodexHome()), options.signal);
-            configSignature = buildConfigSignature(codexInfo, toolMode, prefs.idleTimeoutMs);
-          } catch {
-            options.signal?.throwIfAborted?.();
-            configSignature = CONFIG_SIGNATURE_UNKNOWN;
-          }
-        }
         fingerprint = {
-          cacheKey: currentKey(),
+          cacheKey: streamCatalogKey,
           model,
           speedMode: prefs.speedMode,
           outputVerbosity: prefs.outputVerbosity,
@@ -3557,7 +3547,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
           transport: prefs.transport,
           useBiliRelay,
           biliOrigin,
-          configSignature,
+          configSignature: '',
           toolsDigest: useMcpBridge ? null : dynamicToolsFingerprint(dynamicTools, wireToDsh),
           baseMessageCount: options.messages.length,
         };
@@ -3597,9 +3587,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
       };
 
       // Every ordinary generation step (tools or not) gets a lease; auxiliary purposes do not.
-      const stepLease = sessionId && !auxiliaryPurpose && typeof enterStep === 'function'
-        ? enterStep({ sessionId, signal, options, followUpMode: prefs.followUpMode })
-        : null;
+      let stepLease = null;
       let leaseReleased = false;
       // Seal only this DSH step's live steer entry; canResume's internal turn/steer stays available.
       let steerSealed = false;
@@ -3778,10 +3766,11 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
           const info = prefetchedCodexInfo !== undefined
             ? prefetchedCodexInfo
             : hasInspect
-              ? await raceAbort(Promise.resolve(open.inspectCodexHome()), openSignal)
+              ? await raceAbort(Promise.resolve(open.inspectCodexHome()), AbortSignal.any([openSignal, inputSignal]))
               : null;
           // The inspection can settle just as the turn is cancelled; never proceed to spawn.
           openSignal?.throwIfAborted?.();
+          inputSignal.throwIfAborted();
           return info;
         };
         // Without a bridge nothing can be relayed: inspect only when `disableMcpServers` needs
@@ -3815,6 +3804,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
         let opened;
         try {
           openSignal?.throwIfAborted?.();
+          inputSignal.throwIfAborted();
           const cachedInfo = cachedModelInfo();
           bridge.bindRoute(routeInfo.token, {
             sessionId: auxiliaryPurpose ? null : sessionId,
@@ -3866,9 +3856,34 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
       let terminalFailure;
       let freshPreDispatch = false;
       try {
-        resetIdle();
         signal.throwIfAborted();
-
+        const hasParked = Boolean(sessionId && !auxiliaryPurpose && parked.has(sessionId));
+        freshPreDispatch = !auxiliaryPurpose && !hasParked;
+        // A fresh warm acquisition supplies its own signature below. Only inspect here
+        // when comparing an existing parked thread (or for a non-warm adapter).
+        if (fingerprint && (hasParked || !warmPath) && typeof open.inspectCodexHome === 'function') {
+          try {
+            const codexInfo = await raceAbort(Promise.resolve().then(() => {
+              inputSignal.throwIfAborted();
+              return open.inspectCodexHome();
+            }), inputSignal);
+            inputSignal.throwIfAborted();
+            fingerprint.configSignature = buildConfigSignature(codexInfo, toolMode, prefs.idleTimeoutMs);
+          } catch {
+            inputSignal.throwIfAborted();
+            // Failed inspections cannot establish equality, even with another failure.
+            fingerprint.configSignature = Symbol(CONFIG_SIGNATURE_UNKNOWN);
+          }
+        }
+        resetIdle();
+        // Inspection precedes host step admission; ordinary steps still own a lease
+        // before any client or RPC work begins.
+        if (sessionId && !auxiliaryPurpose && typeof enterStep === 'function') {
+          stepLease = enterStep({ sessionId, signal, options, followUpMode: prefs.followUpMode });
+        }
+        if (fingerprint) fingerprint.cacheKey = currentKey();
+        inputSignal.throwIfAborted();
+        // Inspection or synchronous step admission may have disposed the parked entry.
         if (sessionId && !auxiliaryPurpose && endedParked.has(sessionId)) {
           const previous = endedParked.get(sessionId);
           const messages = options.messages;
@@ -4148,19 +4163,26 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
               let acquiredClient;
               let warmKey;
               let warmHit = false;
+              inputSignal.throwIfAborted();
               if (warmPath) {
                 // outputVerbosity, bridge flags, and Codex's config.toml (upstream + MCP servers)
                 // are baked into the CLI argv at spawn, so they belong in the pool key; otherwise
                 // editing config.toml could keep hitting a warm CLI with stale argv for 90 s.
                 const warmCodexInfo = typeof open.inspectCodexHome === 'function'
-                  ? await raceAbort(Promise.resolve(open.inspectCodexHome()), acquireSignal)
+                  ? await raceAbort(Promise.resolve(open.inspectCodexHome()), AbortSignal.any([acquireSignal, inputSignal]))
                   : undefined;
                 acquireSignal.throwIfAborted();
+                inputSignal.throwIfAborted();
                 const configSignature = buildConfigSignature(warmCodexInfo, toolMode, prefs.idleTimeoutMs);
                 // A relay route changes the spawned CLI argv, so warm clients with and without a
                 // relay must never be pooled under the same key.
                 const useWarmRelay = Boolean(bridge) && shouldRelayUpstream(warmCodexInfo, useBiliRelay, prefs.speedMode, prefs.transport);
-                warmKey = buildWarmKey(currentKey(), prefs.outputVerbosity, needExperimentalApi, toolMode, useWarmRelay, biliOrigin, configSignature, prefs.transport);
+                const acquisitionKey = currentKey();
+                if (fingerprint) {
+                  fingerprint.cacheKey = acquisitionKey;
+                  fingerprint.configSignature = configSignature;
+                }
+                warmKey = buildWarmKey(acquisitionKey, prefs.outputVerbosity, needExperimentalApi, toolMode, useWarmRelay, biliOrigin, configSignature, prefs.transport);
                 acquiredClient = takeWarm(warmKey);
                 if (acquiredClient) {
                   warmHit = true;
@@ -4727,6 +4749,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
             && !auxiliaryPurpose
             && !hasTools
             && steered.length === 0
+            && (!sessionId || typeof enterStep !== 'function' || Boolean(stepLease))
             && retrySafeInput(options.messages, stepLease);
           if (retryGate) throw pluginInterruptedUnsent();
           if (lifetimeInterrupted) {

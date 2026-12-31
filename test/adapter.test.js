@@ -4662,6 +4662,67 @@ test('aborting during warm client startup rejects at once, passes the turn signa
   assert.equal(mock.closeCalls, 1); // the client that arrived after the abort is closed, not leaked
 });
 
+test('warm session fingerprints follow the configuration actually acquired', async () => {
+  let inspections = 0, key = 'k1';
+  const mocks = [];
+  let acquiredInfo;
+  const open = async (_signal, opts) => {
+    acquiredInfo = { mcpServers: opts.disableMcpServers };
+    const mock = answeringMockClient({ uniqueTurnIds: true });
+    mocks.push(mock);
+    return mock.client;
+  };
+  open.cacheKey = () => key;
+  open.inspectCodexHome = async () => {
+    key = 'k2';
+    return { mcpServers: [++inspections === 1 ? 'A' : 'B'] };
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_cfg_race' })));
+  assert.equal(inspections, 1);
+  const follow = (messages, text) => [...messages, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+    { role: 'user', content: [{ type: 'text', text }] }];
+  const messages = follow(baseOptions().messages, 'second');
+  open.inspectCodexHome = async () => acquiredInfo;
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_cfg_race', messages })));
+  assert.equal(mocks.length, 1, 'the acquired configuration must be the parked fingerprint');
+  let checks = 0;
+  open.inspectCodexHome = async () => ({ mcpServers: [++checks === 1 ? 'B' : 'C'] });
+  const third = follow(messages, 'third');
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_cfg_race', messages: third })));
+  assert.deepEqual(acquiredInfo.mcpServers, ['C'], 'rebuild acquires the second inspection');
+  open.inspectCodexHome = async () => acquiredInfo;
+  const fourth = follow(third, 'fourth');
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_cfg_race', messages: fourth })));
+  assert.equal(mocks.length, 2, 'a rebuilt thread must use the acquisition signature too');
+  open.inspectCodexHome = async () => { key = 'k3'; return acquiredInfo; };
+  await collect(adapter.stream(baseOptions({ sessionId: 'sess_cfg_race', messages: follow(fourth, 'fifth') })));
+  assert.equal(mocks.length, 3, 'a key change during inspection must invalidate the old thread');
+  await adapter.dispose();
+});
+
+test('lifetime stop interrupts inspection without a late launch', { timeout: 1000 }, async () => {
+  for (const [warm, sessionId] of [[false, 'sess_life_inspect'], [true, 'sess_life_inspect'], [false, null], [true, null]]) {
+    const life = new AbortController(), gate = Promise.withResolvers(), started = Promise.withResolvers();
+    let opens = 0;
+    const open = async () => { opens++; };
+    if (warm) open.cacheKey = () => 'k1';
+    open.inspectCodexHome = () => { started.resolve(); return gate.promise; };
+    const adapter = createAdapter(FakeLlmAdapter, { open, lifetimeSignal: life.signal });
+    const pending = collect(adapter.stream(baseOptions({ sessionId })));
+    await started.promise;
+    life.abort(new Error('stopped'));
+    await assert.rejects(pending, { code: 'CODEX_PLUGIN_INTERRUPTED_UNSENT' });
+    gate.reject(new Error('late inspection failure'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(opens, 0);
+    if (sessionId) {
+      await assert.rejects(collect(adapter.stream(baseOptions({ sessionId }))), { code: 'CODEX_PLUGIN_INTERRUPTED_UNSENT' });
+    }
+    await adapter.dispose();
+  }
+});
+
 test('aborting while startup inspection hangs rejects at once and spawns no CLI', { timeout: 1000 }, async () => {
   for (const warm of [false, true]) {
     const ac = new AbortController(), gate = Promise.withResolvers(), started = Promise.withResolvers();
