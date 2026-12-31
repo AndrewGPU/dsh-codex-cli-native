@@ -1693,7 +1693,7 @@ function answerTurn(text = 'Hello.', before = []) {
   });
 }
 
-function steerHarness({ message, start = answerTurn(), steer, attachments, current = () => true, afterBind } = {}) {
+function steerHarness({ message, start = answerTurn(), steer, attachments, lifetimeSignal, current = () => true, afterBind } = {}) {
   const fx = { pending: undefined, seals: 0, usages: [], leaseCloses: 0 };
   fx.sealed = new Promise(resolve => { fx.reachedSeal = resolve; });
   fx.closing = new Promise(resolve => { fx.closeStarted = resolve; });
@@ -1707,6 +1707,7 @@ function steerHarness({ message, start = answerTurn(), steer, attachments, curre
   open.preferences = () => ({ followUpMode: 'steer' });
   fx.adapter = createAdapter(FakeLlmAdapter, {
     open,
+    lifetimeSignal,
     ...(attachments ? { getAttachments: attachments } : {}),
     enterStep: () => ({
       bindSteer(fn) {
@@ -4194,9 +4195,11 @@ test('native compaction during async image preparation stops parked reuse before
   }
 });
 
-test('native compaction after a tool reply stops remaining replies and steering, including a lone last reply with no extra input', async () => {
+test('native compaction or lifetime stop after a tool reply stops remaining replies and steering', async () => {
   const tools = [toolSchema('read_file')];
-  for (const { calls, extra } of [{ calls: 1, extra: false }, { calls: 2, extra: true }]) {
+  for (const { calls, extra, lifetime } of [{ calls: 1, extra: false }, { calls: 2, extra: true },
+    { calls: 1, extra: false, lifetime: true }, { calls: 2, extra: true, lifetime: true }]) {
+    const life = new AbortController();
     const mock = mockClient({
       async onRequest(method, params) {
         if (method === 'turn/start') {
@@ -4210,11 +4213,15 @@ test('native compaction after a tool reply stops remaining replies and steering,
         if (method === 'turn/steer') return { turnId: params.expectedTurnId };
       },
       onToolReply({ totalReplies }) {
-        if (totalReplies === 1) mock.emit({ method: 'thread/compacted', params: { threadId: 'thr_1' } });
+        if (totalReplies === 1) {
+          if (lifetime) life.abort();
+          else mock.emit({ method: 'thread/compacted', params: { threadId: 'thr_1' } });
+        }
       },
     });
     const adapter = createAdapter(FakeLlmAdapter, {
       open: async () => mock.client,
+      lifetimeSignal: life.signal,
       toolBatchSettleMs: 5,
       toolBatchMaxMs: 50,
     });
@@ -4224,12 +4231,14 @@ test('native compaction after a tool reply stops remaining replies and steering,
     const messages = [
       ...baseOptions().messages,
       { role: 'assistant', content: ids.map(id => ({ type: 'tool-call', id, name: 'read_file', arguments: '{"path":"a.txt"}' })) },
-      ...ids.map(id => ({ role: 'tool', toolCallId: id, toolName: 'read_file', content: [{ type: 'text', text: 'ok' }] })),
+      ...ids.map(id => ({ role: 'tool', toolCallId: id, toolName: 'read_file', content: [{ type: 'text', text: 'ok' },
+        { type: 'image', attachment: { attachmentId: 'img' }, url: 'data:image/png;base64,QQ==' }, { type: 'image' }] })),
       ...(extra ? [{ role: 'user', content: [{ type: 'text', text: 'after tools' }] }] : []),
     ];
     await assert.rejects(collect(adapter.stream(baseOptions({ sessionId: 'sess_reply_compact', tools, messages }))), err => {
-      assert.equal(err.code, 'CODEX_THREAD_COMPACTED');
-      assert.deepEqual(err.failure, { message: err.message, code: 'CODEX_THREAD_COMPACTED' });
+      const code = lifetime ? 'CODEX_PLUGIN_INTERRUPTED' : 'CODEX_THREAD_COMPACTED';
+      assert.equal(err.code, code);
+      assert.deepEqual(err.failure, { message: err.message, code });
       return true;
     });
     assert.deepEqual({
@@ -4238,6 +4247,8 @@ test('native compaction after a tool reply stops remaining replies and steering,
       steers: mock.requests.filter(r => r.method === 'turn/steer').length,
       closeCalls: mock.closeCalls,
     }, { threadStarts: 1, replyIds: ['req_1'], steers: 0, closeCalls: 1 });
+    assert.ok(mock.toolReplies[0].result.contentItems.some(item => item.type === 'inputImage' && item.imageUrl === 'data:image/png;base64,QQ=='));
+    assert.ok(mock.toolReplies[0].result.contentItems.some(item => item.type === 'inputText' && item.text === '[image unavailable]'));
     await adapter.dispose();
     assert.equal(mock.closeCalls, 1);
   }
@@ -4267,6 +4278,35 @@ test('a steer whose attachment read observes compaction returns false and sends 
   assert.equal(fx.mock.requests.filter(r => r.method === 'turn/start').length, 1);
   assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } });
   await fx.adapter.dispose();
+});
+
+test('lifetime stops an unprepared live steer but preserves an already-sent receipt', { timeout: 1000 }, async () => {
+  for (const sent of [false, true]) {
+    const life = new AbortController(), receipt = Promise.withResolvers(), requested = Promise.withResolvers(), bound = Promise.withResolvers();
+    const fx = steerHarness({
+      lifetimeSignal: life.signal,
+      afterBind() { bound.resolve(); },
+      start: () => ({ turn: { id: 'turn_1', status: 'inProgress', items: [] } }),
+      ...(sent ? {} : {
+        message: { role: 'user', content: [imageBlock({ attachmentId: 'img', mediaType: 'image/png' })] },
+        attachments: () => ({ async readImageRequest() { life.abort(); return { mediaType: 'image/png', data: new Uint8Array([1]) }; } }),
+      }),
+      steer() { life.abort(); requested.resolve(); return receipt.promise; },
+    });
+    const run = collect(fx.adapter.stream(baseOptions({ sessionId: 'life-steer' })));
+    if (sent) {
+      await requested.promise;
+      receipt.resolve({ turnId: 'turn_1' });
+    }
+    // Binding follows turn/start; wait for the live callback to settle.
+    await bound.promise;
+    assert.equal(await fx.pending, sent);
+    assert.equal(fx.mock.requests.filter(r => r.method === 'turn/steer').length, sent ? 1 : 0);
+    fx.mock.emit(answerDelta());
+    fx.mock.emit(answerCompleted());
+    assert.equal((await run).at(-1).reason.kind, 'stop');
+    await fx.adapter.dispose();
+  }
 });
 
 test('session lock is taken before inspection awaits, rejects concurrent work before enterStep/open, and releases at finish before the old iterator returns', async () => {
@@ -7520,7 +7560,7 @@ test('sends baseInstructions, ephemeral:true, clears fast serviceTier in standar
   await adapter.dispose();
 });
 
-test('tool continuation guards effort and fingerprints simple array item required only', async () => {
+test('tool continuation guards effort and fingerprints simple array items', async () => {
   const schema = (required, extra = {}) => ({ type: 'object', properties: {
     rows: { type: 'array', items: { type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' } }, required, ...extra } },
   } });
@@ -7528,6 +7568,11 @@ test('tool continuation guards effort and fingerprints simple array item require
     ['same', 'high', 'high', schema(['a', 'b']), schema(['a', 'b']), true],
     ['unset', undefined, undefined, schema(['a', 'b']), schema(['a', 'b']), true],
     ['order', 'high', 'high', schema(['a', 'b']), schema(['b', 'a']), true],
+    ['open_to_default', 'high', 'high', schema(['a', 'b'], { additionalProperties: true }), schema(['a', 'b']), true],
+    ['default_to_open', 'high', 'high', schema(['a', 'b']), schema(['a', 'b'], { additionalProperties: true }), true],
+    ['open_to_closed', 'high', 'high', schema(['a', 'b'], { additionalProperties: true }), schema(['a', 'b'], { additionalProperties: false }), false],
+    ['nested_open', 'high', 'high', schema(['a'], { properties: { a: { type: 'object', additionalProperties: true } } }),
+      schema(['a'], { properties: { a: { type: 'object' } } }), false],
     ['effort', 'high', 'low', schema(['a', 'b']), schema(['a', 'b']), false],
     ['explicit_after_unset', undefined, 'high', schema(['a', 'b']), schema(['a', 'b']), true],
     ['unset_after_explicit', 'high', undefined, schema(['a', 'b']), schema(['a', 'b']), true],
@@ -10554,6 +10599,89 @@ test('pending user image read cancels promptly and consumes a late rejection', {
       assert.equal(mock.requests.some(request => request.method === 'turn/start'), false);
       read.reject(new Error('late read failure'));
       await new Promise(resolve => setImmediate(resolve));
+    } finally { await adapter.dispose(); }
+  }
+});
+
+test('cancellation stops new writes after thread start or injection, but allows cleanup', async () => {
+  const previous = process.env.DSH_CODEX_INJECT_BATCH_BYTES;
+  process.env.DSH_CODEX_INJECT_BATCH_BYTES = '70000';
+  try {
+    for (const mode of ['start', 'inject', 'unsupported', 'batch', 'batch-user']) {
+      const life = new AbortController(), user = new AbortController();
+      const mock = mockClient({ onRequest(method) {
+        if (mode === 'start' && method === 'thread/start') life.abort();
+        if (method === 'thread/inject_items') {
+          life.abort();
+          if (mode === 'batch-user') user.abort();
+          if (mode === 'unsupported') throw Object.assign(new Error('unsupported'), { rpcCode: -32601 });
+        }
+      } });
+      const adapter = createAdapter(FakeLlmAdapter, { open: async () => mock.client, lifetimeSignal: life.signal });
+      const messages = [{ role: 'user', content: [{ type: 'text', text: 'start' }] }];
+      for (let i = 0; i < (mode.startsWith('batch') ? 6 : 1); i++) {
+        messages.push({ role: 'assistant', content: [{ type: 'text', text: '中'.repeat(8000) }] });
+      }
+      messages.push({ role: 'user', content: [{ type: 'text', text: 'current' }] });
+      try {
+        await assert.rejects(collect(adapter.stream(baseOptions({ messages, signal: user.signal }))), {
+          code: mode === 'batch-user' ? 'CODEX_TURN_INTERRUPTED' : 'CODEX_PLUGIN_INTERRUPTED',
+        });
+        assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 1, mode);
+        assert.equal(mock.requests.filter(r => r.method === 'thread/inject_items').length, mode === 'start' ? 0 : 1, mode);
+        assert.equal(mock.requests.filter(r => r.method === 'thread/delete').length, mode === 'inject' ? 0 : 1, mode);
+        assert.equal(mock.requests.some(r => r.method === 'turn/start'), false, mode);
+      } finally { await adapter.dispose(); }
+    }
+  } finally {
+    if (previous === undefined) delete process.env.DSH_CODEX_INJECT_BATCH_BYTES;
+    else process.env.DSH_CODEX_INJECT_BATCH_BYTES = previous;
+  }
+});
+
+test('mutated direct image URL cannot park under its replacement', async () => {
+  for (const mode of ['mutated', 'stable']) {
+    const direct = { type: 'image', url: 'data:image/png;base64,QQ==' };
+    const attached = imageBlock(imageRef({ attachmentId: 'B', name: 'b.png' }));
+    const mocks = [];
+    const adapter = createAdapter(FakeLlmAdapter, { async open() {
+      const mock = answeringMockClient(); mocks.push(mock); return mock.client;
+    }, getAttachments: () => ({ async readImageRequest(attachment) {
+      if (mode === 'mutated') direct.url = 'data:image/png;base64,Qg==';
+      return { attachment, mediaType: 'image/png', data: new Uint8Array([3]) };
+    } }) });
+    const messages = [{ role: 'user', content: [direct, attached] }];
+    try {
+      await collect(adapter.stream(baseOptions({ sessionId: 'direct-url-change', messages })));
+      assert.match(JSON.stringify(mocks[0].requests.find(r => r.method === 'turn/start').params.input), /QQ==/);
+      await collect(adapter.stream(baseOptions({ sessionId: 'direct-url-change', messages: [...messages,
+        { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+        { role: 'user', content: [{ type: 'text', text: 'next' }] },
+      ] })));
+      assert.equal(mocks.length, mode === 'stable' ? 1 : 2, mode);
+    } finally { await adapter.dispose(); }
+  }
+});
+
+test('resumed image history must still match when parking the next turn', async () => {
+  for (const mutate of [false, true]) {
+    const direct = { type: 'image', url: 'data:image/png;base64,QQ==' };
+    const mocks = [];
+    const adapter = createAdapter(FakeLlmAdapter, { async open() {
+      const mock = answeringMockClient(); mocks.push(mock); return mock.client;
+    }, getAttachments: () => ({ async readImageRequest(attachment) {
+      if (mutate) direct.url = 'data:image/png;base64,Qg==';
+      return { attachment, mediaType: 'image/png', data: new Uint8Array([3]) };
+    } }) });
+    const first = { role: 'user', content: [direct] };
+    const assistant = () => ({ role: 'assistant', content: [{ type: 'text', text: 'ok' }] });
+    const user = () => ({ role: 'user', content: [{ type: 'text', text: 'next' }] });
+    const second = [first, assistant(), { role: 'user', content: [imageBlock(imageRef({ attachmentId: 'B' }))] }];
+    try {
+      for (const messages of [[first], second, [...second, assistant(), user()]]) {
+        await collect(adapter.stream(baseOptions({ sessionId: 'cross-round-image', messages })));
+      }
+      assert.equal(mocks.length, mutate ? 2 : 1);
     } finally { await adapter.dispose(); }
   }
 });

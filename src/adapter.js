@@ -563,6 +563,17 @@ function imageReadonlyText(block, attachments, mapHostPath, fallback = '[image u
   return `[Image ${JSON.stringify(block.attachment?.name || 'image')}; read-only at ${JSON.stringify(path)}]`;
 }
 
+const UNTRUSTED_IMAGE_URL = Symbol('untrusted image URL');
+function imageUrlData(block) {
+  try {
+    if (types.isProxy(block)) return UNTRUSTED_IMAGE_URL;
+    const url = ownData(block, 'url');
+    const proto = Object.getPrototypeOf(block);
+    if (url === NO_DATA && proto !== null && proto !== Object.prototype) return UNTRUSTED_IMAGE_URL;
+    if ((url === NO_DATA && 'url' in block) || (url != null && url !== NO_DATA && typeof url !== 'string')) return UNTRUSTED_IMAGE_URL;
+    return url;
+  } catch { return UNTRUSTED_IMAGE_URL; }
+}
 // Remember the first observation of each input slot, including failed reads and cache hits.
 function rememberImageRead(reads, message, index, block) {
   if (!reads) return;
@@ -573,20 +584,27 @@ function rememberImageRead(reads, message, index, block) {
       reads.set(message, slots = new Map());
       slots.position = reads.messages.lastIndexOf(message);
     }
-    if (slots.has(index)) return;
+    if (slots.has(index)) {
+      const previous = slots.get(index);
+      if (previous.offloaded !== true && imageUrlData(block) !== previous.url) previous.url = UNTRUSTED_IMAGE_URL;
+      return;
+    }
     const attachment = block.attachment;
-    slots.set(index, { block, attachment, id: attachment?.attachmentId, name: attachment?.name, offloaded: block.offloaded });
+    const offloaded = block.offloaded;
+    const url = offloaded !== true ? imageUrlData(block) : NO_DATA;
+    slots.set(index, { block, attachment, id: attachment?.attachmentId, name: attachment?.name, offloaded, url });
   } catch { reads.set(message, null); }
 }
-function imageReadsCurrent(reads) {
+function imageReadsCurrent(reads, parking = false) {
   try {
     for (const [message, slots] of reads) {
       if (!slots) return false;
       const { position } = slots;
       if (position >= 0 && reads.messages[position] !== message) return false;
-      for (const [index, { block, attachment, id, name, offloaded }] of slots) {
+      for (const [index, { block, attachment, id, name, offloaded, url }] of slots) {
         if (message.content[index] !== block || block.type !== 'image' || block.attachment !== attachment
           || attachment?.attachmentId !== id || attachment?.name !== name || block.offloaded !== offloaded) return false;
+        if (parking && offloaded !== true && (url === UNTRUSTED_IMAGE_URL || imageUrlData(block) !== url)) return false;
       }
     }
     return true;
@@ -1541,7 +1559,7 @@ function measureHistoryItems(items) {
   return { sizes, total };
 }
 
-async function injectHistoryItems(client, threadId, items, measured = null) {
+async function injectHistoryItems(client, threadId, items, measured = null, signal = null) {
   const { sizes, total } = measured ?? measureHistoryItems(items);
   if (total > MAX_INJECT_AGGREGATE_BYTES) {
     throw codedError('Conversation history exceeds the relay body budget; start a new conversation or shorten the history.', 'CONTEXT_WINDOW_EXCEEDED');
@@ -1551,6 +1569,7 @@ async function injectHistoryItems(client, threadId, items, measured = null) {
   let batchBytes = MAX_INJECT_ENVELOPE_BYTES;
   const flush = async () => {
     if (!batch.length) return;
+    signal?.throwIfAborted();
     await client.request('thread/inject_items', { threadId, items: batch });
     batch = [];
     batchBytes = MAX_INJECT_ENVELOPE_BYTES;
@@ -1720,10 +1739,7 @@ function buildDynamicTools(tools) {
   return { tools: result, wireToDsh };
 }
 
-// Fingerprint projection only: explicit `additionalProperties: true` is the open default for a
-// simple DSH object; non-standard keys keep their exact shape. Recurse only through `properties`
-// of simple whitelisted objects and direct simple array items (required only); never combinations,
-// $defs, additionalProperties schemas or data keywords. The wire schema stays untouched.
+// Fingerprint simple objects and direct array items without changing wire schemas.
 const DSH_SIMPLE_OBJECT_KEYS = new Set(['type', 'properties', 'required', 'additionalProperties', 'description', 'title', 'default', 'examples']);
 const DSH_SIMPLE_ARRAY_KEYS = new Set(['type', 'items', 'description', 'title', 'default', 'examples']);
 const SCHEMA_REFERENCE_KEYS = new Set(['$ref', '$dynamicRef', '$recursiveRef']);
@@ -1747,8 +1763,12 @@ function openDefaultSimpleFingerprintSchema(schema, root = false) {
   if (schema?.type === 'array' && Object.keys(schema).every(key => DSH_SIMPLE_ARRAY_KEYS.has(key))) {
     const items = schema.items;
     if (items?.type !== 'object' || !Object.keys(items).every(key => DSH_SIMPLE_OBJECT_KEYS.has(key))) return schema;
-    const sorted = sortFingerprintRequired(items);
-    return sorted === items ? schema : { ...schema, items: sorted };
+    let projected = sortFingerprintRequired(items);
+    if (projected.additionalProperties === true) {
+      projected = { ...projected };
+      delete projected.additionalProperties;
+    }
+    return projected === items ? schema : { ...schema, items: projected };
   }
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)
     || schema.type !== 'object' || !Object.keys(schema).every(key => DSH_SIMPLE_OBJECT_KEYS.has(key))) {
@@ -2803,7 +2823,7 @@ function rejectedToolDigest(messages) {
     : null;
 }
 
-function digestMessages(messages, count = messages?.length ?? 0, { remember, reuse, rememberLimit = Infinity, capture, known } = {}) {
+function digestMessages(messages, count = messages?.length ?? 0, { remember, reuse, rememberLimit = Infinity, capture, known, checkPrefix } = {}) {
   if (!Array.isArray(messages)) return null;
   try {
     let i = 0, nextHash;
@@ -2819,6 +2839,7 @@ function digestMessages(messages, count = messages?.length ?? 0, { remember, reu
     }
     const hasher = createHash('sha256');
     let chunk = '';
+    if (checkPrefix?.count === 0) checkPrefix.matches = hasher.copy().digest('hex') === checkPrefix.digest;
     // On a miss, feed the verified slots and the first changed hash without
     // repeating any observable reads of the incoming messages.
     const verified = nextHash === undefined ? -1 : i;
@@ -2826,6 +2847,7 @@ function digestMessages(messages, count = messages?.length ?? 0, { remember, reu
       if (i > 0) chunk += '\0';
       chunk += i < verified ? reuse[i].hash : i === verified ? nextHash
         : digestMessage(messages[i], reuse?.[i], i < rememberLimit ? remember : undefined, i);
+      if (checkPrefix?.count === i + 1) checkPrefix.matches = hasher.copy().update(chunk).digest('hex') === checkPrefix.digest;
       // Keep temporary memory bounded while amortizing each native update across 32 digests.
       if ((i & 31) === 31) {
         hasher.update(chunk);
@@ -3544,7 +3566,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
 
       const controller = new AbortController();
       const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
-      // Lifetime cancellation interrupts only input preparation, not an in-flight CLI RPC.
+      // Check cancellation during preparation and before writes, never abort an in-flight RPC.
       const inputSignal = lifetimeSignal ? AbortSignal.any([signal, lifetimeSignal]) : signal;
       const imageReads = new Map();
       let idleTimer;
@@ -3583,16 +3605,18 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
       let steerSealed = false;
       let steerPrepare;
       const steered = [];
+      let acceptedPrefix;
       imageReads.messages = options.messages;
       const storedFingerprint = kind => {
         const messages = steered.length ? [...options.messages, ...steered] : options.messages;
         // Idle parking includes the final length; unsteered tool parking keeps its initial base count.
         const slots = snapshotSlots();
         const capture = { count: 0 };
-        const prefixDigest = digestMessages(messages, undefined, { reuse: snapshots, remember: slots, rememberLimit: SNAPSHOT_SLOTS, capture });
+        const checkPrefix = acceptedPrefix && { count: acceptedPrefix.digestCount, digest: acceptedPrefix.prefixDigest };
+        const prefixDigest = digestMessages(messages, undefined, { reuse: snapshots, remember: slots, rememberLimit: SNAPSHOT_SLOTS, capture, checkPrefix });
         const baseMessageCount = steered.length || kind === 'idle' ? messages.length : fingerprint.baseMessageCount;
         snapshots.length = 0;
-        const validDigest = imageReadsCurrent(imageReads) ? prefixDigest : null;
+        const validDigest = (!checkPrefix || checkPrefix.matches) && imageReadsCurrent(imageReads, true) ? prefixDigest : null;
         return { ...fingerprint, prefixDigest: validDigest, baseMessageCount, digestCount: capture.count, parkedSnapshots: validDigest ? ownPrefixSnapshots(slots) : undefined };
       };
       const releaseStepLease = async toolsPending => {
@@ -3627,7 +3651,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
         };
         try {
           stepLease.bindSteer(async (message, isCurrent) => {
-            if (steerSealed || leaseReleased || signal.aborted || !message || message.role !== 'user' || !Array.isArray(message.content)) return false;
+            if (steerSealed || leaseReleased || inputSignal.aborted || !message || message.role !== 'user' || !Array.isArray(message.content)) return false;
             if (ownerMail.isClosed() || ownerMail.hasFailure() || ownerMail.currentTurnId?.() !== expectedTurnId) return false;
             // dsh-llm projects durable files before every ordinary dispatch.  Use that same
             // optional helper for a live steer so the wire input and the parked prefix digest
@@ -3673,10 +3697,11 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
             // turn/steer sends input only; the overflow section exists only in developerInstructions.
             if (!serialized || serialized.overflowed) return false;
             // Sealing, closure, or compaction can happen while attachments are read: never submit an RPC afterwards.
-            if (steerSealed || leaseReleased || signal.aborted || ownerMail.isClosed() || ownerMail.hasFailure() || ownerMail.sawContextCompaction?.() || ownerMail.currentTurnId?.() !== expectedTurnId) return false;
+            if (steerSealed || leaseReleased || ownerMail.isClosed() || ownerMail.hasFailure() || ownerMail.sawContextCompaction?.() || ownerMail.currentTurnId?.() !== expectedTurnId) return false;
             // Recheck the live inbox object after async preparation: a withdrawn or
             // same-id edited message must not be sent, and the replacement stays queued.
             if (typeof isCurrent === 'function' && !isCurrent(message)) return false;
+            if (inputSignal.aborted) return false;
             try {
               const receipt = await ownerClient.request('turn/steer', { threadId: ownerThread, expectedTurnId, input: serialized.input });
               // The receipt settles an already-sent steer even if close() set leaseReleased
@@ -3924,6 +3949,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
                 resetIdle();
                 const effectiveEffort = reasoningEffort ?? cachedModelInfo()?.reasoning?.defaultEffort;
                 turnEffort = effectiveEffort;
+                inputSignal.throwIfAborted();
                 const resumed = Promise.resolve(client.request('turn/start', {
                   threadId,
                   input: serialized.input,
@@ -3952,6 +3978,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
                 if (turn.status === 'failed' || turn.status === 'interrupted') throw turnError(turn.error, prefs.transport);
                 mail.bind(turn.id);
                 entry = candidate;
+                acceptedPrefix = candidate.fingerprint;
                 priorBlocks = entry.priorBlocks;
                 receiptIds = entry.receiptIds ?? new Set();
               } else if (!candidateClosed) {
@@ -4015,7 +4042,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
               let accepted = true;
               let delivered = 0;
               const assertDeliverable = () => {
-                signal.throwIfAborted();
+                inputSignal.throwIfAborted();
                 const blocked = mail.reuseError?.(delivered);
                 if (blocked) throw blocked;
               };
@@ -4070,6 +4097,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
               }
               if (accepted) {
                 entry = candidate;
+                acceptedPrefix = candidate.fingerprint;
                 priorBlocks = entry.priorBlocks;
                 receiptIds = entry.receiptIds ?? new Set();
                 mail.attachStep({ controller, signal, onActivity: resetIdle });
@@ -4356,7 +4384,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
               : undefined);
           // A thread/start write has side effects too: once attempted, a lifetime
           // interruption is never eligible for a replayable unsent code.
-          lifetimeSignal?.throwIfAborted?.();
+          inputSignal.throwIfAborted();
           freshPreDispatch = false;
           let r = await requestThreadStart(client, {
             model,
@@ -4370,7 +4398,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
               // Raw Responses items, split into wire-safe batches: roles, order, and
               // function_call/function_call_output pairing stay native, and billion-context can
               // fold them because they live in `input`.
-              await injectHistoryItems(client, threadId, replay.historyItems, replayMeasurement);
+              await injectHistoryItems(client, threadId, replay.historyItems, replayMeasurement, inputSignal);
               replayTrimmed = Boolean(replay.replay?.compacted || replay.replay?.anyElided);
             } catch (err) {
               // Injection is all-or-nothing: no turn starts after a partial batch. Drop the thread
@@ -4381,6 +4409,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
               if (!injectItemsUnsupported(err)) throw err;
               // A catalog reset or a hot-swapped key owns the latch now; do not overwrite it.
               if (catalogEpoch === injectProbeEpoch && currentKey() === injectProbeKey) unsupportedInjectKey = injectProbeKey;
+              inputSignal.throwIfAborted();
               ({ developerInstructions, input } = await serialize(options, {
                 attachments,
                 imageDetail: prefs.imageDetail,
@@ -4393,6 +4422,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
                 imageReads,
               }));
               assertImageReadsCurrent(imageReads);
+              inputSignal.throwIfAborted();
               r = await requestThreadStart(client, {
                 model,
                 developerInstructions,
@@ -4415,7 +4445,7 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
           receiptIds = new Set();
           mail = inbox(client, threadId, expectedProvider, { allowDynamicTools, allowMcpTools, allowedToolNames, wireToDsh });
           mail.attachStep({ controller, signal, onActivity: resetIdle });
-          signal.throwIfAborted();
+          inputSignal.throwIfAborted();
           const effectiveEffort = reasoningEffort ?? info?.reasoning?.defaultEffort;
           turnEffort = effectiveEffort;
           const turn = (await client.request('turn/start', {
