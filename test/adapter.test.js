@@ -560,7 +560,7 @@ test('stream serializes image attachments (readImageRequest, imageHostPath fallb
 });
 
 test('offloaded text matches the official mapped sentence', async () => {
-  const { offloadedImageText } = await import('@deepseek-ai/dsh-llm');
+  const { offloadedImageText, requestImageHandleText } = await import('@deepseek-ai/dsh-llm');
   const host = '/tmp/sha256:abcdef0123456789.png';
   const exec = '/exec/photo.png';
   const ref = imageRef();
@@ -595,6 +595,16 @@ test('offloaded text matches the official mapped sentence', async () => {
   const throwing = createAdapter(FakeLlmAdapter, { open: throwOpen, getAttachments: () => attachments, mapHostPath });
   await assert.rejects(collect(throwing.stream(baseOptions({ messages: [{ role: 'user', content: [bad] }] }))), err => err.code === 'ATTACHMENT_NOT_FOUND');
   assert.equal(throwing.imageRequestPricing(PROVIDER, 'gpt-5-codex').priceImages([bad])[0].text, offloadedImageText(bad.attachment));
+
+  // Ordinary (non-offloaded) pricing uses the same execution-world mapping and never the host path.
+  const normal = imageBlock(ref);
+  const noAccess = requestImageHandleText(ref, { width: 1024, height: 1024 });
+  const priceNormal = a => a.imageRequestPricing(PROVIDER, 'gpt-5-codex').priceImages([normal])[0].text;
+  assert.equal(priceNormal(adapter), requestImageHandleText(ref, { width: 1024, height: 1024 }, { readonlyPath: exec }));
+  assert.equal(priceNormal(bare), noAccess);
+  for (const mapHostPath of [() => '  ', () => { throw new Error('mapping failed'); }]) {
+    assert.equal(priceNormal(createAdapter(FakeLlmAdapter, { open: bareOpen, getAttachments: () => attachments, mapHostPath })), noAccess);
+  }
 });
 
 test('readImageRequest must return Uint8Array data', async () => {
@@ -7701,7 +7711,15 @@ test('tool continuation guards effort and fingerprints simple array items', asyn
     ['default_to_open', 'high', 'high', schema(['a', 'b']), schema(['a', 'b'], { additionalProperties: true }), true],
     ['open_to_closed', 'high', 'high', schema(['a', 'b'], { additionalProperties: true }), schema(['a', 'b'], { additionalProperties: false }), false],
     ['nested_open', 'high', 'high', schema(['a'], { properties: { a: { type: 'object', additionalProperties: true } } }),
+      schema(['a'], { properties: { a: { type: 'object' } } }), true],
+    ['nested_required_order', 'high', 'high', schema(['a'], { properties: { a: { type: 'object', properties: { x: { type: 'string' }, y: { type: 'string' } }, required: ['x', 'y'] } } }),
+      schema(['a'], { properties: { a: { type: 'object', properties: { x: { type: 'string' }, y: { type: 'string' } }, required: ['y', 'x'] } } }), true],
+    ['nested_open_to_closed', 'high', 'high', schema(['a'], { properties: { a: { type: 'object', additionalProperties: false } } }),
       schema(['a'], { properties: { a: { type: 'object' } } }), false],
+    ['nested_composition', 'high', 'high', schema(['a'], { properties: { a: { type: 'object', anyOf: [{ type: 'object' }] } } }),
+      schema(['a'], { properties: { a: { type: 'object', anyOf: [{ type: 'object', required: ['x'] }] } } }), false],
+    ['nested_ref', 'high', 'high', schema(['a'], { properties: { a: { type: 'object', properties: { x: { $ref: '#/x' } }, required: ['x', 'y'] } } }),
+      schema(['a'], { properties: { a: { type: 'object', properties: { x: { $ref: '#/x' } }, required: ['y', 'x'] } } }), false],
     ['effort', 'high', 'low', schema(['a', 'b']), schema(['a', 'b']), false],
     ['explicit_after_unset', undefined, 'high', schema(['a', 'b']), schema(['a', 'b']), true],
     ['unset_after_explicit', 'high', undefined, schema(['a', 'b']), schema(['a', 'b']), true],
@@ -9642,6 +9660,48 @@ test('prepareCall reuses unlisted custom-provider models but refreshes on provid
   await adapter.dispose();
 });
 
+test('idle deadline, cancel, and unload bound a hung unlisted-model inspection without refresh', { timeout: 2000 }, async () => {
+  let openCalls = 0, inspect = async () => ({ modelProvider: 'sub2api' });
+  const open = async () => {
+    openCalls++;
+    return mockClient({ config: { modelProvider: 'sub2api', model: 'default' } }).client;
+  };
+  open.inspectCodexHome = () => inspect();
+  open.preferences = () => ({ idleTimeoutMs: 100 });
+  const life = new AbortController();
+  const adapter = createAdapter(FakeLlmAdapter, { open, lifetimeSignal: life.signal });
+  try {
+    await adapter.prepareCall(PROVIDER, 'unlisted');
+    const gate = Promise.withResolvers();
+    inspect = () => gate.promise;
+    await assert.rejects(adapter.prepareCall(PROVIDER, 'unlisted'), { code: 'CODEX_IDLE_TIMEOUT' });
+    gate.resolve({ modelProvider: 'sub2api' });
+    inspect = async () => ({ modelProvider: 'sub2api' });
+    assert.equal((await adapter.prepareCall(PROVIDER, 'unlisted')).model.id, 'unlisted');
+    const started = Promise.withResolvers(), cancelGate = Promise.withResolvers();
+    inspect = () => { started.resolve(); return cancelGate.promise; };
+    const ac = new AbortController(), cancelled = new Error('caller cancelled');
+    const pending = adapter.prepareCall(PROVIDER, 'unlisted', ac.signal);
+    await started.promise;
+    ac.abort(cancelled);
+    await assert.rejects(pending, err => err === cancelled);
+    cancelGate.reject(new Error('late inspect failure'));
+    const unloadStarted = Promise.withResolvers(), unloadGate = Promise.withResolvers();
+    inspect = () => { unloadStarted.resolve(); return unloadGate.promise; };
+    const stopped = new Error('plugin stopped');
+    const unloading = adapter.prepareCall(PROVIDER, 'unlisted');
+    await unloadStarted.promise;
+    life.abort(stopped);
+    await assert.rejects(unloading, err => err === stopped);
+    unloadGate.resolve({ modelProvider: 'sub2api' });
+    let lateInspects = 0;
+    inspect = () => { lateInspects++; return Promise.resolve({ modelProvider: 'sub2api' }); };
+    await assert.rejects(adapter.prepareCall(PROVIDER, 'unlisted'), err => err === stopped);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual([openCalls, lateInspects], [1, 0], 'timeout, recovery, cancel, and unload must not refresh or start a scheduled inspection');
+  } finally { await adapter.dispose(); }
+});
+
 test('imageRequestPricing prices cached Codex models synchronously without starting the CLI', async () => {
   const models = [
     { model: 'vision-model', inputModalities: ['text', 'image'] },
@@ -9696,6 +9756,18 @@ test('imageRequestPricing prices cached Codex models synchronously without start
   assert.equal(offloadedPrice.visualTokens, 0);
   assert.match(offloadedPrice.text, /No local normalized image path is available/);
   assert.equal(offloadedPrice.text.includes('/tmp/'), false, 'pricing without a mapper must not keep the host path');
+
+  // A different CLI/home key, an unreadable key, and a stale lastGood must not reuse text-only metadata.
+  const price = model => adapter.imageRequestPricing(PROVIDER, model).priceImages([imageBlock(imageRef())])[0];
+  open.cacheKey = () => 'other-key';
+  assert.ok(price('text-model').visualTokens > 0);
+  open.cacheKey = () => { throw new Error('key read failed'); };
+  assert.ok(price('text-model').visualTokens > 0);
+  adapter.invalidateCatalog();
+  open.cacheKey = () => 'pricing-key';
+  assert.equal(price('text-model').visualTokens, 0);
+  open.cacheKey = () => 'other-key';
+  assert.ok(price('text-model').visualTokens > 0);
 
   // Pricing was resolved after the catalog read and never called open() again.
   assert.equal(openCalls, 0);

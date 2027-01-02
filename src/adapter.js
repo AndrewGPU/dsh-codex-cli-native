@@ -1743,7 +1743,7 @@ function buildDynamicTools(tools) {
   return { tools: result, wireToDsh };
 }
 
-// Fingerprint simple objects and direct array items without changing wire schemas.
+// Fingerprint simple objects and array items recursively without changing wire schemas.
 const DSH_SIMPLE_OBJECT_KEYS = new Set(['type', 'properties', 'required', 'additionalProperties', 'description', 'title', 'default', 'examples']);
 const DSH_SIMPLE_ARRAY_KEYS = new Set(['type', 'items', 'description', 'title', 'default', 'examples']);
 const SCHEMA_REFERENCE_KEYS = new Set(['$ref', '$dynamicRef', '$recursiveRef']);
@@ -1766,12 +1766,7 @@ function sortFingerprintRequired(schema) {
 function openDefaultSimpleFingerprintSchema(schema, root = false) {
   if (schema?.type === 'array' && Object.keys(schema).every(key => DSH_SIMPLE_ARRAY_KEYS.has(key))) {
     const items = schema.items;
-    if (items?.type !== 'object' || !Object.keys(items).every(key => DSH_SIMPLE_OBJECT_KEYS.has(key))) return schema;
-    let projected = sortFingerprintRequired(items);
-    if (projected.additionalProperties === true) {
-      projected = { ...projected };
-      delete projected.additionalProperties;
-    }
+    const projected = openDefaultSimpleFingerprintSchema(items);
     return projected === items ? schema : { ...schema, items: projected };
   }
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)
@@ -3346,15 +3341,19 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
     shared = req; sharedKey = key;
     return raceAbort(req, signal);
   }
-  // Pricing must stay synchronous. Use the host resolver when the peer provides it; the native
-  // Codex route runs on this host, so the execution-world mapping is the identity, and any
-  // unavailable backend or invalid reference degrades to no access text instead of throwing.
+  // Pricing must stay synchronous. Use the host resolver when the peer provides it; the model
+  // only sees a path mapped into the tool execution world, and a missing or failed mapping
+  // withholds the host path, matching offloaded and attachment markers instead of throwing.
   function resolveImagePricingAccess(ref) {
     if (!ref || typeof dshLlm.resolveImageAttachmentAccess !== 'function') return undefined;
     try {
       const attachments = typeof getAttachments === 'function' ? getAttachments() : undefined;
       if (!attachments) return undefined;
-      const access = dshLlm.resolveImageAttachmentAccess(attachments, hostPath => hostPath, ref);
+      const access = dshLlm.resolveImageAttachmentAccess(
+        attachments,
+        hostPath => executionPath(mapHostPath, hostPath),
+        ref,
+      );
       return text(access?.readonlyPath) ? access : undefined;
     } catch {
       return undefined;
@@ -3410,14 +3409,23 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
         && cache?.models === entry.models && cache.unlistedModel === model && cache.unlistedUntil > Date.now();
       if (skipRefresh) {
         let inspected;
+        // streamCore has not armed its idle timer yet; bound this host inspection by idle and lifetime.
+        const budget = AbortSignal.timeout(readPreferences(open).idleTimeoutMs);
+        const waitSignal = AbortSignal.any([signal, lifetimeSignal, budget].filter(Boolean));
         try {
           inspected = typeof open.inspectCodexHome === 'function'
-            ? await raceAbort(Promise.resolve().then(() => open.inspectCodexHome()), signal)
+            ? await raceAbort(Promise.resolve().then(() => {
+              waitSignal.throwIfAborted();
+              return open.inspectCodexHome();
+            }), waitSignal)
             : null;
         } catch {
-          if (signal?.aborted) throw signal.reason;
+          // Ordinary read failures fall through to the original forced-refresh behavior.
         }
-        signal?.throwIfAborted?.();
+        if (budget.aborted && waitSignal.reason === budget.reason) {
+          throw codedError('Codex turn timed out. Check CLI status and quota.', 'CODEX_IDLE_TIMEOUT');
+        }
+        waitSignal.throwIfAborted();
         // A same-home provider switch can reuse the cache key; refresh if the current provider differs.
         skipRefresh = text(inspected?.modelProvider) && inspected.modelProvider === entry.config?.modelProvider
           && cache?.models === entry.models && cache.unlistedModel === model && cache.until > Date.now()
@@ -3440,7 +3448,13 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
     }
     imageRequestPricing(provider, model) {
       if (provider !== PROVIDER || !text(model)) return undefined;
-      const known = cache?.models?.get(model) ?? lastGood?.models?.get(model);
+      let key;
+      try { key = currentKey(); } catch { key = undefined; }
+      // Only metadata fetched for the current CLI/home key may price this route; an unreadable
+      // key yields no old metadata and must never throw from synchronous pricing.
+      const known = key === undefined ? undefined
+        : (cache?.key === key ? cache.models.get(model) : undefined)
+          ?? (lastGood?.key === key ? lastGood.models.get(model) : undefined);
       const textOnlyModel = Array.isArray(known?.inputModalities) && !known.inputModalities.includes('image');
       return {
         priceImages: images => (Array.isArray(images) ? images : []).map(block => {
