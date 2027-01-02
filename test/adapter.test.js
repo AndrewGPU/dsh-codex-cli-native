@@ -1665,6 +1665,44 @@ test('confirmed user steer during an empty completion fails EMPTY_RESPONSE', asy
   assert.equal(mock.requests.filter(r => r.method === 'turn/steer').length, 1);
 });
 
+test('a confirmed steer whose local write fails aborts the pending turn at once without retrying', { timeout: 1000 }, async () => {
+  let failSeen = false;
+  let pending;
+  const mock = mockClient({
+    async onRequest(method) {
+      if (method === 'turn/steer') return { turnId: 'turn_1' };
+      if (method === 'turn/start') return { turn: { id: 'turn_1', status: 'inProgress', items: [] } };
+    },
+  });
+  const open = async () => mock.client;
+  open.preferences = () => ({ followUpMode: 'steer', idleTimeoutMs: 60_000 });
+  const fixed = Object.assign(new Error('Codex CLI already received the steering message, but DSH could not update its queue or history.'), {
+    code: 'CODEX_STEER_UNCONFIRMED',
+  });
+  const adapter = createAdapter(FakeLlmAdapter, {
+    open,
+    enterStep: () => ({
+      bindSteer(fn, onFailure) {
+        failSeen = typeof onFailure === 'function';
+        pending = (async () => {
+          const accepted = await fn({ role: 'user', content: [{ type: 'text', text: 'steer now' }] }, () => true);
+          if (accepted && failSeen) onFailure(fixed);
+          return accepted;
+        })();
+      },
+      async close() { await pending; },
+    }),
+  });
+  await assert.rejects(collect(adapter.stream(baseOptions({ sessionId: 'sess_steer_local_fail' }))), err => {
+    assert.equal(err, fixed);
+    return true;
+  });
+  assert.equal(failSeen, true, 'the adapter must pass an onFailure callback to bindSteer');
+  assert.equal(mock.requests.filter(r => r.method === 'turn/steer').length, 1, 'an unconfirmed local write is not retried');
+  assert.equal(mock.requests.filter(r => r.method === 'turn/start').length, 1);
+  await adapter.dispose();
+});
+
 function steerStart(emit) {
   return mock => {
     queueMicrotask(() => emit(mock));
@@ -4742,6 +4780,36 @@ test('aborting while startup inspection hangs rejects at once and spawns no CLI'
   }
 });
 
+test('idle timeout bounds a hung parked-thread inspection and keeps the thread reusable', { timeout: 1000 }, async () => {
+  const mock = answeringMockClient({ uniqueTurnIds: true });
+  const gate = Promise.withResolvers();
+  let opens = 0;
+  const open = async () => { opens++; return mock.client; };
+  open.cacheKey = () => 'k1';
+  open.preferences = () => ({ idleTimeoutMs: 100 });
+  open.inspectCodexHome = async () => ({ mcpServers: [] });
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  try {
+    await collect(adapter.stream(baseOptions({ sessionId: 'sess_inspect_idle' })));
+    const before = mock.requests.length;
+    const messages = [...baseOptions().messages,
+      { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+      { role: 'user', content: [{ type: 'text', text: 'second' }] }];
+    open.inspectCodexHome = () => gate.promise;
+    await assert.rejects(collect(adapter.stream(baseOptions({ sessionId: 'sess_inspect_idle', messages }))), { code: 'CODEX_IDLE_TIMEOUT' });
+    assert.equal(opens, 1, 'a hung inspection must not open another CLI');
+    assert.equal(mock.requests.length, before, 'a hung inspection must not send any RPC');
+    assert.equal(mock.closeCalls, 0, 'the parked client stays available for the next turn');
+    open.inspectCodexHome = async () => ({ mcpServers: [] });
+    await collect(adapter.stream(baseOptions({ sessionId: 'sess_inspect_idle', messages })));
+    assert.equal(opens, 1, 'the next turn must reuse the parked thread');
+    assert.equal(mock.requests.filter(r => r.method === 'thread/start').length, 1);
+    assert.equal(mock.requests.filter(r => r.method === 'turn/start').length, 2);
+    assert.equal(mock.requests.filter(r => r.method === 'turn/start')[1].params.input[0].text, 'second');
+  } finally { await adapter.dispose(); }
+  assert.equal(mock.closeCalls, 1);
+});
+
 test('a pooled client that dies while idle is evicted and closed', async () => {
   const mocks = [];
   const closedThenCalls = [];
@@ -7684,6 +7752,80 @@ test('tool continuation guards effort and fingerprints simple array items', asyn
     assert.equal(mocks[0].toolReplies.length, reuse ? 1 : 0, label);
     if (!reuse) assert.match(JSON.stringify(mocks[1].requests.find(r => r.method === 'thread/inject_items')?.params.items), /tool result/, label);
     assert.deepEqual(mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools[0].inputSchema, first);
+    await adapter.dispose();
+  }
+});
+
+test('dynamic tool schemas omit only explicit zero lower bounds and keep equivalent threads parked', async () => {
+  const negatives = {
+    wrongType: { type: 'array', minLength: 0, items: { type: 'string' } },
+    noType: { minLength: 0 },
+    nonZero: { type: 'string', minLength: 1 },
+    minimumZero: { type: 'number', minimum: 0 },
+    maxZero: { type: 'string', maxLength: 0 },
+    minContainsZero: { type: 'array', minContains: 0, items: { type: 'string' } },
+    uniqueItemsFalse: { type: 'array', uniqueItems: false, items: { type: 'string' } },
+    literal: { type: 'string', enum: [0], const: 0, default: { type: 'string', minLength: 0 }, examples: [0] },
+  };
+  const shape = bounds => ({
+    ...toolSchema('shape'),
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', ...(bounds.text ?? {}) },
+        list: { type: 'array', items: { type: 'string' }, ...(bounds.list ?? {}) },
+        map: { type: 'object', ...(bounds.map ?? {}) },
+        ...negatives,
+        minLength: { type: 'string' },
+        minItems: { type: 'string' },
+        minProperties: { type: 'string' },
+      },
+    },
+  });
+  const mocks = [];
+  const open = async () => {
+    const mock = answeringMockClient({ uniqueTurnIds: true });
+    mocks.push(mock);
+    return mock.client;
+  };
+  const adapter = createAdapter(FakeLlmAdapter, { open });
+  const sessionId = 'sess_zero_bounds';
+  const assistantOk = { role: 'assistant', content: [{ type: 'text', text: 'ok' }] };
+  const next = text => ({ role: 'user', content: [{ type: 'text', text }] });
+  const expected = structuredClone(shape({}).parameters.properties);
+  try {
+    const first = await collect(adapter.stream(baseOptions({
+      sessionId,
+      tools: [shape({ text: { minLength: 0 }, list: { minItems: 0 }, map: { minProperties: 0 } })],
+    })));
+    assert.equal(first.at(-1).reason.kind, 'stop');
+    const firstSchema = mocks[0].requests.find(r => r.method === 'thread/start').params.dynamicTools[0].inputSchema;
+    assert.deepEqual(firstSchema.properties, expected);
+    const second = await collect(adapter.stream(baseOptions({
+      sessionId,
+      tools: [shape({})],
+      messages: [...baseOptions().messages, assistantOk, next('next')],
+    })));
+    assert.equal(second.at(-1).reason.kind, 'stop');
+    assert.equal(mocks.length, 1, 'zero-bound-only schema change must reuse the parked thread');
+    assert.equal(mocks[0].requests.filter(r => r.method === 'thread/start').length, 1);
+    assert.equal(mocks[0].requests.some(r => r.method === 'thread/inject_items'), false);
+    assert.equal(mocks[0].requests.filter(r => r.method === 'turn/start').length, 2);
+    const third = await collect(adapter.stream(baseOptions({
+      sessionId,
+      tools: [shape({ text: { minLength: 1 } })],
+      messages: [...baseOptions().messages, assistantOk, next('next'), assistantOk, next('again')],
+    })));
+    assert.equal(third.at(-1).reason.kind, 'stop');
+    assert.equal(mocks.length, 2, 'a real constraint change must rebuild the parked thread');
+    assert.equal(mocks[1].requests.filter(r => r.method === 'thread/start').length, 1);
+    assert.equal(mocks[1].requests.filter(r => r.method === 'turn/start').length, 1);
+    assert.ok(mocks[1].requests.some(r => r.method === 'thread/inject_items'));
+    const nextSchema = mocks[1].requests.find(r => r.method === 'thread/start').params.dynamicTools[0].inputSchema;
+    const changed = structuredClone(expected);
+    changed.text = { type: 'string', minLength: 1 };
+    assert.deepEqual(nextSchema.properties, changed);
+  } finally {
     await adapter.dispose();
   }
 });

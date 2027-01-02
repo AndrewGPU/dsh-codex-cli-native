@@ -1199,11 +1199,13 @@ test('apply subscribes to system-prompt/assemble without leaking gated tools and
   apply(ctx, { executable: '/bin/codex', codexHome: '/tmp' });
   assert.ok(listeners.has('system-prompt/assemble'));
   assert.ok(listeners.has('agent/pre-step'));
+  assert.ok(listeners.has('session/before-append'));
   assert.ok(listeners.has('tools/change'));
   assert.ok(listeners.has('session/disposed'));
   assert.ok(listeners.has('workspace/session-stop'));
+  assert.ok(listeners.has('workspace/session-deleted'));
   const dispatched = [];
-  const parked = new Set(['sess_ok', 'sess_a', 'sess_b', 'sess_legacy']);
+  const parked = new Set(['sess_ok', 'sess_a', 'sess_b', 'sess_legacy', 'sess_del_a', 'sess_del_b']);
   capturedAdapter.disposeSession = async id => {
     if (parked.delete(id)) dispatched.push(id);
   };
@@ -1217,6 +1219,8 @@ test('apply subscribes to system-prompt/assemble without leaking gated tools and
   await listeners.get('workspace/session-stop')({ sessionIds: ['sess_legacy'] });
   await listeners.get('workspace/session-stop')({ sessionIds: ['sess_active', ''] });
   assert.deepEqual(dispatched, ['sess_ok', 'sess_a', 'sess_b', 'sess_legacy']);
+  await listeners.get('workspace/session-deleted')({ sessionIds: ['sess_del_a', 'sess_del_b', 'sess_del_a', ''] });
+  assert.deepEqual(dispatched, ['sess_ok', 'sess_a', 'sess_b', 'sess_legacy', 'sess_del_a', 'sess_del_b']);
 
   let nextCalled = 0;
   await listeners.get('system-prompt/assemble')(
@@ -1248,8 +1252,10 @@ test('apply subscribes to system-prompt/assemble without leaking gated tools and
   assert.ok(disposedEvents.includes('tools/change'));
   assert.ok(disposedEvents.includes('session/disposed'));
   assert.ok(disposedEvents.includes('workspace/session-stop'));
+  assert.ok(disposedEvents.includes('workspace/session-deleted'));
   assert.ok(disposedEvents.includes('system-prompt/assemble'));
   assert.ok(disposedEvents.includes('agent/pre-step'));
+  assert.ok(disposedEvents.includes('session/before-append'));
 
   // Rollback when commands.register throws also disposes tools/change, session/disposed and system-prompt/assemble.
   disposedEvents = [];
@@ -1258,8 +1264,10 @@ test('apply subscribes to system-prompt/assemble without leaking gated tools and
   assert.ok(disposedEvents.includes('tools/change'));
   assert.ok(disposedEvents.includes('session/disposed'));
   assert.ok(disposedEvents.includes('workspace/session-stop'));
+  assert.ok(disposedEvents.includes('workspace/session-deleted'));
   assert.ok(disposedEvents.includes('system-prompt/assemble'));
   assert.ok(disposedEvents.includes('agent/pre-step'));
+  assert.ok(disposedEvents.includes('session/before-append'));
 
   // A close started while the fiber is active is tracked; after unload aborts the fiber
   // signal, later session events leave parked sessions for adapter.dispose().

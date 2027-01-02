@@ -237,34 +237,33 @@ test('close removes the scratch cwd even after Codex writes files into it', asyn
   }
 });
 
-test('resolveCodex supports explicit executable, macOS fallback, and stops on abort', async () => {
+test('resolveCodex supports explicit executable, macOS GUI fallback order, and stops on abort', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-codex-res-'));
   try {
-    const seenExplicit = [];
-    const subExplicit = mockSubprocess(
-      { config: { model_provider: 'openai', web_search: 'disabled' } },
-      { resolveExecutable: cmd => { seenExplicit.push(cmd); return cmd; } },
-    );
-    const client1 = await createOpen(subExplicit, { executable: '/custom/codex', codexHome: root }, new AbortController().signal)();
-    await client1.close();
-    assert.deepEqual(seenExplicit, ['/custom/codex']);
+    const cases = [
+      ['/custom/codex', '/custom/codex', ['/custom/codex']],
+      ['/custom/codex', null, ['/custom/codex']],
+      ...(process.platform === 'darwin' ? [
+        [undefined, APP_CODEX, [APP_CODEX]],
+        [undefined, 'codex', [APP_CODEX, 'codex']],
+        [undefined, '/opt/homebrew/bin/codex', [APP_CODEX, 'codex', '/opt/homebrew/bin/codex']],
+        [undefined, '/usr/local/bin/codex', [APP_CODEX, 'codex', '/opt/homebrew/bin/codex', '/usr/local/bin/codex']],
+        [undefined, null, [APP_CODEX, 'codex', '/opt/homebrew/bin/codex', '/usr/local/bin/codex']],
+      ] : []),
+    ];
+    for (const [executable, resolvedAt, expected] of cases) {
+      const seen = [];
+      const sub = mockSubprocess(
+        { config: { model_provider: 'openai', web_search: 'disabled' } },
+        { resolveExecutable: cmd => { seen.push(cmd); if (cmd === resolvedAt) return cmd; throw new Error('missing'); } },
+      );
+      const open = createOpen(sub, { ...(executable ? { executable } : {}), codexHome: root }, new AbortController().signal);
+      if (resolvedAt === null) await assert.rejects(open(), err => err.code === 'CODEX_CLI_NOT_FOUND');
+      else { const client = await open(); await client.close(); }
+      assert.deepEqual(seen, expected);
+    }
 
     if (process.platform === 'darwin') {
-      const seenFallback = [];
-      const subFallback = mockSubprocess(
-        { config: { model_provider: 'openai', web_search: 'disabled' } },
-        {
-          resolveExecutable: cmd => {
-            seenFallback.push(cmd);
-            if (cmd === APP_CODEX) throw new Error('missing');
-            return '/usr/local/bin/codex';
-          },
-        },
-      );
-      const client2 = await createOpen(subFallback, { codexHome: root }, new AbortController().signal)();
-      await client2.close();
-      assert.deepEqual(seenFallback, [APP_CODEX, 'codex']);
-
       const seenAbort = [];
       const ac = new AbortController();
       const subAbort = mockSubprocess({}, {

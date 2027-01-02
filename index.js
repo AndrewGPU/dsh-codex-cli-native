@@ -3,7 +3,7 @@ import * as DshLlm from '@deepseek-ai/dsh-llm';
 import Schema from '@deepseek-ai/schemastery';
 import { createAdapter, isAccountReady, isAdmittedContextMessage, isSubagentContextMessage, PROVIDER, readAccount } from './src/adapter.js';
 import { createBridge } from './src/bridge.js';
-import { watchFollowUps } from './src/followup.js';
+import { createFollowUpGuard, watchFollowUps } from './src/followup.js';
 import { createOpen } from './src/launch.js';
 
 export const name = 'codex-cli-native';
@@ -171,6 +171,7 @@ function createStepTracker(ctx) {
   // `human` records whether the accumulated batch includes a real user id.
   const admissionSteps = new WeakMap();
   const childSteps = new WeakMap();
+  const followUpGuard = createFollowUpGuard(ctx);
   function trackChildStep(agent, signal) {
     // Assembly can precede pre-step or catalog publication for the same child.
     try {
@@ -402,7 +403,7 @@ function createStepTracker(ctx) {
     let followUps;
     if (agent && !options?.purpose) {
       try {
-        followUps = watchFollowUps(ctx, { agent, signal, mode: followUpMode, onAdmitted: admitFollowUp });
+        followUps = watchFollowUps(ctx, { agent, signal, mode: followUpMode, onAdmitted: admitFollowUp, protect: message => followUpGuard.protect(agent, message) });
         // A same-step retry (agent/request-finish retry) skips pre-step, so this
         // admission record still carries the previous attempt's lease. A reload
         // can lose that WeakMap record altogether; a real step signal without a
@@ -604,6 +605,7 @@ function createStepTracker(ctx) {
       try { disposeAssembleListener?.(); } catch { /* ignore */ }
       try { disposePreStepListener?.(); } catch { /* ignore */ }
       try { disposeCatalogListener?.(); } catch { /* ignore */ }
+      try { followUpGuard.dispose(); } catch { /* ignore */ }
     },
   };
 }
@@ -729,6 +731,9 @@ export function apply(ctx, config = {}) {
     const disposeSessionStopListener = typeof ctx.on === 'function'
       ? ctx.on('workspace/session-stop', disposeSessionStop)
       : null;
+    const disposeSessionDeletedListener = typeof ctx.on === 'function'
+      ? ctx.on('workspace/session-deleted', request => disposeSessions(request?.sessionIds))
+      : null;
     const refreshModels = async (client, account) => {
       try { await adapter.refreshCatalog?.(client, account); } catch { /* 刷新失败不影响状态命令 */ }
       notifyModelsUpdated();
@@ -779,6 +784,7 @@ export function apply(ctx, config = {}) {
       try { disposeToolsChange?.(); } catch { /* ignore */ }
       try { disposeSessionListener?.(); } catch { /* ignore */ }
       try { disposeSessionStopListener?.(); } catch { /* ignore */ }
+      try { disposeSessionDeletedListener?.(); } catch { /* ignore */ }
       try { stepTracker.dispose(); } catch { /* ignore */ }
       void bridge.close().catch(() => {});
       // Rollback must not mask the registration error: contain a synchronous throw.
@@ -811,6 +817,7 @@ export function apply(ctx, config = {}) {
       try { disposeToolsChange?.(); } catch { /* ignore */ }
       try { disposeSessionListener?.(); } catch { /* ignore */ }
       try { disposeSessionStopListener?.(); } catch { /* ignore */ }
+      try { disposeSessionDeletedListener?.(); } catch { /* ignore */ }
       try { stepTracker.dispose(); } catch { /* ignore */ }
       try { disposeCommand?.(); } catch { /* ignore */ }
       try { disposeAdapter(); } catch { /* ignore */ }

@@ -6,11 +6,11 @@
 
 ## 公开发布信息
 
-- **维护者**：andrew <freegpu1@gmail.com>；包名 `dsh-codex-cli-native`，当前版本 `0.3.5`；`v0.2.6` 保留为首个正式 GitHub Release。
+- **维护者**：andrew <freegpu1@gmail.com>；包名 `dsh-codex-cli-native`，当前版本 `0.3.6`；`v0.2.6` 保留为首个正式 GitHub Release。
 - **分发方式**：npm registry + GitHub 源码 / Release 归档 + awesome-dsh-plugin 社区收录。公开包名为 `dsh-codex-cli-native`，npm 是否已可用以 registry 的实际版本为准；npm / GitHub 发布不会自动通过社区审核。
 - **许可证**：本插件自有代码采用 [MIT](LICENSE)，允许使用、修改及分发，须保留版权和许可声明。参考来源、宿主依赖与外部程序的边界见 [第三方声明](THIRD_PARTY_NOTICES.md) 和 [依赖许可审计](docs/licensing.md)；根许可证不重新授权 DSH、React、Codex、ChatGPT.app 或其他外部软件，也不授予账号、服务或商标使用权。
 - **仓库信息**：[AndrewGPU/dsh-codex-cli-native](https://github.com/AndrewGPU/dsh-codex-cli-native)、[Issues](https://github.com/AndrewGPU/dsh-codex-cli-native/issues)；正式版本、固定源码及归档摘要见 [GitHub Releases](https://github.com/AndrewGPU/dsh-codex-cli-native/releases)。
-- **作者发布材料**：[发布与收录指南](docs/releasing.md)、[社区投稿 YAML 模板](docs/market-entry.yml.example)、[0.3.5 发布说明](docs/release-notes-0.3.5.md)、[0.3.4 发布说明](docs/release-notes-0.3.4.md)、[0.3.3 发布说明](docs/release-notes-0.3.3.md)、[0.3.2 发布说明](docs/release-notes-0.3.2.md)、[0.3.1 发布说明](docs/release-notes-0.3.1.md)、[0.3.0 发布说明](docs/release-notes-0.3.0.md)、[0.2.54 发布说明](docs/release-notes-0.2.54.md)、[0.2.53 发布说明](docs/release-notes-0.2.53.md)、[0.2.52 发布说明](docs/release-notes-0.2.52.md)、[0.2.51 发布说明](docs/release-notes-0.2.51.md)、[0.2.50 发布说明](docs/release-notes-0.2.50.md)、[0.2.49 发布说明](docs/release-notes-0.2.49.md)、[0.2.48 发布说明](docs/release-notes-0.2.48.md)、[0.2.47 发布说明](docs/release-notes-0.2.47.md)、[0.2.46 发布说明](docs/release-notes-0.2.46.md)、[0.2.45 发布说明](docs/release-notes-0.2.45.md)、[0.2.44 发布说明](docs/release-notes-0.2.44.md)、[0.2.43 发布说明](docs/release-notes-0.2.43.md)、[0.2.42 发布说明](docs/release-notes-0.2.42.md)、[0.2.41 发布说明](docs/release-notes-0.2.41.md)、[0.2.40 发布说明](docs/release-notes-0.2.40.md)、[0.2.39 发布说明](docs/release-notes-0.2.39.md)、[0.2.38 发布说明](docs/release-notes-0.2.38.md)、[0.2.37 发布说明](docs/release-notes-0.2.37.md)、[0.2.36 发布说明](docs/release-notes-0.2.36.md)、[0.2.35 发布说明](docs/release-notes-0.2.35.md)、[0.2.34 发布说明](docs/release-notes-0.2.34.md)、[0.2.33 发布说明](docs/release-notes-0.2.33.md)、[0.2.32 发布说明](docs/release-notes-0.2.32.md)、[0.2.31 发布说明](docs/release-notes-0.2.31.md)、[0.2.30 发布说明](docs/release-notes-0.2.30.md)、[0.2.29 发布说明](docs/release-notes-0.2.29.md)、[0.2.28 发布说明](docs/release-notes-0.2.28.md)、[0.2.27 发布说明](docs/release-notes-0.2.27.md)、[0.2.26 发布说明](docs/release-notes-0.2.26.md)、[0.2.25 发布说明](docs/release-notes-0.2.25.md)、[0.2.24 发布说明](docs/release-notes-0.2.24.md)、[0.2.23 发布说明](docs/release-notes-0.2.23.md)、[0.2.22 发布说明](docs/release-notes-0.2.22.md)、[0.2.21 发布说明](docs/release-notes-0.2.21.md)、[0.2.20 发布说明](docs/release-notes-0.2.20.md)、[0.2.19 发布说明](docs/release-notes-0.2.19.md)、[0.2.18 发布说明](docs/release-notes-0.2.18.md)、[0.2.17 发布说明](docs/release-notes-0.2.17.md)、[0.2.16 发布说明](docs/release-notes-0.2.16.md)、[0.2.15 发布说明](docs/release-notes-0.2.15.md)、[0.2.14 发布说明](docs/release-notes-0.2.14.md)、[0.2.13 发布说明](docs/release-notes-0.2.13.md)、[0.2.12 发布说明](docs/release-notes-0.2.12.md)、[0.2.11 发布说明](docs/release-notes-0.2.11.md)、[0.2.9 发布说明](docs/release-notes-0.2.9.md)、[0.2.8 发布说明](docs/release-notes-0.2.8.md)、[0.2.7 发布说明](docs/release-notes-0.2.7.md)、[0.2.6 首发说明](docs/release-notes-0.2.6.md)。插件自有代码为 MIT；第三方声明随归档保留。Release 与社区收录相互独立，审核和市场同步状态须另行核对。
+- **作者发布材料**：[发布与收录指南](docs/releasing.md)、[社区投稿 YAML 模板](docs/market-entry.yml.example)、[0.3.6 发布说明](docs/release-notes-0.3.6.md)、[0.3.5 发布说明](docs/release-notes-0.3.5.md)、[0.3.4 发布说明](docs/release-notes-0.3.4.md)、[0.3.3 发布说明](docs/release-notes-0.3.3.md)、[0.3.2 发布说明](docs/release-notes-0.3.2.md)、[0.3.1 发布说明](docs/release-notes-0.3.1.md)、[0.3.0 发布说明](docs/release-notes-0.3.0.md)、[0.2.54 发布说明](docs/release-notes-0.2.54.md)、[0.2.53 发布说明](docs/release-notes-0.2.53.md)、[0.2.52 发布说明](docs/release-notes-0.2.52.md)、[0.2.51 发布说明](docs/release-notes-0.2.51.md)、[0.2.50 发布说明](docs/release-notes-0.2.50.md)、[0.2.49 发布说明](docs/release-notes-0.2.49.md)、[0.2.48 发布说明](docs/release-notes-0.2.48.md)、[0.2.47 发布说明](docs/release-notes-0.2.47.md)、[0.2.46 发布说明](docs/release-notes-0.2.46.md)、[0.2.45 发布说明](docs/release-notes-0.2.45.md)、[0.2.44 发布说明](docs/release-notes-0.2.44.md)、[0.2.43 发布说明](docs/release-notes-0.2.43.md)、[0.2.42 发布说明](docs/release-notes-0.2.42.md)、[0.2.41 发布说明](docs/release-notes-0.2.41.md)、[0.2.40 发布说明](docs/release-notes-0.2.40.md)、[0.2.39 发布说明](docs/release-notes-0.2.39.md)、[0.2.38 发布说明](docs/release-notes-0.2.38.md)、[0.2.37 发布说明](docs/release-notes-0.2.37.md)、[0.2.36 发布说明](docs/release-notes-0.2.36.md)、[0.2.35 发布说明](docs/release-notes-0.2.35.md)、[0.2.34 发布说明](docs/release-notes-0.2.34.md)、[0.2.33 发布说明](docs/release-notes-0.2.33.md)、[0.2.32 发布说明](docs/release-notes-0.2.32.md)、[0.2.31 发布说明](docs/release-notes-0.2.31.md)、[0.2.30 发布说明](docs/release-notes-0.2.30.md)、[0.2.29 发布说明](docs/release-notes-0.2.29.md)、[0.2.28 发布说明](docs/release-notes-0.2.28.md)、[0.2.27 发布说明](docs/release-notes-0.2.27.md)、[0.2.26 发布说明](docs/release-notes-0.2.26.md)、[0.2.25 发布说明](docs/release-notes-0.2.25.md)、[0.2.24 发布说明](docs/release-notes-0.2.24.md)、[0.2.23 发布说明](docs/release-notes-0.2.23.md)、[0.2.22 发布说明](docs/release-notes-0.2.22.md)、[0.2.21 发布说明](docs/release-notes-0.2.21.md)、[0.2.20 发布说明](docs/release-notes-0.2.20.md)、[0.2.19 发布说明](docs/release-notes-0.2.19.md)、[0.2.18 发布说明](docs/release-notes-0.2.18.md)、[0.2.17 发布说明](docs/release-notes-0.2.17.md)、[0.2.16 发布说明](docs/release-notes-0.2.16.md)、[0.2.15 发布说明](docs/release-notes-0.2.15.md)、[0.2.14 发布说明](docs/release-notes-0.2.14.md)、[0.2.13 发布说明](docs/release-notes-0.2.13.md)、[0.2.12 发布说明](docs/release-notes-0.2.12.md)、[0.2.11 发布说明](docs/release-notes-0.2.11.md)、[0.2.9 发布说明](docs/release-notes-0.2.9.md)、[0.2.8 发布说明](docs/release-notes-0.2.8.md)、[0.2.7 发布说明](docs/release-notes-0.2.7.md)、[0.2.6 首发说明](docs/release-notes-0.2.6.md)。插件自有代码为 MIT；第三方声明随归档保留。Release 与社区收录相互独立，审核和市场同步状态须另行核对。
 
 ## 可选集成出处
 
@@ -34,6 +34,7 @@
 
 | DSH 版本 | 声明与验证边界 |
 | --- | --- |
+| `0.4.1-alpha.2` | 精确声明；配套 `@deepseek-ai/schemastery` `3.21.1-alpha.3`。真实 Cordis + LlmRuntime 隔离注册、卸载及重载冒烟通过；未启动 CLI。 |
 | `0.4.1-alpha.1` | 精确声明；配套 `@deepseek-ai/schemastery` `3.21.1-alpha.1`。真实 Cordis + LlmRuntime 隔离注册、卸载及重载冒烟通过；未启动 CLI。 |
 | `0.4.0-rc.2` | 精确声明；配套 `@deepseek-ai/schemastery` `3.21.0`。真实 Cordis + LlmRuntime 隔离注册、卸载及重载冒烟通过；未启动 CLI。 |
 | `0.4.0-rc.1` | 精确声明；配套 `@deepseek-ai/schemastery` `3.21.0`。真实 Cordis + LlmRuntime 本地离线注册与卸载冒烟已通过（非桌面或实账聊天）。 |
@@ -43,7 +44,7 @@
 | `0.3.x` | 声明范围 `>=0.3.0-rc.1 <0.4.0-0`。历史基线 `0.3.0-rc.2`（macOS arm64，真宿主 peers，接口与全套回归；schemastery `3.20.0`）。 |
 | `0.2.x` | 声明范围 `>=0.2.2-rc.5 <0.3.0-0` 或 `>=0.2.3-alpha.4 <0.2.3`。历史基线 `0.2.3-alpha.4`（macOS arm64；旧代际走缺失能力回退）。 |
 
-`@deepseek-ai/schemastery` 范围为 `~3.19.0 || ~3.20.0-alpha.3 || 3.20.2-alpha.3 || 3.20.2-alpha.4 || 3.21.0 || 3.21.1-alpha.1`。**声明范围不等于每个版本均已实测**；仅验证旧版依赖不代表整版验收。升级时先比对宿主源码差异，再校验实际安装包并做兼容回归；旧版只有确有实际冲突，才与清单一起收窄。
+`@deepseek-ai/schemastery` 范围为 `~3.19.0 || ~3.20.0-alpha.3 || 3.20.2-alpha.3 || 3.20.2-alpha.4 || 3.21.0 || 3.21.1-alpha.1 || 3.21.1-alpha.3`。**声明范围不等于每个版本均已实测**；仅验证旧版依赖不代表整版验收。升级时先比对宿主源码差异，再校验实际安装包并做兼容回归；旧版只有确有实际冲突，才与清单一起收窄。
 
 - **依赖边界**：插件没有 npm runtime `dependencies`，官方 host peers 由 DSH 提供；安装器将这两项 peer 标为 optional，避免 npm 在空目录自动复制宿主，但不表示运行时可缺少 DSH / peer API。`billion-context` 是可选增强，不是安装前置，未运行时自动直连。
 
@@ -54,7 +55,7 @@
 npm registry 出现该版本后，可用公开包名安装（不是 GitHub 仓库地址）：
 
 ```bash
-npm install dsh-codex-cli-native@0.3.5
+npm install dsh-codex-cli-native@0.3.6
 ```
 
 包页面：[dsh-codex-cli-native](https://www.npmjs.com/package/dsh-codex-cli-native)。也可用 `npm view dsh-codex-cli-native version` 查询 registry 当前版本。包中只有插件代码、声明和资源，不安装 CLI、宿主或用户配置。
@@ -87,14 +88,14 @@ DSH 原生 **插件 → 发现 → 索引源** 与社区市场是不同入口。
 ## 使用与配置
 
 1. 安装完成后，打开 **插件** → **原生 Codex CLI** 配置页（保存后无需重启，插话偏好在每次请求准备时读取）：
-   - `executable`：Codex CLI 路径（留空在 macOS 优先用 `ChatGPT.app` 内置 CLI，否则找 PATH 中的 `codex`）。
+   - `executable`：Codex CLI 路径（留空在 macOS 先尝试 `ChatGPT.app` 内置 CLI，再找 PATH 中的 `codex`；两者都不可用时才检查两处固定 Homebrew 目录 `/opt/homebrew/bin/codex` 与 `/usr/local/bin/codex`；显式路径不回退）。
    - `codexHome`：`CODEX_HOME` 绝对路径（留空用 `~/.codex`，不可写 `~`）。
    - `speedMode`：速度模式（`standard` / `fast`，默认 `fast`）。选中模型后可点输入框旁的闪电按钮切换；会话运行时等到空闲再保存，等待期间再点可撤销。这是配置偏好，仅对之后新发起的 stream/新 turn 生效，不回溯活跃 turn；Fast 会为所有 Codex CLI 模型请求 `priority` serviceTier，后端实际是否采用取决于该服务端。
    - `outputVerbosity`：输出详略度（`default` / `low` / `medium` / `high`）。
    - `reasoningSummary`：推理摘要模式（`auto` / `concise` / `detailed` / `none`）。
    - `imageDetail`：图片细节度（`auto` / `low` / `high` / `original`）。
    - `transport`：传输协议（`auto` / `sse` / `websocket`，默认 `auto`）。`auto` 走 CLI 和既有中继；显式 `websocket` 直连、失败不回退 SSE，不经过 `billion-context` 及需 HTTP 请求体改写的自定义 Fast 中继，仍请求原生 `priority` 并保留反向 MCP。
-   - `followUpMode`：后续消息处理默认偏好（`queue` / `steer`，默认 `queue`）。运行中 Enter/发送键按 DSH「繁忙时的发送行为」，有草稿时 Cmd/Ctrl+Enter 用相反方式，已排队消息点输入框上方队列的「插话发送」；DSH 的逐条选择优先，此设置只作默认值。`steer` 在本步首个推理、正文或工具输出前尝试，不打断正在执行的工具；之后等下一步，MCP 桥接时可能等到本轮结束。队列条目消失不等于已确认送达；回执缺失/不匹配或传输中断时，本轮以 `CODEX_STEER_UNCONFIRMED` 停止且不自动重发，请先核对，不要立即重发。
+   - `followUpMode`：后续消息处理默认偏好（`queue` / `steer`，默认 `queue`）。运行中 Enter/发送键按 DSH「繁忙时的发送行为」，有草稿时 Cmd/Ctrl+Enter 用相反方式，已排队消息点输入框上方队列的「插话发送」；DSH 的逐条选择优先，此设置只作默认值。`steer` 在本步首个推理、正文或工具输出前尝试，不打断正在执行的工具；之后等下一步，MCP 桥接时可能等到本轮结束。队列条目消失不等于已确认送达；回执缺失/不匹配、传输中断或已确认插话后本地队列/历史写入失败时，本轮以 `CODEX_STEER_UNCONFIRMED` 停止且不自动重发。请先核对队列和待处理输入，处理方法见下方错误表。
    - `idleTimeoutSec`：空闲超时秒数（`30`–`3600` 整数，默认 `600`）。
    - `toolUsageWaitMs`：关闭 `mcpBridge` 时，工具调用步骤等待 Codex 用量回执的最长毫秒数（`300`–`1500` 整数，默认 `1500`，可下调回 `300`）。回执可能晚于工具结果到达，延长等待不保证提前收到，但可提高归属到本步的机会；最坏情况下工具调用会延迟该时长（默认 1.5 秒）。启用 `mcpBridge` 后整轮在 turn 内完成，不逐拍等待。
    - `mcpBridge`：是否启用反向 Streamable HTTP MCP 桥接整轮托管（默认 `true`），同时屏蔽用户 `config.toml` 中其他第三方 MCP 服务以避免冲突与额外进程开销。DSH 与 Token Monitor 主面板读取已结算用量；ephemeral 不另写 Codex 桌面日志。开启时可能整轮才结算（含工具等待）；关闭时按 DSH 步骤结算，迟到的回执可能并入下一步，tok/s 可能偏高。
@@ -150,7 +151,7 @@ DSH 界面里的失败提示会带上稳定的 `code`，便于区分「Codex 越
 | `CODEX_POLICY_VIOLATION` | Codex 策略（网络安全/生物/对齐）拒绝了本轮 | 否 |
 | `CODEX_TURN_NOT_STEERABLE` | 当前轮次已不可再注入输入，需新开一轮 | 否 |
 | `CODEX_SESSION_BUSY` | 普通生成时同会话已有请求在处理，拒绝第二次请求 | 否，不自动排队重发；建议等待原请求完成后核对 |
-| `CODEX_STEER_UNCONFIRMED` | `turn/steer` 发出后回执缺失/不匹配或传输中断；消息/工具回复可能已到达，本轮已停止且未自动重发 | 否，先检查待处理队列、输入和工具执行结果 |
+| `CODEX_STEER_UNCONFIRMED` | `turn/steer` 发出后回执缺失/不匹配、传输中断，或已确认插话后本地队列/历史写入失败；消息/工具回复可能已到达，本轮已停止且未自动重发 | 否。先核对队列和工具结果。已确认后本地拒写时，alpha.2 会在本次加载期间拦截原队列项；请先备份附件再编辑或移除（编辑只保留文本）。旧版或重载后需自行核对。 |
 | `CODEX_TOOL_REPLY_UNCONFIRMED` | 动态工具回复写入结果未明或部分已发，停止后续投递且不自动重发 | 否，先核对工具结果和待处理输入 |
 | `CODEX_CLI_NOT_FOUND` | 本机找不到 Codex CLI 可执行文件 | 否，检查 executable 设置 |
 | `CODEX_CONFIG_INVALID` | codexHome 等插件配置非法或目录不存在 | 否，修正配置后重试 |

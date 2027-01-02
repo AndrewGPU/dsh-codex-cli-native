@@ -10,6 +10,7 @@ const APP_CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/co
 const APP_CODEX_BINARY = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
 const APP_INFO_PLIST = '/Applications/ChatGPT.app/Contents/Info.plist';
 const APP_CODEX_PATHS = new Set([APP_CODEX, APP_CODEX_BINARY]);
+const MACOS_GUI_CODEX_FALLBACKS = ['/opt/homebrew/bin/codex', '/usr/local/bin/codex'];
 // `code_mode_host` is enabled by default and registers a built-in MCP server named
 // "codex" (tool `exec`), which DSH must never accept; code execution goes through the
 // host_tools bridge instead.
@@ -49,16 +50,24 @@ export function nativeEnvironment(codexHome, ambient = process.env) {
 }
 
 async function resolveCodex(subprocess, executable, signal) {
-  try {
-    if (!executable && process.platform === 'darwin') {
-      try { return await subprocess.resolveExecutable(APP_CODEX, undefined, signal); }
-      catch { signal.throwIfAborted(); } // Only executable discovery may fall back.
+  signal.throwIfAborted();
+  // macOS GUI launches can have a minimal PATH. Try the app wrapper, PATH, then the
+  // two standard Homebrew locations; an explicit path never falls back.
+  const candidates = executable
+    ? [executable]
+    : process.platform === 'darwin'
+      ? [APP_CODEX, 'codex', ...MACOS_GUI_CODEX_FALLBACKS]
+      : ['codex'];
+  for (const candidate of candidates) {
+    try {
+      const resolved = await subprocess.resolveExecutable(candidate, undefined, signal);
+      signal.throwIfAborted();
+      return resolved;
+    } catch {
+      signal.throwIfAborted();
     }
-    return await subprocess.resolveExecutable(executable || 'codex', undefined, signal);
-  } catch {
-    signal.throwIfAborted();
-    throw codedError('未找到本机 Codex CLI。请安装官方 CLI，或在插件设置中指定 executable 的绝对路径。', 'CODEX_CLI_NOT_FOUND');
   }
+  throw codedError('未找到本机 Codex CLI。请安装官方 CLI，或在插件设置中指定 executable 的绝对路径。', 'CODEX_CLI_NOT_FOUND');
 }
 
 // stderr warnings are drained and ignored; stdout must be the complete official line.

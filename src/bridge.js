@@ -234,6 +234,10 @@ function sanitizeSchemaNode(node, seen, depth) {
       if (k === 'description' && v === '') continue;
       if (k === 'additionalProperties' && v === true) continue;
       if (k === 'required' && Array.isArray(v) && v.length === 0) continue;
+      // An explicit zero lower bound never constrains its matching JSON Schema type.
+      if ((k === 'minLength' && v === 0 && node.type === 'string')
+        || (k === 'minItems' && v === 0 && node.type === 'array')
+        || (k === 'minProperties' && v === 0 && node.type === 'object')) continue;
       // OpenAPI 3.0 `nullable` is rejected by strict JSON Schema validators; normalize it below.
       if (k === 'nullable') continue;
       if (k === 'items' && Array.isArray(v)) {

@@ -1635,6 +1635,10 @@ function normalizeToolSchema(schema, isRoot = true, seen = new Set(), depth = 0)
       if (key === '$schema' || key === 'title' || key === '$comment') continue;
       if (key === 'description' && val === '') continue;
       if (key === 'required' && Array.isArray(val) && !val.length) continue;
+      // An explicit zero lower bound never constrains its matching JSON Schema type.
+      if ((key === 'minLength' && val === 0 && schema.type === 'string')
+        || (key === 'minItems' && val === 0 && schema.type === 'array')
+        || (key === 'minProperties' && val === 0 && schema.type === 'object')) continue;
       if ((key === 'properties' || key === '$defs' || key === 'definitions' || key === 'patternProperties' || key === 'dependentSchemas') && val && typeof val === 'object' && !Array.isArray(val)) {
         const mapped = {};
         for (const [subKey, subVal] of Object.entries(val)) mapped[subKey] = normalizeToolSchema(subVal, false, seen, depth + 1);
@@ -3708,6 +3712,10 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
               if (error?.unsent !== true && error?.code !== 'CODEX_REQUEST_REJECTED') failUnconfirmed();
               return false;
             }
+          }, error => {
+            // A confirmed steer whose local queue/history update failed stops this step at once;
+            // an earlier cancellation or idle timeout keeps its own reason.
+            if (!inputSignal.aborted) controller.abort(error);
           });
         } catch { /* binding is best-effort; the host keeps unconfirmed input */ }
       };
@@ -3862,6 +3870,9 @@ export function createAdapter(LlmAdapter, { open, lifetimeSignal = null, getAtta
         // A fresh warm acquisition supplies its own signature below. Only inspect here
         // when comparing an existing parked thread (or for a non-warm adapter).
         if (fingerprint && (hasParked || !warmPath) && typeof open.inspectCodexHome === 'function') {
+          // Host re-inspection has no child process to kill and can stall; arm the same idle
+          // deadline before awaiting it, then let the resetIdle() below re-arm once it returns.
+          resetIdle();
           try {
             const codexInfo = await raceAbort(Promise.resolve().then(() => {
               inputSignal.throwIfAborted();

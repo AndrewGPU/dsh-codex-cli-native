@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { watchFollowUps } from '../src/followup.js';
+import { createFollowUpGuard, watchFollowUps } from '../src/followup.js';
 
 const msg = (id, text = id, kind = 'user') => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind } });
 const rpcMsg = (id, text = id) => ({ ...msg(id, text), source: { kind: 'user', rpcId: `rpc-${id}` } });
@@ -308,4 +308,89 @@ test('rpc user steers honor the host lane in both modes', { timeout: 1000 }, asy
     assert.deepEqual(h.q['next-turn'].map(m => m.id), ['stay', 'queued']);
     await w.close();
   }
+});
+
+test('steer: rejected queue/history writes stop, restore only after removal, and never leak or admit', async () => {
+  const cases = [
+    { fail: 'remove', thrown: new Error('secret-remove-detail') }, { fail: 'remove', thrown: undefined },
+    { fail: 'append', thrown: undefined }, { fail: 'append', thrown: new Error('secret-append-detail') },
+    { fail: 'append', thrown: undefined, replace: true },
+    { fail: 'append', thrown: undefined, reentrant: true },
+    { fail: 'append', thrown: undefined, hold: 'seal' }, { fail: 'append', thrown: undefined, hold: 'close' },
+  ];
+  for (const c of cases) {
+    const manual = msg('manual', 'keep', 'model'), target = rpcMsg('target', 'secret-body'), after = rpcMsg('after');
+    target.content.push({ type: 'image', attachment: { attachmentId: 'img_1', mediaType: 'image/png' } });
+    const replacement = rpcMsg('target', 'edited'), h = host({ nextStep: [manual, target, after] }), admitted = [], sent = [], notified = [], protectedMessages = [];
+    let release, closedError;
+    const held = c.hold && new Promise(resolve => { release = resolve; });
+    if (c.fail === 'remove') h.agent.inbox.remove = () => { throw c.thrown; };
+    else {
+      const append = h.agent.session.append;
+      h.agent.session.append = (type, message, opts) => {
+        if (type !== 'user/message') return append(type, message, opts);
+        if (c.replace) h.agent.inbox.splice('next-step', 1, 0, [replacement]);
+        throw c.thrown;
+      };
+    }
+    if (c.reentrant) {
+      let edited = false;
+      h.ctx.on('agent/inbox/inserted', ({ message }) => {
+        if (!edited && message.id === 'target') {
+          edited = true;
+          h.agent.inbox.replace('target', replacement);
+        }
+      });
+    }
+    const w = watchFollowUps(h.ctx, { agent: h.agent, mode: 'steer', onAdmitted: id => admitted.push(id), protect: message => protectedMessages.push(message) });
+    w.bind(m => { sent.push(m.id); return held ? held.then(() => true) : true; }, error => { notified.push(error); throw new Error('callback failed'); });
+    await flush();
+    const waiting = c.hold === 'seal' ? w.seal() : c.hold === 'close' ? w.close() : undefined;
+    release?.(true);
+    if (c.hold === 'seal') await waiting;
+    await assert.rejects(c.hold === 'close' ? waiting : w.close(), error => {
+      closedError = error;
+      assert.equal(error.code, 'CODEX_STEER_UNCONFIRMED');
+      assert.deepEqual(error.failure, { message: error.message, code: error.code });
+      assert.match(error.message, /CLI already received/);
+      assert.match(error.message, /Check pending input and the queue/);
+      assert.match(error.message, /without retrying or resending/);
+      for (const secret of ['secret-remove-detail', 'secret-append-detail', 'target', 'secret-body']) assert.equal(error.message.includes(secret), false);
+      assert.equal('cause' in error, false); return true;
+    });
+    assert.equal(notified.length, 1); assert.equal(notified[0], closedError);
+    assert.deepEqual(sent, ['target']); assert.deepEqual(admitted, []); assert.deepEqual(h.logs, []);
+    assert.deepEqual(h.q['next-step'], [manual, c.replace || c.reentrant ? replacement : target, after]);
+    assert.equal(protectedMessages.length, c.replace || c.reentrant ? 0 : 1);
+    if (!c.replace && !c.reentrant) assert.equal(protectedMessages[0], h.q['next-step'][1]);
+    assert.equal(new Set([...h.q['next-step'], ...h.q['next-turn']].map(m => m.id)).size, 3);
+  }
+});
+
+test('follow-up guard vetoes real claims of an exact queued object and allows user changes', () => {
+  const q = { 'next-step': [] }, listeners = new Map();
+  const ctx = { on(event, fn) { (listeners.get(event) ?? listeners.set(event, new Set()).get(event)).add(fn); return () => listeners.get(event).delete(fn); } };
+  const manual = msg('manual', 'keep', 'model'), target = rpcMsg('target', 'secret-body'), after = rpcMsg('after');
+  target.content.push({ type: 'image', attachment: { attachmentId: 'img_1', mediaType: 'image/png' } });
+  q['next-step'].push(manual, target, after);
+  const agent = { session: { id: 'sess_guard' }, inbox: { get nextStep() { return q['next-step']; }, get nextTurn() { return []; } } };
+  const guard = createFollowUpGuard(ctx);
+  guard.protect(agent, target);
+  const claim = (session, data) => [...(listeners.get('session/before-append') ?? [])].map(fn => fn(session, { type: 'agent/inbox/spliced', data })).find(Boolean);
+  const event = { target: 'next-step', start: 1, removedCount: 1, inserted: [] };
+  for (let i = 0; i < 2; i++) {
+    const veto = claim(agent.session, event);
+    assert.equal(veto?.code, 'CODEX_STEER_UNCONFIRMED');
+    assert.match(veto.message, /Keep a copy of any attachments, then edit or remove that message before continuing/);
+    assert.equal(veto.message.includes('target') || veto.message.includes('secret-body'), false);
+  }
+  assert.deepEqual(q['next-step'], [manual, target, after]);
+  assert.equal(claim({ id: 'other' }, event), undefined);
+  assert.equal(claim(agent.session, { ...event, start: 0, removedCount: 1 }), undefined);
+  assert.equal(claim(agent.session, { ...event, outcome: 'canceled' }), undefined);
+  assert.equal(claim(agent.session, { ...event, inserted: [after] }), undefined);
+  q['next-step'].splice(1, 1, rpcMsg('target', 'edited'));
+  assert.equal(claim(agent.session, event), undefined);
+  guard.dispose();
+  assert.equal(listeners.get('session/before-append').size, 0);
 });

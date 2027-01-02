@@ -2446,6 +2446,15 @@ test('bridge explicit notify rebuilds in-place nested schema/description changes
     live[0].parameters.required = [2, 'nested'];
     bridge.notifyToolsChanged(route.token);
     assert.equal(pushes(), ++expected, 'non-string required reorder must push');
+    live[0].parameters.properties.sibling.minLength = 0;
+    bridge.notifyToolsChanged(route.token);
+    assert.equal(pushes(), expected, 'explicit zero minLength on string is normalized away');
+    live[0].parameters.properties.sibling.minLength = 1;
+    bridge.notifyToolsChanged(route.token);
+    assert.equal(pushes(), ++expected, 'real minLength change must push');
+    live[0].parameters.properties.nested.minLength = 0;
+    bridge.notifyToolsChanged(route.token);
+    assert.equal(pushes(), ++expected, 'zero minLength on an object type is not dropped');
     sseReq.destroy();
   } finally {
     await bridge.close();
@@ -2686,6 +2695,19 @@ test('bridge keeps the PTC transport through the Bili compression-lane filter', 
 });
 
 test('bridge trims empty schema bloat, flattens root allOf with a required union, and filters dangling required', async () => {
+  const keptLowerBounds = {
+    wrongType: { type: 'array', minLength: 0, items: { type: 'string' } },
+    noType: { minLength: 0 },
+    nonZero: { type: 'string', minLength: 1 },
+    minimumZero: { type: 'number', minimum: 0 },
+    maxZero: { type: 'string', maxLength: 0 },
+    minContainsZero: { type: 'array', minContains: 0, items: { type: 'string' } },
+    uniqueItemsFalse: { type: 'array', uniqueItems: false, items: { type: 'string' } },
+    literal: { type: 'string', enum: [0], const: 0, default: { type: 'string', minLength: 0 } },
+    minLength: { type: 'string' },
+    minItems: { type: 'string' },
+    minProperties: { type: 'string' },
+  };
   const tools = [
     {
       name: 'trim_tool',
@@ -2702,6 +2724,10 @@ test('bridge trims empty schema bloat, flattens root allOf with a required union
           strict: { type: 'object', additionalProperties: false, properties: { inner: { type: 'string' } } },
           open: { type: 'object', additionalProperties: { type: 'string' } },
           plain: { type: 'string', description: 'kept description' },
+          zeroString: { type: 'string', minLength: 0 },
+          zeroArray: { type: 'array', minItems: 0, items: { type: 'string' } },
+          zeroObject: { type: 'object', minProperties: 0 },
+          ...keptLowerBounds,
         },
       },
     },
@@ -2744,6 +2770,10 @@ test('bridge trims empty schema bloat, flattens root allOf with a required union
         strict: { type: 'object', additionalProperties: false, properties: { inner: { type: 'string' } } },
         open: { type: 'object', additionalProperties: { type: 'string' } },
         plain: { type: 'string', description: 'kept description' },
+        zeroString: { type: 'string' },
+        zeroArray: { type: 'array', items: { type: 'string' } },
+        zeroObject: { type: 'object' },
+        ...keptLowerBounds,
       },
     });
     for (const key of ['description', 'additionalProperties', 'required']) {
